@@ -1,0 +1,448 @@
+"""Read geolocated horizontal and vertical brightness temperatures by instrument."""
+
+import gzip
+import re
+import tempfile
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from shutil import copyfileobj
+from struct import unpack_from
+
+import h5py
+import numpy as np
+
+
+@dataclass(frozen=True)
+class Instrument:
+    key: str
+    title: str
+    frequency: float
+    footprint: tuple[float, float]  # Along scan, perpendicular to scan, in km.
+    sample_gap: float
+
+    def band(self, channel):
+        return f"{int(self.frequency)}{channel}"
+
+
+INSTRUMENTS = {
+    "amsr2": Instrument("amsr2", "AMSR2", 89.0, (3.0, 5.0), 7.5),
+    "amsr3": Instrument("amsr3", "AMSR3", 89.0, (3.0, 5.0), 7.5),
+    "gmi": Instrument("gmi", "GPM GMI", 89.0, (4.6, 7.7), 10.0),
+    "ssmis": Instrument("ssmis", "SSMIS", 91.665, (13.1, 14.4), 20.0),
+    "mwi": Instrument("mwi", "WSF-M1 MWI", 89.0, (10.0, 15.0), 10.0),
+}
+for platform in ("f16", "f17", "f18"):
+    INSTRUMENTS[platform] = replace(INSTRUMENTS["ssmis"], key=platform,
+                                    title=f"SSMIS {platform.upper()}")
+
+
+@dataclass
+class Scene:
+    horns: dict
+    center: tuple[float, float] | None
+    instrument: Instrument
+    product: str
+    time_utc: str | None = None
+
+
+def as_text(value):
+    if value is None or np.size(value) != 1:
+        return ""
+    value = np.asarray(value).item()
+    return value.decode("utf-8", errors="replace").strip() if isinstance(value, bytes) else str(value).strip()
+
+
+def sensor_key(value):
+    key = re.sub(r"[^a-z0-9]", "", as_text(value).lower())
+    match = re.fullmatch(r"(?:ssmis)?(?:dmsp)?f(1[678])(?:ssmis)?", key)
+    if not match:
+        match = re.fullmatch(r"dmsp(1[678])", key)
+    if match:
+        return f"f{match[1]}"
+    return {
+        "asmr2": "amsr2", "asmr3": "amsr3", "gpmgmi": "gmi",
+        "wsfm": "mwi", "wsfm1": "mwi", "wsfm1mwi": "mwi", "wsfmmwi": "mwi",
+    }.get(key, key)
+
+
+def metadata_sensor(instrument, platform=""):
+    key = sensor_key(instrument)
+    satellite = sensor_key(platform)
+    if key == "ssmis" and satellite in ("f16", "f17", "f18"):
+        return satellite
+    return key if key in INSTRUMENTS else None
+
+
+def instrument_for(detected, requested, time_utc=None):
+    if requested != "auto" and detected and detected != requested:
+        pair = {requested, detected}
+        if "ssmis" in pair and pair <= {"ssmis", "f16", "f17", "f18"}:
+            requested = detected if requested == "ssmis" else requested
+        else:
+            raise ValueError(f"文件识别为 {INSTRUMENTS[detected].title}，手选的是 {INSTRUMENTS[requested].title}。请核对仪器。")
+    key = detected if requested == "auto" else requested
+    if key is None:
+        raise ValueError("无法识别仪器。若文件内已有原始亮温和定位数组，请试着手选仪器。")
+    instrument = INSTRUMENTS[key]
+    if key == "gmi" and time_utc and time_utc[:10] < "2023-11-08":
+        instrument = replace(instrument, footprint=(4.4, 7.2))
+    return instrument
+
+
+def metadata_center(metadata):
+    for key in ("chart_center_latlon", "storm_center_from_archive"):
+        if key not in metadata:
+            continue
+        try:
+            lat, lon = np.asarray(metadata[key], dtype=float).ravel()
+        except (TypeError, ValueError):
+            continue
+        if -90 <= lat <= 90 and -180 <= lon <= 360:
+            return float(lat), float(lon - 360 if lon > 180 else lon)
+    return None
+
+
+def needed_channels(channel):
+    return ("V", "H") if channel == "PCT" else (channel,)
+
+
+def cleaned_tb(values):
+    return np.where((values >= 10) & (values <= 500), values, np.nan)
+
+
+def read_npz_scene(path, channel, requested):
+    horns = {}
+    channels = needed_channels(channel)
+    with np.load(path, allow_pickle=False) as data:
+        center = metadata_center(data)
+        time_utc = as_text(data.get("overpass_utc")) or None
+        tag = as_text(data.get("sensor")) or as_text(data.get("instrument_name"))
+        detected = metadata_sensor(tag, data.get("platform_name"))
+        if tag and detected is None:
+            raise ValueError(f"NPZ 标明的仪器暂不支持：{tag}")
+        instrument = instrument_for(detected or ("amsr2" if requested == "auto" else None),
+                                    requested, time_utc)
+        for horn in ("A", "B"):
+            if f"lat_{horn}" not in data:
+                continue
+            fields = {key: data[f"{key}_{horn}"] for key in ("lat", "lon", *channels)}
+            for key in channels:
+                fields[key] = cleaned_tb(fields[key])
+            if f"valid_{horn}" in data:
+                fields["valid"] = data[f"valid_{horn}"].astype(bool)
+            horns[horn] = fields
+    if not horns:
+        raise ValueError("NPZ 需包含 lat_A、lon_A 和所需的 H_A / V_A，或对应的 B 数组。")
+    return Scene(horns, center, instrument, "NPZ", time_utc)
+
+
+def hdf_array(dataset, selection=Ellipsis, fallback_scale=1.0):
+    values = np.asarray(dataset[selection], dtype=float)
+    for attr in ("_FillValue", "missing_value"):
+        for sentinel in np.asarray(dataset.attrs.get(attr, [])).ravel():
+            values[values == sentinel] = np.nan
+    scale = as_text(dataset.attrs.get("scale_factor", dataset.attrs.get("SCALE FACTOR")))
+    offset = as_text(dataset.attrs.get("add_offset"))
+    return values * (float(scale) if scale else fallback_scale) + (float(offset) if offset else 0)
+
+
+def fields_at(group, lat_name, lon_name):
+    return {"lat": hdf_array(group[lat_name]), "lon": hdf_array(group[lon_name])}
+
+
+def read_jaxa(file, datasets, channel, instrument):
+    horns = {}
+    quality_key = datasets.get("Pixel Data Quality 89")
+    quality = file[quality_key][...].squeeze() if quality_key else None
+    for horn in ("A", "B"):
+        lat_key = f"Latitude of Observation Point for 89{horn}"
+        lon_key = f"Longitude of Observation Point for 89{horn}"
+        if lat_key not in datasets:
+            continue
+        fields = {name: hdf_array(file[datasets[key]]).squeeze()
+                  for name, key in (("lat", lat_key), ("lon", lon_key))}
+        for pol in needed_channels(channel):
+            tb = file[datasets[f"Brightness Temperature (89.0GHz-{horn},{pol})"]]
+            scale = 0.01 if tb.dtype.kind in "iu" else 1.0
+            fields[pol] = cleaned_tb(hdf_array(tb, fallback_scale=scale).squeeze())
+        if quality is not None and quality.shape == fields["lat"].shape:
+            fields["valid"] = quality == 0
+        horns[horn] = fields
+    return Scene(horns, metadata_center(file.attrs), instrument, "JAXA AMSR2 L1B")
+
+
+def read_amsr3_l1b(file, channel, instrument):
+    horns = {}
+    for horn in ("A", "B"):
+        lat_name = f"Latitude_P89{horn}"
+        if lat_name not in file:
+            continue
+        fields = fields_at(file, lat_name, f"Longitude_P89{horn}")
+        for pol in needed_channels(channel):
+            name = f"Tb_Ch89{horn}{pol}"
+            fields[pol] = cleaned_tb(hdf_array(file[name], fallback_scale=0.01))
+            if f"{name}_Quality" in file:
+                good = file[f"{name}_Quality"][...] == 0
+                fields["valid"] = fields.get("valid", True) & good
+        horns[horn] = fields
+    time_utc = as_text(file.attrs.get("time_coverage_start")) or None
+    return Scene(horns, metadata_center(file.attrs), instrument, "JAXA AMSR3 L1B", time_utc)
+
+
+def pps_header(file):
+    return {key.strip(): value.strip() for key, sep, value in
+            (line.partition("=") for line in as_text(file.attrs.get("FileHeader")).split(";")) if sep}
+
+
+# The specification uses zero-based indexes here. PPS file metadata takes
+# precedence when it enumerates the channels.
+PPS_CHANNELS = {
+    "amsr2": {"S5": ("A", 0, 1), "S6": ("B", 0, 1)},
+    "amsr3": {"S6": ("A", 0, 1), "S7": ("B", 0, 1)},
+    "gmi": {"S1": ("", 7, 8)},
+    "ssmis": {"S4": ("", 0, 1)},
+}
+PPS_NUMBERED_CHANNELS = re.compile(
+    r"(\d+)\)\s*(\d+(?:\.\d+)?)\s*(?:GHz[\s-]*)?([VH])\b",
+    re.IGNORECASE,
+)
+
+
+def pps_band_labels(tb, band):
+    label = as_text(tb.attrs.get("long_name"))
+    description = PPS_NUMBERED_CHANNELS.findall(label)
+    match = {pol.upper(): int(i) - 1 for i, freq, pol in description
+             if abs(float(freq) - band) < 0.75}
+    return description, match
+
+
+def read_pps(file, channel, instrument, time_utc):
+    horns = {}
+    key = "ssmis" if instrument.key in ("f16", "f17", "f18") else instrument.key
+    fallback = PPS_CHANNELS.get(key, {})
+    selectors = needed_channels(channel)
+    for name, group in file.items():
+        if not isinstance(group, h5py.Group) or not {"Latitude", "Longitude", "Tc"}.issubset(group):
+            continue
+        tb = group["Tc"]
+        declared, indexes = pps_band_labels(tb, instrument.frequency)
+        if name in fallback and not declared:
+            _, v, h = fallback[name]
+            indexes = {"V": v, "H": h}
+        if not set(selectors).issubset(indexes):
+            continue
+        horn = fallback[name][0] if name in fallback else ""
+        if key.startswith("amsr") and not horn:
+            continue
+        if horn in horns:
+            raise ValueError("PPS 文件有多个符合条件的扫描组，无法确定哪组对应目标频段。")
+        fields = fields_at(group, "Latitude", "Longitude")
+        for pol in selectors:
+            i = indexes[pol]
+            if tb.ndim != 3 or tb.shape[:2] != fields["lat"].shape or not 0 <= i < tb.shape[2]:
+                raise ValueError(f"PPS {name}/Tc 的扫描或通道维度与产品规格不符。")
+            fields[pol] = cleaned_tb(hdf_array(tb, np.s_[:, :, i]))
+        if "Quality" in group and group["Quality"].shape == fields["lat"].shape:
+            fields["valid"] = group["Quality"][...] == 0
+        horns[horn] = fields
+    if not horns:
+        raise ValueError(f"PPS 文件中找不到 {instrument.band(channel)} 所需的定标亮温通道。请选用 1C 产品。")
+    return Scene(horns, metadata_center(file.attrs), instrument, "NASA PPS 1C", time_utc)
+
+
+def read_tc_primed(file, channel, instrument, time_utc):
+    horns = {}
+    selectors = needed_channels(channel)
+    stems = ("A89.0", "B89.0") if instrument.key in ("amsr2", "amsr3") else (
+        "91.665" if instrument.title.startswith("SSMIS") else "89.0",)
+    for group in file["passive_microwave"].values():
+        if not isinstance(group, h5py.Group):
+            continue
+        for stem in stems:
+            names = {pol: f"TB_{stem}{pol}" for pol in selectors}
+            if not all(name in group for name in names.values()):
+                continue
+            horn = stem[0] if stem[0] in "AB" else ""
+            fields = fields_at(group, "latitude", "longitude")
+            fields.update({pol: cleaned_tb(hdf_array(group[name])) for pol, name in names.items()})
+            horns[horn] = fields
+    if not horns:
+        raise ValueError(f"TC PRIMED 文件中没有 {instrument.band(channel)} 所需的亮温。")
+    center = metadata_center(file.attrs)
+    group = file.get("overpass_storm_metadata")
+    if center is None and group is not None and {"storm_latitude", "storm_longitude"}.issubset(group):
+        coords = [hdf_array(group[key]).item() for key in ("storm_latitude", "storm_longitude")]
+        center = metadata_center({"chart_center_latlon": coords})
+    return Scene(horns, center, instrument, "NOAA TC PRIMED", time_utc)
+
+
+def find_mwi_channel(frequencies, band, polarizations=None, pol=None):
+    mask = np.isclose(frequencies, band, atol=0.05)
+    if polarizations is not None:
+        mask &= polarizations == pol
+    indexes = np.flatnonzero(mask)
+    if indexes.size != 1:
+        raise ValueError(f"MWI 文件缺少唯一的 {band:g}{pol or ''} GHz 通道。")
+    return indexes[0]
+
+
+def read_mwi_sdr(file, channel, instrument):
+    band = instrument.frequency
+    position = find_mwi_channel(file["BandFrequency"][...], band)
+    fields = {name: hdf_array(file[key], position)
+              for name, key in (("lat", "Latitude"), ("lon", "Longitude"))}
+    frequencies = file["ChanFrequency"][...]
+    polarizations = np.array([as_text(v).upper() for v in file["ChanPolarization"][...]])
+    for pol in needed_channels(channel):
+        index = find_mwi_channel(frequencies, band, polarizations, pol)
+        fields[pol] = cleaned_tb(hdf_array(file["BrightnessTemperature"], index))
+    if "QualityFlag" in file:
+        # Reject invalid, excluded and degraded observations (bits 0–2).
+        fields["valid"] = (file["QualityFlag"][position] & 0b111) == 0
+    return Scene({"": fields}, metadata_center(file.attrs), instrument, "NOAA MWI SDR",
+                 as_text(file.attrs.get("GranuleStartTime")) or None)
+
+
+SDR_BLOCK_BYTES = 512
+SDR_SCAN_HEADER_BYTES = 360
+SDR_IMAGER_SAMPLES = 180
+SDR_IMAGE_WORDS = 10  # 20 bytes per Imager Scene.
+SDR_FILENAME = re.compile(r"^NPR\.SDRN\.(S[ABC])\.", re.IGNORECASE)
+SDR_PLATFORMS = {"SA": "f16", "SB": "f17", "SC": "f18"}
+
+
+def read_class_sdr(data, name, channel, requested):
+    """Decode NOAA CLASS SSMIS SDR Imager Scenes (SDR_f16_information.pdf, pp. 8–11)."""
+    if len(data) < 2 * SDR_BLOCK_BYTES or data[2] not in (0, 1) or data[3] != 1:
+        raise ValueError("这个 .NS 文件没有 NOAA CLASS SSMIS SDR 文件头。请选择 NPR.SDRN 亮温文件。")
+    order = ">" if data[2] == 1 else "<"
+    match = SDR_FILENAME.match(name)
+    if not match and name.upper().startswith("NPR."):
+        raise ValueError("这个 NOAA CLASS 文件名未标明 F16／F17／F18 的 SDR 产品。")
+    detected = SDR_PLATFORMS[match[1].upper()] if match else "ssmis"
+    instrument = instrument_for(detected, requested)
+    nrecords = unpack_from(order + "H", data, 18)[0]
+    if not 0 < nrecords < len(data) // SDR_BLOCK_BYTES:
+        raise ValueError("SSMIS SDR 文件头的记录数与文件大小不符。")
+
+    rows = []
+    time_utc = None
+    offset = SDR_BLOCK_BYTES
+    for record in range(nrecords):
+        if offset + SDR_SCAN_HEADER_BYTES > len(data):
+            raise ValueError(f"SSMIS SDR 第 {record + 1} 个扫描块不完整。")
+        sync, year, day, _, _ = unpack_from(order + "IIHBB", data, offset)
+        if sync != 0x0F0F0F:
+            raise ValueError(f"SSMIS SDR 第 {record + 1} 个扫描块的位置不符合文件规格。")
+
+        counts = []
+        for n, first, maximum, footprint_count in zip(
+            data[offset + 16:offset + 20], (132, 256, 312, 336), (28, 24, 8, 4),
+            (SDR_IMAGER_SAMPLES, 90, 60, 30), strict=True,
+        ):
+            scenes = data[offset + first:offset + first + n]
+            if n > maximum or any(count > footprint_count for count in scenes):
+                raise ValueError(f"SSMIS SDR 第 {record + 1} 个扫描块的采样数无效。")
+            counts.append(scenes)
+        imager, environmental, lower, upper = counts
+        start = offset + SDR_SCAN_HEADER_BYTES
+        # Non-imager records follow the imager data. Environmental scenes
+        # alternate between 36 and 18 bytes, starting with the odd layout.
+        after_imager = start + 2 * SDR_IMAGE_WORDS * sum(imager)
+        end = (after_imager + 36 * sum(environmental[::2]) + 18 * sum(environmental[1::2])
+               + 40 * sum(lower) + 28 * sum(upper))
+        if end > len(data):
+            raise ValueError(f"SSMIS SDR 第 {record + 1} 个扫描块的数据不完整。")
+        offset = (end + SDR_BLOCK_BYTES - 1) // SDR_BLOCK_BYTES * SDR_BLOCK_BYTES
+
+        # The imager time field counts milliseconds since UTC midnight.
+        if time_utc is None and imager:
+            header_start = start - SDR_SCAN_HEADER_BYTES
+            milliseconds = unpack_from(order + f"{len(imager)}I", data, header_start + 20)
+            first_time = next((ms for ms, n in zip(milliseconds, imager, strict=True)
+                               if n and ms < 86_400_000), None)
+            if first_time is not None and 1 <= day <= 366:
+                midnight = datetime(year, 1, 1, tzinfo=timezone.utc) + timedelta(days=day - 1)
+                time_utc = (midnight + timedelta(milliseconds=first_time)).isoformat()
+
+        for scene_count in imager:
+            words = scene_count * SDR_IMAGE_WORDS
+            scan = np.frombuffer(data, dtype=order + "i2", count=words, offset=start)
+            scan = scan.reshape(scene_count, SDR_IMAGE_WORDS)
+            start += 2 * words
+            # Scene numbers preserve the native column when a scan is partial.
+            locations = scan[:, 2] - 1
+            valid = (locations >= 0) & (locations < SDR_IMAGER_SAMPLES)
+            row = np.full((SDR_IMAGER_SAMPLES, 4), np.nan)
+            row[locations[valid]] = scan[valid][:, [0, 1, 8, 9]]
+            rows.append(row)
+
+    if len(data) > offset:
+        raise ValueError("SSMIS SDR 文件末尾有超出文件头记录数的数据。")
+    if not rows:
+        raise ValueError("SSMIS SDR 文件中没有成像扫描。")
+    lat, lon, vertical, horizontal = np.moveaxis(np.stack(rows), -1, 0)
+    fields = {"lat": lat / 100, "lon": lon / 100}
+    # CLASS stores channel 17 (V) and 18 (H) as signed hundredths of Celsius.
+    # The documented range also excludes the missing-value sentinel.
+    temperatures = {"V": vertical, "H": horizontal}
+    for pol in needed_channels(channel):
+        raw = temperatures[pol]
+        fields[pol] = np.where((-19500 <= raw) & (raw <= 6000), raw / 100 + 273.15, np.nan)
+    return Scene({"": fields}, None, instrument, "NOAA CLASS SSMIS SDR", time_utc)
+
+
+def read_hdf_scene(file, channel, requested):
+    if "passive_microwave" in file:
+        header = file["overpass_metadata"]
+        observed = {name: header[name][...] for name in ("instrument_name", "platform_name", "time")
+                    if name in header}
+        detected = metadata_sensor(observed.get("instrument_name"), observed.get("platform_name"))
+        if detected is None and as_text(observed.get("instrument_name")):
+            raise ValueError(f"TC PRIMED 仪器暂不支持：{as_text(observed['instrument_name'])}")
+        seconds = float(as_text(observed.get("time")) or "nan")
+        time_utc = datetime.fromtimestamp(seconds, timezone.utc).isoformat() if np.isfinite(seconds) else None
+        return read_tc_primed(file, channel, instrument_for(detected, requested, time_utc), time_utc)
+    if {"BandFrequency", "ChanFrequency", "ChanPolarization", "BrightnessTemperature"}.issubset(file):
+        return read_mwi_sdr(file, channel, instrument_for("mwi", requested))
+    if any(f"Latitude_P89{horn}" in file and
+           any(f"Tb_Ch89{horn}{pol}" in file for pol in ("H", "V")) for horn in ("A", "B")):
+        return read_amsr3_l1b(file, channel, instrument_for("amsr3", requested))
+    header = pps_header(file)
+    is_pps = any(isinstance(group, h5py.Group) and "Tc" in group for group in file.values())
+    if is_pps:
+        detected = metadata_sensor(header.get("InstrumentName"), header.get("SatelliteName"))
+        if detected is None and header.get("InstrumentName"):
+            raise ValueError(f"PPS 仪器暂不支持：{header['InstrumentName']}")
+        time_utc = header.get("StartGranuleDateTime")
+        return read_pps(file, channel, instrument_for(detected, requested, time_utc), time_utc)
+    datasets = {}
+
+    def index_dataset(path, item):
+        if isinstance(item, h5py.Dataset):
+            datasets.setdefault(path.rsplit("/", 1)[-1], path)
+
+    file.visititems(index_dataset)
+    if any(f"Latitude of Observation Point for 89{horn}" in datasets for horn in ("A", "B")):
+        return read_jaxa(file, datasets, channel, instrument_for("amsr2", requested))
+    raise ValueError("这个文件没有可识别的原始 89/91 GHz 亮温和扫描定位数组。请检查下载的产品类型。")
+
+
+def read_scene(path, channel, requested="auto"):
+    if path.suffix.lower() == ".ns":
+        return read_class_sdr(path.read_bytes(), path.name, channel, requested)
+    if path.name.lower().endswith(".ns.gz"):
+        with gzip.open(path, "rb") as zipped:
+            return read_class_sdr(zipped.read(), path.stem, channel, requested)
+    if path.suffix.lower() == ".npz":
+        return read_npz_scene(path, channel, requested)
+    if path.suffix.lower() == ".gz":
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "swath.h5"
+            with gzip.open(path, "rb") as zipped, source.open("wb") as output:
+                copyfileobj(zipped, output)
+            with h5py.File(source, "r") as file:
+                return read_hdf_scene(file, channel, requested)
+    with h5py.File(path, "r") as file:
+        return read_hdf_scene(file, channel, requested)

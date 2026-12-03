@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""Native 89/91 GHz brightness maps and gridding diagnostics for a single overpass."""
+
+import argparse
+import json
+import math
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+
+from microwave_inputs import INSTRUMENTS, read_scene, sensor_key
+
+EARTH_KM = 6371.0088
+TANGENT_FWHM_KM = 3.0
+NORMAL_FWHM_KM = 5.0
+
+
+@dataclass
+class Swath:
+    x: np.ndarray
+    y: np.ndarray
+    tb: np.ndarray
+    horn: str
+
+
+@dataclass
+class Grid:
+    axis: np.ndarray
+    brightness: np.ndarray
+    coverage: np.ndarray
+    nearest: np.ndarray
+    display: np.ndarray
+
+
+def local_xy(lat, lon, center_lat, center_lon):
+    """Project onto a spherical azimuthal equidistant plane, in km."""
+    phi, phi0 = np.deg2rad(lat), math.radians(center_lat)
+    lam = np.deg2rad(np.remainder(lon - center_lon + 180, 360) - 180)
+    east = np.cos(phi) * np.sin(lam)
+    north = math.cos(phi0) * np.sin(phi) - math.sin(phi0) * np.cos(phi) * np.cos(lam)
+    up = math.sin(phi0) * np.sin(phi) + math.cos(phi0) * np.cos(phi) * np.cos(lam)
+    horizontal = np.hypot(east, north)
+    angle = np.arctan2(horizontal, up)
+    scale = np.divide(angle, horizontal, out=np.ones_like(angle), where=horizontal > 1e-12)
+    scale = np.where(angle < math.pi - 1e-9, scale, np.nan)
+    return EARTH_KM * east * scale, EARTH_KM * north * scale
+
+
+def tangent(x, y, max_gap=12):
+    """Centered differences along each horn's native scan, one-sided at edges."""
+    left = np.maximum(np.arange(x.shape[1]) - 1, 0)
+    right = np.minimum(np.arange(x.shape[1]) + 1, x.shape[1] - 1)
+    dx, dy = x[:, right] - x[:, left], y[:, right] - y[:, left]
+    # Do not estimate the angle across a missing geolocation or a large jump.
+    for neighbor in (left, right):
+        rx, ry = x[:, neighbor] - x, y[:, neighbor] - y
+        r = np.hypot(rx, ry)
+        replace = ((~np.isfinite(dx) | ~np.isfinite(dy)) | (np.hypot(dx, dy) > 2 * max_gap)) & (r > 0) & (r <= max_gap)
+        dx, dy = np.where(replace, rx, dx), np.where(replace, ry, dy)
+    length = np.hypot(dx, dy)
+    valid = (length > 0) & (length <= 2 * max_gap)
+    tx = np.divide(dx, length, out=np.full_like(dx, np.nan), where=valid)
+    ty = np.divide(dy, length, out=np.full_like(dy, np.nan), where=valid)
+    return tx, ty
+
+
+def regrid(swaths, width_km, step_km, nearest_radius=6.0, instrument=None):
+    along_km, across_km = instrument.footprint if instrument else (TANGENT_FWHM_KM, NORMAL_FWHM_KM)
+    tangent_gap = max(12, instrument.sample_gap) if instrument else 12
+    count = int(round(width_km / step_km))
+    if not 20 <= count <= 1400:
+        raise ValueError("Choose a width and step giving 20–1400 output cells per side.")
+    axis = (np.arange(count) - (count - 1) / 2) * step_km
+    min_center, max_center = axis[0], axis[-1]
+    weighted = np.zeros(count * count)
+    weights = np.zeros(count * count)
+    coverage = np.zeros(count * count, dtype=np.int32)
+    estimated_sum = np.zeros(count * count)
+    estimated_weight = np.zeros(count * count)
+    extents = [np.zeros(count * count) for _ in range(4)]
+    nearest_distance = np.full(count * count, np.inf)
+    nearest_sample = np.full(count * count, -1, dtype=np.int32)
+
+    extension = 2.4
+    buffer_km = max(nearest_radius, extension * max(along_km, across_km) / 2)
+    reach = math.ceil(buffer_km / step_km) + 1
+    offset_y, offset_x = np.mgrid[-reach:reach+1, -reach:reach+1]
+    offset_x, offset_y = offset_x.ravel(), offset_y.ravel()
+    chunk_size = max(1, min(2048, 600_000 // offset_x.size))
+    sample_values = []
+    sample_offset = 0
+
+    for swath in swaths:
+        tx, ty = tangent(swath.x, swath.y, tangent_gap)
+        inside = (np.isfinite(swath.tb) & np.isfinite(swath.x) & np.isfinite(swath.y)
+                  & (swath.x >= min_center - buffer_km) & (swath.x <= max_center + buffer_km)
+                  & (swath.y >= min_center - buffer_km) & (swath.y <= max_center + buffer_km))
+        sx, sy, bt = swath.x[inside], swath.y[inside], swath.tb[inside]
+        tx, ty = tx[inside], ty[inside]
+        sample_values.append(bt)
+        for start in range(0, len(bt), chunk_size):
+            stop = min(start + chunk_size, len(bt))
+            cut = slice(start, stop)
+            base_x = np.rint((sx[cut] - min_center) / step_km).astype(int)
+            base_y = np.rint((sy[cut] - min_center) / step_km).astype(int)
+            gx = base_x[:, None] + offset_x
+            gy = base_y[:, None] + offset_y
+            on_grid = (gx >= 0) & (gy >= 0) & (gx < count) & (gy < count)
+            dx = min_center + gx * step_km - sx[cut, None]
+            dy = min_center + gy * step_km - sy[cut, None]
+            pixel = gy * count + gx
+            along = dx * tx[cut, None] + dy * ty[cut, None]
+            normal = -dx * ty[cut, None] + dy * tx[cut, None]
+            q = (2 * along / along_km)**2 + (2 * normal / across_km)**2
+            support = on_grid & (q <= 1.0)
+            rows, _ = np.nonzero(support)
+            footprint_weight = np.exp(-math.log(2.0) * q[support])
+            k = pixel[support]
+            np.add.at(coverage, k, 1)
+            np.add.at(weights, k, footprint_weight)
+            np.add.at(weighted, k, footprint_weight * bt[start + rows])
+
+            candidates = on_grid & (q <= extension**2)
+            k = pixel[candidates]
+            rows, _ = np.nonzero(candidates)
+            kernel = np.exp(-math.log(2.0) * q[candidates])
+            np.add.at(estimated_weight, k, kernel)
+            np.add.at(estimated_sum, k, kernel * bt[start + rows])
+            for side, delta in zip(extents, (dx, -dx, dy, -dy), strict=True):
+                np.maximum.at(side, k, delta[candidates])
+
+            dist2 = dx**2 + dy**2
+            in_radius = on_grid & (dist2 <= nearest_radius**2)
+            rows, _ = np.nonzero(in_radius)
+            k, distances = pixel[in_radius], dist2[in_radius]
+            # Order by grid index, then distance, so each cell has one update.
+            order = np.lexsort((distances, k))
+            sorted_k = k[order]
+            first = order[np.r_[True, sorted_k[1:] != sorted_k[:-1]]] if order.size else order
+            stronger = first[distances[first] < nearest_distance[k[first]]]
+            nearest_distance[k[stronger]] = distances[stronger]
+            nearest_sample[k[stronger]] = sample_offset + start + rows[stronger]
+        sample_offset += len(bt)
+
+    footprint = np.divide(weighted, weights, out=np.full_like(weighted, np.nan), where=weights > 0)
+    # Require nearby observations on both sides of each axis before filling
+    # display-only cells. This is a local screening heuristic, not a hull test.
+    bracketed = np.logical_and.reduce([side >= 0.35 for side in extents])
+    small_gap = (coverage == 0) & bracketed & (estimated_weight > 0)
+    display = footprint.copy()
+    np.divide(estimated_sum, estimated_weight, out=display, where=small_gap)
+    nearest = np.full_like(weighted, np.nan)
+    has_neighbor = nearest_sample >= 0
+    nearest[has_neighbor] = np.concatenate(sample_values)[nearest_sample[has_neighbor]]
+    return Grid(axis, footprint.reshape(count, count), coverage.reshape(count, count),
+                nearest.reshape(count, count), display.reshape(count, count))
+
+
+def channel_bt(fields, channel, pct_theta):
+    if channel == "PCT":
+        return (1 + pct_theta) * fields["V"] - pct_theta * fields["H"]
+    return fields[channel]
+
+
+def horn_coordinates_and_brightness(fields, horn, channel, pct_theta):
+    lat, lon = fields["lat"], fields["lon"]
+    tb = channel_bt(fields, channel, pct_theta)
+    if lat.ndim != 2 or lat.shape[1] < 2 or lon.shape != lat.shape or tb.shape != lat.shape:
+        raise ValueError(f"Horn {horn}: latitude, longitude and brightness must share (scan, sample) shape.")
+    geo_valid = (abs(lat) <= 90) & (lon >= -180) & (lon <= 360)
+    if "valid" in fields:
+        if fields["valid"].shape != lat.shape:
+            raise ValueError(f"Horn {horn}: the valid mask must match (scan, sample).")
+        tb = np.where(fields["valid"], tb, np.nan)
+    return np.where(geo_valid, lat, np.nan), np.where(geo_valid, lon, np.nan), tb
+
+
+def scan_midpoint(horns):
+    for lat, lon, tb in horns.values():
+        valid = np.isfinite(lat) & np.isfinite(lon) & np.isfinite(tb)
+        rows = np.flatnonzero(valid.any(axis=1))
+        if not rows.size:
+            continue
+        row = rows[np.argmin(abs(rows - (lat.shape[0] - 1) / 2))]
+        cols = np.flatnonzero(valid[row])
+        col = cols[np.argmin(abs(cols - (lat.shape[1] - 1) / 2))]
+        longitude = lon[row, col]
+        return float(lat[row, col]), float(longitude - 360 if longitude > 180 else longitude)
+    raise ValueError("No usable observations to center the map on.")
+
+
+def project_scene(horns, stored_center, center, channel, pct_theta):
+    observed = {horn: horn_coordinates_and_brightness(fields, horn, channel, pct_theta)
+                for horn, fields in horns.items()}
+    if center is not None:
+        source = "manual"
+    elif stored_center is not None:
+        center, source = stored_center, "file_metadata"
+    else:
+        center, source = scan_midpoint(observed), "scan_midpoint"
+    swaths = [Swath(*local_xy(lat, lon, *center), tb, horn)
+              for horn, (lat, lon, tb) in observed.items()]
+    return swaths, center, source
+
+
+def read_npz_fields(path, channel):
+    scene = read_scene(path, channel)
+    return scene.horns, scene.center
+
+
+def read_npz(path, center, channel, pct_theta):
+    return project_scene(*read_npz_fields(path, channel), center, channel, pct_theta)[0]
+
+
+def read_h5_fields(path, channel):
+    scene = read_scene(path, channel)
+    return scene.horns, scene.center
+
+
+def read_h5(path, center, channel, pct_theta):
+    return project_scene(*read_h5_fields(path, channel), center, channel, pct_theta)[0]
+
+
+def simulated_truth(x, y):
+    radius = np.hypot(x + 7, y - 3)
+    azimuth = np.arctan2(y - 3, x + 7)
+    wall_radius = 25 + 2.7 * np.cos(azimuth - 0.6) + 1.2 * np.sin(2 * azimuth)
+    wall_depth = 75 + 16 * np.sin(azimuth - 0.9) + 12 * np.cos(2 * azimuth + 0.5)
+    wall = wall_depth * np.exp(-0.5 * ((radius - wall_radius) / 3.2)**2)
+    spiral = np.exp(-0.5 * ((radius - 62 - 8 * np.sin(azimuth - radius / 24)) / 5.6)**2)
+    outer = (27 + 12 * np.cos(azimuth + 0.4)) * spiral
+    cell = 54 * np.exp(-0.5 * (((x - 53) / 6)**2 + ((y + 21) / 10)**2))
+    return 263 - wall - outer - cell + 1.8 * np.sin(x / 15) * np.cos(y / 18)
+
+
+def simulate():
+    """Make A/B scan arcs and compute actual beam averages with quadrature."""
+    rng = np.random.default_rng(7)
+    nodes, weights = np.polynomial.hermite.hermgauss(5)
+    horn_swaths = []
+    for horn, delay, offset in [("A", 0.0, 0.0), ("B", 4.35, 2.15)]:
+        x, scan_y = np.meshgrid(np.arange(-128, 129, 4.9) + offset,
+                                np.arange(-155, 160, 9.6) + delay)
+        y = scan_y + 0.0019 * x**2 + 0.08 * x
+        tx, ty = tangent(x, y)
+        tb = np.zeros_like(x)
+        for i, along in enumerate(nodes * TANGENT_FWHM_KM / (2 * math.sqrt(math.log(2)))):
+            for j, normal in enumerate(nodes * NORMAL_FWHM_KM / (2 * math.sqrt(math.log(2)))):
+                tb += weights[i] * weights[j] / math.pi * simulated_truth(
+                    x + along * tx - normal * ty, y + along * ty + normal * tx)
+        tb += rng.normal(0, 0.7, tb.shape)
+        # Deliberate shared loss across an eyewall segment plus a B-only gap.
+        tb[((x > 10) & (x < 33) & (y > 5) & (y < 21))] = np.nan
+        if horn == "B":
+            tb[(x < -47) & (scan_y > -52) & (scan_y < -33)] = np.nan
+        horn_swaths.append(Swath(x, y, tb, horn))
+    return horn_swaths
+
+
+PALETTE = [(131, 41, 73), (220, 72, 68), (251, 167, 86), (249, 224, 138),
+           (120, 210, 186), (52, 125, 160), (27, 59, 94), (19, 34, 57)]
+MISSING = (12, 20, 32)
+
+
+def palette_grid(values, low, high):
+    normal = np.clip((np.nan_to_num(values, nan=high) - low) / (high - low), 0, 1)
+    anchors = np.linspace(0, 1, len(PALETTE))
+    rgb = np.stack([np.interp(normal, anchors, np.array(PALETTE)[:, i]) for i in range(3)], axis=-1)
+    return np.where(np.isfinite(values)[..., None], rgb, MISSING).astype(np.uint8)
+
+
+def font(size, bold=False):
+    candidates = [
+        "/System/Library/Fonts/STHeiti Medium.ttc" if bold else "/System/Library/Fonts/STHeiti Light.ttc",
+        "NotoSansCJK-Regular.ttc",
+        "DejaVuSans.ttf",
+    ]
+    for file in candidates:
+        try:
+            return ImageFont.truetype(file, size, index=1 if file.startswith("/System") else 0)
+        except OSError:
+            continue
+    return ImageFont.load_default(size=size)
+
+
+def render(panels, axis, path, title, subtitle, unit_label, scale, chinese):
+    size = 510
+    left, top, gap = 65, 190, 34
+    step_x, step_y = size + gap, size + 94
+    width, height = 2 * left + 2 * size + gap, top + 2 * step_y + 116
+    canvas = Image.new("RGB", (width, height), "#142337")
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((0, 0, width, 6), fill="#65d0ba")
+    draw.text((left, 36), title, font=font(48, True), fill="#ffffff")
+    draw.text((left, 105), subtitle, font=font(23), fill="#a9c7d5")
+    low, high = scale
+    for index, (label, detail, values) in enumerate(panels):
+        x, y = left + (index % 2) * step_x, top + (index // 2) * step_y
+        draw.text((x, y-36), label, fill="#e3f5f0", font=font(28, True))
+        if values.dtype.kind in "iu":
+            colors = np.array([MISSING, (250, 184, 103), (81, 190, 169)])
+            rgb = colors[values].astype(np.uint8)
+        else:
+            rgb = palette_grid(values, low, high)
+        image = Image.fromarray(rgb[::-1]).resize((size, size), Image.Resampling.NEAREST)
+        canvas.paste(image, (x, y))
+        draw.rectangle((x, y, x+size, y+size), outline="#436275", width=1)
+        bar_km = 50 if axis[-1] * 2 >= 125 else 20
+        bar_pixels = bar_km * size / ((axis[-1] - axis[0]) * len(axis) / (len(axis)-1))
+        draw.line((x+18, y+size-23, x+18+bar_pixels, y+size-23), fill="white", width=3)
+        draw.text((x+18, y+size-48), f"{bar_km} km", font=font(17), fill="white",
+                  stroke_width=2, stroke_fill="#142337")
+        draw.text((x, y+size+15), detail, font=font(20), fill="#a9c7d5")
+
+    legend_y = top + 2 * step_y - 6
+    legend = palette_grid(np.repeat(np.linspace(low, high, 520)[None, :], 16, axis=0), low, high)
+    canvas.paste(Image.fromarray(legend), (left, legend_y))
+    for value in np.linspace(low, high, 6):
+        x = left + (value - low) / (high - low) * 519
+        draw.line((x, legend_y+16, x, legend_y+22), fill="#a9c7d5", width=1)
+        draw.text((x, legend_y+27), f"{value:.0f}", font=font(17), fill="#d9ebf0", anchor="mt")
+    draw.text((left+540, legend_y-2), unit_label, font=font(20), fill="#d9ebf0")
+    draw.text((left, legend_y+62),
+              "暗色空区表示该面板未赋值。显示网格比足迹细，不能视作仪器分辨率。" if chinese
+              else "Dark gaps are unassigned. Grid spacing is finer than the instrument footprint.",
+              font=font(18), fill="#a9c7d5")
+    canvas.save(path)
+
+
+NATIVE_RANGE = (100, 320)
+# Approximate the Milton reference colorbar. Closely spaced anchors preserve its hard breaks.
+NATIVE_PALETTE = (
+    (100, (7, 24, 65)), (125, (119, 132, 155)), (150, (250, 249, 253)),
+    (160, (221, 199, 243)), (179.99, (164, 101, 222)),
+    (180, (152, 93, 26)), (200, (211, 45, 12)), (211.99, (254, 8, 4)),
+    (212, (232, 194, 0)), (227.99, (245, 241, 0)),
+    (228, (138, 226, 0)), (252.99, (20, 178, 0)),
+    (253, (1, 209, 236)), (270, (3, 98, 205)), (280, (15, 16, 184)),
+    (320, (15, 16, 184)),
+)
+
+
+def native_colors(values, scale):
+    anchors, colors = zip(*NATIVE_PALETTE)
+    values = np.clip(values, *scale)
+    return np.stack([np.interp(values, anchors, channel) for channel in zip(*colors)],
+                    axis=-1).round().astype(np.uint8)
+
+
+def native_samples(swath, width, spacing_matched, instrument=None):
+    """Use each native scan's tangent and keep its own brightness and geometry."""
+    gap = instrument.sample_gap if instrument else 7.5
+    along_km, across_km = instrument.footprint if instrument else (TANGENT_FWHM_KM, NORMAL_FWHM_KM)
+    tx, ty = tangent(swath.x, swath.y, max(12, gap))
+    half_width = along_km / 2
+    left = np.full_like(swath.x, half_width)
+    right = left.copy()
+    if spacing_matched:
+        dx, dy = np.diff(swath.x, axis=1), np.diff(swath.y, axis=1)
+        distance = np.hypot(dx, dy)
+        neighbors = np.isfinite(swath.tb[:, :-1]) & np.isfinite(swath.tb[:, 1:])
+        adjacent = neighbors & (distance > 0) & (distance <= gap)
+        left[:, 1:] = np.where(adjacent, distance / 2, half_width)
+        right[:, :-1] = np.where(adjacent, distance / 2, half_width)
+    margin = max(5, math.hypot(max(half_width, gap / 2) if spacing_matched else half_width, across_km / 2))
+    visible = ((abs(swath.x) <= width / 2 + margin) & (abs(swath.y) <= width / 2 + margin)
+               & np.isfinite(swath.tb) & np.isfinite(tx) & np.isfinite(ty))
+    return np.column_stack([field[visible] for field in
+                            (swath.x, swath.y, tx, ty, swath.tb, left, right)])
+
+
+def draw_native_blocks(samples, width, size, instrument=None):
+    """Assign an overlapping pixel to the nearest footprint in beam coordinates."""
+    owner = np.full((size, size), -1, dtype=np.int32)
+    distance = np.full((size, size), np.inf, dtype=np.float32)
+    step = width / size
+    coords = -width / 2 + (np.arange(size) + 0.5) * step
+    along_km, across_km = instrument.footprint if instrument else (TANGENT_FWHM_KM, NORMAL_FWHM_KM)
+    half_length = across_km / 2
+
+    for idx, (x, y, tx, ty, _tb, left, right) in enumerate(samples):
+        radius = math.hypot(max(left, right), half_length)
+        a, b = np.searchsorted(coords, (x - radius, x + radius))
+        c, d = np.searchsorted(coords, (-y - radius, -y + radius))
+        dx, dy = coords[None, a:b] - x, -coords[c:d, None] - y
+        along = dx * tx + dy * ty
+        across = -dx * ty + dy * tx
+        q = (along / (along_km / 2)) ** 2 + (across / half_length) ** 2
+        section = distance[c:d, a:b]
+        better = (along >= -left) & (along < right) & (abs(across) <= half_length) & (q < section)
+        section[better] = q[better]
+        owner[c:d, a:b][better] = idx
+    return owner
+
+
+def degree_label(value, longitude):
+    if longitude:
+        value = (value + 180) % 360 - 180
+    minutes = int(round(abs(value) * 60))
+    degrees, remainder = divmod(minutes, 60)
+    hemisphere = ("W" if value < 0 else "E") if longitude else ("S" if value < 0 else "N")
+    if not minutes:
+        return "0°"
+    return f"{degrees}°{remainder:02d}′{hemisphere}" if remainder else f"{degrees}°{hemisphere}"
+
+
+def tick_degrees(center, span):
+    intervals = np.array([1, 2, 3, 5, 6, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600, 1200, 2400])
+    ideal = span * 120 / 6
+    step = intervals[np.argmin(abs(np.log(intervals / ideal)))]
+    start = math.ceil((center - span) * 60 / step)
+    stop = math.floor((center + span) * 60 / step)
+    return np.arange(start, stop + 1) * step / 60
+
+
+def draw_geo_grid(plot, width, center):
+    """Draw graticules in the same projection used for the samples."""
+    size = plot.width
+    latitude, longitude = center
+    pad = width / (2 * EARTH_KM) * 180 / math.pi * 1.25
+    lon_pad = min(179, pad / max(0.15, math.cos(math.radians(latitude))))
+    bounds_lat = np.clip([latitude - pad, latitude + pad], -90, 90)
+    lats, lons = np.linspace(*bounds_lat, 97), np.linspace(longitude - lon_pad, longitude + lon_pad, 97)
+    overlay = Image.new("RGBA", plot.size)
+    grid = ImageDraw.Draw(overlay)
+    labels = []
+    for is_lon, values in [(True, tick_degrees(longitude, lon_pad)), (False, tick_degrees(latitude, pad))]:
+        for value in values:
+            if not is_lon and not -90 < value < 90:
+                continue
+            x, y = (local_xy(lats, np.full_like(lats, value), *center) if is_lon else
+                    local_xy(np.full_like(lons, value), lons, *center))
+            px, py = size * (0.5 + x / width), size * (0.5 - y / width)
+            edge, along, at = (py, px, size - 1) if is_lon else (px, py, 0)
+            matches = np.flatnonzero((edge[:-1] - at) * (edge[1:] - at) <= 0)
+            if matches.size:
+                idx = matches[0]
+                if edge[idx] != edge[idx + 1]:
+                    pos = along[idx] + (along[idx + 1] - along[idx]) * (at - edge[idx]) / (edge[idx + 1] - edge[idx])
+                    if 7 <= pos <= size - 7:
+                        labels.append((is_lon, float(pos), degree_label(value, is_lon)))
+            distance = np.r_[0, np.cumsum(np.hypot(np.diff(px), np.diff(py)))]
+            dots = np.arange(0, distance[-1], 5)
+            for xx, yy in zip(np.interp(dots, distance, px), np.interp(dots, distance, py)):
+                if 0 <= xx < size and 0 <= yy < size:
+                    grid.point((xx, yy), fill=(19, 35, 49, 125))
+    plot.paste(overlay, mask=overlay.getchannel("A"))
+    return labels
+
+
+def add_native_labels(plot, owner, samples, width, colors, cutoff):
+    if cutoff is None:
+        return 0
+    size = plot.width
+    draw = ImageDraw.Draw(plot)
+    pixels_per_km = size / width
+    point_font = font(max(12, min(20, round(1.5 * pixels_per_km))))
+    accepted = []
+    for idx in np.argsort(samples[:, 4], kind="stable"):
+        x, y, _tx, _ty, value, *_ = samples[idx]
+        if value > cutoff:
+            break
+        px, py = (0.5 + x / width) * size, (0.5 - y / width) * size
+        label = f"{value:.1f}"
+        box = draw.textbbox((px, py), label, font=point_font, anchor="mm")
+        if box[0] < 2 or box[1] < 2 or box[2] >= size - 2 or box[3] >= size - 2:
+            continue
+        if owner[int(py), int(px)] != idx:
+            continue
+        if any(box[0] < b[2] + 4 and b[0] - 4 < box[2]
+               and box[1] < b[3] + 3 and b[1] - 3 < box[3] for b in accepted):
+            continue
+        luma = float(np.dot(colors[idx], (0.2126, 0.7152, 0.0722)))
+        draw.text((px, py), label, font=point_font, anchor="mm",
+                  fill="#101014" if luma >= 104 else "#ffffff")
+        accepted.append(box)
+    return len(accepted)
+
+
+def render_native(swaths, width, center, path, annotation, args, instrument=None):
+    samples = np.concatenate([native_samples(s, width, args.tile_width == "sample", instrument)
+                              for s in swaths])
+    size, plot_x = 920, 105
+    plot_y = 99 if annotation else 72
+    owner = draw_native_blocks(samples, width, size, instrument)
+    covered = owner >= 0
+    if not np.any(covered):
+        raise ValueError("No usable native sample intersects this map. Check the center and swath.")
+    colors = native_colors(samples[:, 4], args.range)
+    rgb = np.full((size, size, 3), 255, dtype=np.uint8)
+    rgb[covered] = colors[owner[covered]]
+    plot = Image.fromarray(rgb)
+    ticks = draw_geo_grid(plot, width, center)
+    cutoff = None if args.no_labels else args.label_max
+    count = add_native_labels(plot, owner, samples, width, colors, cutoff)
+
+    page = Image.new("RGB", (1160, plot_y + size + 60), "white")
+    page.paste(plot, (plot_x, plot_y))
+    draw = ImageDraw.Draw(page)
+    ink = "#17212a"
+    horn_pair = "".join(s.horn for s in swaths)
+    profile = instrument or INSTRUMENTS["amsr2"]
+    band = profile.band(args.channel)
+    title = "  ".join(filter(None, (profile.title, horn_pair, f"{band} (K)")))
+    if args.demo:
+        title = "模拟眼墙  /  原始扫描色块 (K)"
+    draw.text((plot_x + size / 2, 40), title, font=font(40, True), fill=ink, anchor="mm")
+    if annotation:
+        subtitle_font = font(23)
+        while draw.textlength(annotation, font=subtitle_font) > size and subtitle_font.size > 12:
+            subtitle_font = font(subtitle_font.size - 1)
+        draw.text((plot_x + size / 2, 76), annotation, font=subtitle_font, fill="#425365", anchor="mm")
+    draw.rectangle((plot_x, plot_y, plot_x + size, plot_y + size), outline="#303d47", width=2)
+    for is_lon, pos, label in ticks:
+        if is_lon:
+            x, y = plot_x + pos, plot_y + size
+            draw.line((x, y-8, x, y+2), fill=ink)
+            draw.text((x, y+11), label, font=font(19), fill=ink, anchor="mt")
+        else:
+            x, y = plot_x, plot_y + pos
+            draw.line((x-2, y, x+8, y), fill=ink)
+            draw.text((x-10, y), label, font=font(19), fill=ink, anchor="rm")
+
+    low, high = args.range
+    legend_x = plot_x + size + 24
+    legend = native_colors(np.linspace(high, low, size), args.range)
+    page.paste(Image.fromarray(np.repeat(legend[:, None, :], 33, axis=1)), (legend_x, plot_y))
+    draw.rectangle((legend_x, plot_y, legend_x + 33, plot_y + size), outline="#303d47", width=1)
+    if (low, high) == NATIVE_RANGE:
+        color_ticks = np.arange(low, high, 25)
+    elif 60 <= high - low <= 220:
+        color_ticks = np.arange(math.ceil(low / 20) * 20, high + 0.01, 20)
+    else:
+        color_ticks = np.linspace(low, high, 5)
+    for value in color_ticks:
+        y = plot_y + size * (high - value) / (high - low)
+        draw.line((legend_x+27, y, legend_x+34, y), fill=ink)
+        draw.text((legend_x+42, y), f"{value:g}", font=font(22), fill=ink, anchor="lm")
+    page.save(path, dpi=(160, 160))
+    return {"native_samples": int(np.unique(owner[covered]).size), "value_labels": count}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", nargs="?", type=Path,
+                        help="brightness temperature swath (.nc, .h5[.gz], .npz, CLASS SDR .NS)")
+    parser.add_argument("--sensor", type=sensor_key, default="auto",
+                        choices=["auto", *INSTRUMENTS],
+                        help="detect from data or select an instrument (WSF-M is an alias of MWI)")
+    parser.add_argument("--demo", action="store_true", help="simulate a known eyewall and missing scans")
+    parser.add_argument("--center", nargs=2, type=float, metavar=("LAT", "LON"),
+                        help="override the automatic map center")
+    parser.add_argument("--width-km", type=float)
+    parser.add_argument("--step-km", type=float, default=1.0)
+    parser.add_argument("--channel", choices=["H", "V", "PCT"], default="H")
+    parser.add_argument("--pct-theta", type=float, default=0.818,
+                        help="PCT=(1+theta)*V-theta*H, legacy 85 GHz coefficient by default")
+    parser.add_argument("--range", nargs=2, type=float, metavar=("MIN", "MAX"))
+    parser.add_argument("--layout", choices=["native", "comparison"],
+                        help="single native-sample chart or four-panel gridding comparison")
+    parser.add_argument("--tile-width", choices=["sample", "nominal"], default="sample",
+                        help="scan-matched width or nominal instrument footprint in native layout")
+    parser.add_argument("--label-max", type=float, default=220, help="maximum K to label in native layout")
+    parser.add_argument("--no-labels", action="store_true", help="hide values in native layout")
+    parser.add_argument("--label", default="", help="storm and observation time to show on the image")
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--grid", type=Path, help="also save numerical results as a compressed NPZ")
+    parser.add_argument("--zh", action="store_true", help="Chinese chart labels (macOS STHeiti or Noto CJK)")
+    args = parser.parse_args()
+    if args.demo == (args.input is not None):
+        parser.error("Choose either --demo or one input file.")
+    args.layout = args.layout or ("comparison" if args.demo else "native")
+    native = args.layout == "native"
+    if args.width_km is None:
+        args.width_km = 100 if native else 200
+    if args.range is None:
+        args.range = NATIVE_RANGE if native else (155, 280)
+    if not (math.isfinite(args.step_km) and 0.25 <= args.step_km <= 10
+            and math.isfinite(args.width_km) and 20 <= args.width_km <= 1400):
+        parser.error("Choose a width of 20–1400 km and a grid step of 0.25–10 km.")
+    if not all(map(math.isfinite, args.range)) or args.range[0] >= args.range[1]:
+        parser.error("The plot range must be finite and increasing.")
+    if not all(map(math.isfinite, (args.pct_theta, args.label_max))):
+        parser.error("The PCT coefficient and annotation threshold must be finite.")
+    if args.center is not None and not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180):
+        parser.error("--center latitude must be within ±90 and longitude within ±180 degrees.")
+    try:
+        scene = None
+        if args.demo:
+            instrument = INSTRUMENTS["amsr2"]
+            swaths, center, center_source = simulate(), (0, 0), "simulation"
+        else:
+            scene = read_scene(args.input, args.channel, args.sensor)
+            instrument = scene.instrument
+            swaths, center, center_source = project_scene(
+                scene.horns, scene.center, args.center, args.channel, args.pct_theta)
+        band = instrument.band(args.channel)
+        instrument_label = f"{instrument.title} {band}"
+        if center_source == "scan_midpoint":
+            print("文件未带风暴中心，已按扫描带中部出图。完整轨道可用 --center 指定风暴附近。"
+                  if args.zh else "No storm center in the file. Using the scan midpoint. Use --center to crop.",
+                  file=sys.stderr)
+        stats = {
+            "source": "synthetic" if args.demo else args.input.name,
+            "center_latlon": None if args.demo else center,
+            "center_source": center_source,
+            "channel": "simulated TB" if args.demo else args.channel,
+            "pct_theta": args.pct_theta if not args.demo and args.channel == "PCT" else None,
+            "layout": args.layout,
+            "sensor": instrument.key,
+            "product": scene.product if scene else "simulation",
+            "frequency_ghz": instrument.frequency,
+            "band": band,
+            "nominal_footprint_km": instrument.footprint,
+            "source_time_utc": scene.time_utc if scene else None,
+        }
+        if native:
+            subtitle = args.label.strip()
+            if args.demo and not subtitle:
+                subtitle = "合成亮温场  /  模拟过境"
+            stats.update(render_native(swaths, args.width_km, center, args.out, subtitle, args, instrument))
+            if not args.grid:
+                print(json.dumps(stats, indent=2, ensure_ascii=False))
+                return
+        radius = max(6, instrument.footprint[1] / 2)
+        both = regrid(swaths, args.width_km, args.step_km, radius, instrument)
+        one = regrid(swaths[:1], args.width_km, args.step_km, radius, instrument) if len(swaths) > 1 else both
+        if not np.any(both.coverage):
+            raise ValueError("No usable observation footprint intersects this plot. Check the center and swath.")
+        joined = "+".join(swath.horn for swath in swaths) or instrument_label
+        pct_note = f"theta={args.pct_theta:g}" if args.channel == "PCT" else ""
+        if args.demo:
+            t_x, t_y = np.meshgrid(both.axis, both.axis)
+            first = simulated_truth(t_x, t_y)
+        else:
+            first = both.nearest
+        cover_1, cover_both = 100 * np.mean(one.coverage > 0), 100 * np.mean(both.coverage > 0)
+        quality = np.where(both.coverage > 0, 2, np.isfinite(both.display)).astype(np.uint8)
+        estimated = 100 * np.mean(quality == 1)
+        if args.zh:
+            if args.demo:
+                panels = [
+                    ("模拟真值", "设定有一圈完整的低亮温眼墙", first),
+                    ("A+B · 最近邻", "半径 6 km，可能跨过扫描空隙", both.nearest),
+                    ("A+B · 足迹加权", f"仅显示标称足迹内｜覆盖 {cover_both:.1f}%", both.brightness),
+                    ("A+B · 局部补格", f"两侧都有近邻才补格｜估算 {estimated:.1f}%", both.display),
+                ]
+            else:
+                panels = [
+                    (f"{joined} · 最近邻", f"半径 {radius:g} km", first),
+                    (f"{joined} · 足迹加权", f"覆盖图幅 {cover_both:.1f}%", both.brightness),
+                    (f"{joined} · 局部补格", f"两侧都有近邻才补格｜估算 {estimated:.1f}%", both.display),
+                    ("数据来源掩膜", "绿：足迹覆盖   橙：局部估算   暗色：留空", quality)
+                ]
+            title = "台风微波制图 · 足迹感知重采样"
+            subtitle = (("模拟验证  /  非卫星实测" if args.demo else
+                         f"{instrument_label}   {pct_note}   {args.label}") +
+                        f"  /  显示网格 {args.step_km:g} km")
+            unit_label = "亮温尺度（K）"
+        else:
+            panels = [
+                ("Synthetic truth" if args.demo else f"{joined}: nearest neighbor",
+                 "Prescribed continuous cold ring" if args.demo else f"Search radius: {radius:g} km", first),
+                (f"{joined}: nearest neighbor" if args.demo else f"{joined}: footprints",
+                 f"Search radius: {radius:g} km" if args.demo else f"Footprint coverage: {cover_both:.1f}%",
+                 both.nearest if args.demo else both.brightness),
+                (f"{joined}: footprints" if args.demo else f"{joined}: local filling",
+                 f"Footprint coverage: {cover_both:.1f}%" if args.demo else f"Estimated: {estimated:.1f}%",
+                 both.brightness if args.demo else both.display),
+                (f"{joined}: local filling" if args.demo else "Support mask",
+                 f"Estimated: {estimated:.1f}%" if args.demo else "Teal: footprint / orange: estimated / dark: blank",
+                 both.display if args.demo else quality),
+            ]
+            title = "Microwave footprint gridding"
+            subtitle = (("Synthetic swath / no satellite observations" if args.demo else
+                         f"{instrument_label} {pct_note} {args.label}") +
+                        f"  /  {args.step_km:g} km grid")
+            unit_label = "Brightness temperature (K)"
+        if not native:
+            render(panels, both.axis, args.out, title, subtitle, unit_label, args.range, args.zh)
+        stats.update({
+            "grid_spacing_km": args.step_km,
+            "first_horn_coverage": float(cover_1 / 100),
+            "combined_coverage": float(cover_both / 100),
+            "estimated_only": float(estimated / 100),
+            "nearest_without_nominal_footprint": float(np.mean(np.isfinite(both.nearest) & (both.coverage == 0))),
+        })
+        if args.demo:
+            both_covered = np.isfinite(both.brightness)
+            common = one.coverage > 0
+            stats["combined_rmse_k_on_combined_coverage"] = float(np.sqrt(np.mean(
+                (both.brightness[both_covered] - first[both_covered])**2)))
+            stats["first_horn_rmse_k_on_shared_coverage"] = float(np.sqrt(np.mean(
+                (one.brightness[common] - first[common])**2)))
+            stats["combined_rmse_k_on_shared_coverage"] = float(np.sqrt(np.mean(
+                (both.brightness[common] - first[common])**2)))
+            shared = np.isfinite(both.display) & np.isfinite(both.nearest)
+            stats["nearest_rmse_k_on_shared_display"] = float(np.sqrt(np.mean(
+                (both.nearest[shared] - first[shared])**2)))
+            stats["display_rmse_k_on_shared_display"] = float(np.sqrt(np.mean(
+                (both.display[shared] - first[shared])**2)))
+        if args.grid:
+            arrays = dict(axis_km=both.axis, tb=both.brightness, coverage=both.coverage,
+                          display_tb=both.display, quality=quality,
+                          first_horn_tb=one.brightness, first_horn_coverage=one.coverage,
+                          nearest_tb=both.nearest, metadata=json.dumps(stats))
+            if args.demo:
+                arrays["truth"] = first
+            np.savez_compressed(args.grid, **arrays)
+        print(json.dumps(stats, indent=2, ensure_ascii=False))
+    except (OSError, ValueError, KeyError) as error:
+        parser.exit(1, f"Error: {error}\n")
+
+
+if __name__ == "__main__":
+    main()

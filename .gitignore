@@ -1,0 +1,8 @@
+.DS_Store
+._*
+__pycache__/
+*.py[cod]
+.venv/
+微波制图/.venv/
+微波制图/__pycache__/
+.pytest_cache/
