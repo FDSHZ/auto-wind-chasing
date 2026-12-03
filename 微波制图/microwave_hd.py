@@ -54,9 +54,10 @@ def tangent(x, y, max_gap=12):
     left = np.maximum(np.arange(x.shape[1]) - 1, 0)
     right = np.minimum(np.arange(x.shape[1]) + 1, x.shape[1] - 1)
     dx, dy = x[:, right] - x[:, left], y[:, right] - y[:, left]
-    # Do not estimate the angle across a missing geolocation or a large jump.
-    for neighbor in (left, right):
-        rx, ry = x[:, neighbor] - x, y[:, neighbor] - y
+    # Keep one-sided differences in scan order across missing geolocations or large jumps.
+    current = slice(None)
+    for start, end in ((left, current), (current, right)):
+        rx, ry = x[:, end] - x[:, start], y[:, end] - y[:, start]
         r = np.hypot(rx, ry)
         replace = ((~np.isfinite(dx) | ~np.isfinite(dy)) | (np.hypot(dx, dy) > 2 * max_gap)) & (r > 0) & (r <= max_gap)
         dx, dy = np.where(replace, rx, dx), np.where(replace, ry, dy)

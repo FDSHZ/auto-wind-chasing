@@ -98,8 +98,8 @@ else
   channel="${${channel:-$default_channel}:u}"
   printf '画面宽度，单位 km（回车默认 %s）：' "$default_width"
   IFS= read -r width || exit 0
-  if (( ${#center[@]} == 0 )) && [[ "${input:l}" == *.ns || "${input:l}" == *.ns.gz ]]; then
-    printf '裁图中心（纬度 经度，空格分隔。南纬、西经用负数。回车使用扫描带中部）：'
+  if (( ${#center[@]} == 0 )); then
+    printf '裁图中心（纬度 经度，空格分隔。南纬、西经用负数。直接回车使用文件内置中心，无内置中心则使用扫描带中部）：'
     IFS=$' \t' read -r center_lat center_lon || exit 0
     if [[ -n "$center_lat" && -z "$center_lon" ]]; then
       print -u2 -r -- '裁图中心需要两个数字，例如 -9.45 -163.8。'

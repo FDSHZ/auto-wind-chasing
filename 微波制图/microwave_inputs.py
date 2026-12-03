@@ -169,7 +169,10 @@ def read_jaxa(file, datasets, channel, instrument):
         if quality is not None and quality.shape == fields["lat"].shape:
             fields["valid"] = quality == 0
         horns[horn] = fields
-    return Scene(horns, metadata_center(file.attrs), instrument, "JAXA AMSR2 L1B")
+    time_keys = ("ObservationStartDateTime", "time_coverage_start", "ApproximateSceneTimeUTC")
+    times = (as_text(file.attrs.get(key)) for key in time_keys)
+    time_utc = next((time for time in times if time), None)
+    return Scene(horns, metadata_center(file.attrs), instrument, "JAXA AMSR2 L1B", time_utc)
 
 
 def read_amsr3_l1b(file, channel, instrument):
@@ -181,7 +184,9 @@ def read_amsr3_l1b(file, channel, instrument):
         fields = fields_at(file, lat_name, f"Longitude_P89{horn}")
         for pol in needed_channels(channel):
             name = f"Tb_Ch89{horn}{pol}"
-            fields[pol] = cleaned_tb(hdf_array(file[name], fallback_scale=0.01))
+            tb = file[name]
+            scale = 0.01 if tb.dtype.kind in "iu" else 1.0
+            fields[pol] = cleaned_tb(hdf_array(tb, fallback_scale=scale))
             if f"{name}_Quality" in file:
                 good = file[f"{name}_Quality"][...] == 0
                 fields["valid"] = fields.get("valid", True) & good
