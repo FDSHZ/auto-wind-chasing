@@ -5,6 +5,8 @@ __pycache__/
 .venv/
 微波制图/.venv/
 微波制图/__pycache__/
+自动德法/缓存/
+自动德法/__pycache__/
 .pytest_cache/
 
 # Exclude local literature and large observation datasets
@@ -12,3 +14,5 @@ __pycache__/
 *.h5
 *.npz
 *.nc
+*.DAT
+*.DAT.bz2

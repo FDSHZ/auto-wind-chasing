@@ -1,0 +1,125 @@
+from pathlib import Path
+import sys
+import unittest
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dvorak_dt as d
+
+
+Y, X = np.mgrid[-80:80.5:.5, -80:80.5:.5]
+R = np.hypot(X, Y)
+
+
+def ellipse(a, b, temp=15, wall=-66, outer=64):
+    return np.where((X/a)**2+(Y/b)**2 < 1, temp, np.where(R < outer, wall, 25))
+
+
+class TestDT(unittest.TestCase):
+    def test_bd(self):
+        t = [-81, -80.5, -75.5, -69.5, -63.5, -53.5, -41.5, -30.5, 8.99, 9, 30, 35]
+        self.assertEqual(d.bd_gray(t).tolist(), [85,135,255,0,160,110,60,202,109,242,48,48])
+
+    def test_thresholds(self):
+        for level, limit, number in zip(["CMG","W","B","LG","MG","DG","OW"],
+                                        [30,30,30,24,24,18,18], [6.5,6,5.5,5,4.5,4.5,4]):
+            self.assertEqual(d.eye_number({level: limit}), (level, number))
+            self.assertEqual(d.eye_number({level: limit-.01}), (None, None))
+        for outer, expected in [(39, "LG"), (41, "B")]:
+            t = np.where(R < 10, 10, np.where(R < outer, -65, -60))
+            self.assertEqual(d.eye(t, .5)["E_level"], expected)
+
+    def test_two_rings(self):
+        t = np.where(R < 10, 12., np.where(R < 15, -67, np.where(R < 40, -58, 20)))
+        r = d.eye(t, .5)
+        self.assertEqual((r["E_level"], r["ring"], r["E"], r["EA"], r["CF"]),
+                         ("LG", "B", 5, 1, 6))
+        self.assertLess(r["widths_nmi"]["B"], 6)
+        self.assertGreater(r["widths_nmi"]["LG"], 24)
+
+    def test_shape(self):
+        big = d.eye(ellipse(24, 24), .5)
+        self.assertGreater(big["major_nmi"], 45)
+        self.assertEqual((big["raw_EA"], big["EA"]), (1, 0))
+        narrow = d.eye(ellipse(18, 9), .5)
+        self.assertAlmostEqual(narrow["ratio"], .5, delta=.04)
+        self.assertEqual((narrow["raw_EA"], narrow["EA"]), (1, -.5))
+        negative = d.eye(ellipse(18, 9, -59), .5)
+        self.assertEqual((negative["raw_EA"], negative["EA"]), (-.5, -.5))
+        weak = d.eye(ellipse(18, 9, wall=-45), .5)
+        self.assertEqual((weak["E"], weak["EA"]), (4.5, 0))
+
+    def test_embedded(self):
+        for offset, expected in [(10, 5), (18, 4.5), (24, 4), (30, None)]:
+            dist = np.hypot(X-offset, Y)
+            t = np.where(dist < 47, -66, np.where(dist < 50, -59, np.where(dist < 52, -37, 22)))
+            r = d.embc(t, .5)
+            self.assertAlmostEqual(r["depths_nmi"]["B"], 47-offset, delta=.3)
+            self.assertEqual(r["CF"], expected)
+        self.assertIsNone(d.embc(np.where(R < 1, 20, -82), .5)["CF"])
+
+    def test_center_and_open_ocean(self):
+        radius = np.hypot(X-11, Y+6)
+        t = np.where(radius < 7, 12., np.where(radius < 26, -74, 30))
+        np.testing.assert_allclose(d.find_eye(t, .5), (148, 182), atol=.1)
+        t[147:150, 182:] = 30
+        self.assertIsNone(d.find_eye(t, .5))
+
+    def test_branches_and_gaps(self):
+        mask = np.zeros((360, 40), bool)
+        mask[:, 15:30] = True
+        mask[10:20, 5:10] = True
+        mask[9, 5:15] = True
+        inside, outside = d.closed_run(mask)
+        self.assertEqual((outside-inside).min(), 15)
+        mask[180] = False
+        mask[180, :10] = True
+        self.assertIsNone(d.closed_run(mask))
+
+    def test_cdg(self):
+        result = d.eye(ellipse(12, 12, wall=-85), .5)
+        self.assertEqual((result["ring"], result["CF"]), ("CMG", 7.5))
+
+    def test_disjoint_rings(self):
+        t = np.select([R < 10, R < 18, R < 23, R < 50], [15, -68, -58, -68], 25)
+        result = d.eye(t, .5)
+        self.assertEqual((result["E_level"], result["ring"]), ("LG", "B"))
+        self.assertAlmostEqual(result["widths_nmi"]["B"], 27, delta=1)
+        self.assertAlmostEqual(result["major_nmi"], 20, delta=1)
+
+    def test_double_eyewall(self):
+        t = np.select([R < 10, R < 18, R < 23, R < 58], [15, -68, -58, -68], 25)
+        result = d.eye(t, .5)
+        self.assertAlmostEqual(result["widths_nmi"]["B"], 35, delta=1)
+        self.assertEqual((result["E_level"], result["E"]), ("B", 5.5))
+        self.assertAlmostEqual(result["major_nmi"], 20, delta=1)
+        # A cold bridge forces both paths to share a seed.
+        t[(X > 0) & (abs(Y) < 2) & (R >= 18) & (R < 23)] = -68
+        bridged = d.eye(t, .5)
+        self.assertAlmostEqual(bridged["widths_nmi"]["B"], 35, delta=1)
+        self.assertAlmostEqual(bridged["major_nmi"], 20, delta=1)
+
+    def test_hub_cloud(self):
+        t = ellipse(10, 10, temp=0)
+        t[(R < 10) & (X > 5)] = 15
+        t[R < 3] = -35
+        center = d.find_eye(t, .5)
+        np.testing.assert_allclose(center, (160, 160), atol=.1)
+        result = d.eye(t, .5, center)
+        self.assertAlmostEqual(result["widths_nmi"]["DG"], 54, delta=1)
+        self.assertEqual(result["eye_c"], 15)
+
+    def test_stadium_eye(self):
+        for cold in (-83, -78):
+            with self.subTest(cold=cold):
+                t = ellipse(10, 10, wall=-72)
+                t[(R >= 24) & (R < 27)] = cold
+                result = d.eye(t, .5)
+                self.assertEqual((result["ring"], result["EA"]), ("W", 1))
+                self.assertAlmostEqual(result["major_nmi"], 20, delta=1)
+
+    def test_cold_floor_does_not_count_as_wall(self):
+        t = ellipse(15, 15, temp=-60, wall=-67, outer=34)
+        result = d.eye(t, .5)
+        self.assertEqual(result["E_level"], "DG")
+        self.assertLess(result["widths_nmi"]["LG"], 20)
