@@ -1,9 +1,11 @@
 from datetime import datetime, timezone
+from io import StringIO
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dvorak_rules as r
@@ -161,6 +163,99 @@ class Rules(unittest.TestCase):
         self.assertEqual(r.analyze(hist, dict(utc=at(24), CF=5, unclear_dt=True))["FT"], 4)
         with self.assertRaisesRegex(ValueError, "交集为空"):
             r.analyze(rows((0, 2), (18, 7)), dict(utc=at(24), manual_dt=5))
+
+
+class Seed(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.directory = Path(folder.name)
+        self.path = self.directory / "测试.json"
+
+    def insert(self, hour, **options):
+        data = dict(utc=at(hour), CF=4., pattern="embc", trend="S")
+        return r.record("测试", data, directory=self.directory, **options)
+
+    def test_seed_and_followup(self):
+        for values, expected in [
+            ([4.5], [4.5]*4),
+            ([4, 5.5], [4, 4.5, 5.5, 5.5]),
+            ([5.5, 4], [5.5, 5, 4, 4]),
+            ([4, 4.5, 5, 3.5], [4, 4.5, 5, 3.5]),
+        ]:
+            with self.subTest(values=values):
+                first = self.insert(0, seed=values)
+                history = json.loads(self.path.read_bytes())
+                self.assertEqual([row["utc"] for row in history],
+                                 [r.stamp(at(t)) for t in range(-24, 1, 6)])
+                self.assertEqual([row["FT"] for row in history if row.get("seeded")], expected)
+                follow = self.insert(6)
+                for frame, met in zip((first, follow), expected[:2]):
+                    self.assertEqual((frame["MET"], frame["DT"]), (met, 4))
+                    self.assertNotIn("缺少 24h 记录，MET 暂取前次 FT", frame["triggers"])
+                self.path.unlink()
+
+    def test_weakening(self):
+        first = self.insert(0, seed=[6, 5.5])
+        history = json.loads(self.path.read_bytes())
+        self.assertEqual([row["FT"] for row in history[:-1]], [6, 6, 5.5, 5.5])
+        self.assertEqual([row["CI"] for row in history[:-1]], [6]*4)
+        self.assertEqual((first["FT"], first["CI"]), (5, 5.5))
+        self.assertEqual(self.insert(6)["CI"], 5.5)
+
+    def test_replace_and_protect(self):
+        self.insert(0, seed=[6])
+        self.insert(0, seed=[4])
+        history = json.loads(self.path.read_bytes())
+        self.assertEqual([(row["FT"], row["CI"]) for row in history], [(4, 4)]*5)
+        self.insert(6)
+        before = self.path.read_bytes()
+        for hour in (0, 6, 12):
+            with self.assertRaisesRegex(ValueError, "已有其他时次的真实记录"):
+                self.insert(hour, seed=[5])
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_readonly(self):
+        self.assertEqual(self.insert(0, seed=[4], dry_run=True)["MET"], 4)
+        self.assertFalse(self.path.exists())
+        self.insert(0, seed=[4])
+        before = self.path.read_bytes()
+        for options in (dict(dry_run=True), dict(history_file=self.path)):
+            self.assertEqual(self.insert(0, seed=[5], **options)["MET"], 5)
+            self.assertEqual(self.path.read_bytes(), before)
+
+    def test_invalid_seed(self):
+        count_error = "--seed 仅接受 1、2 或 4 个历史 FT 值"
+        for storm, init, values, error in [
+            (None, False, [4], "--seed 必须配合 --storm 使用"),
+            ("测试", True, [4], "--seed 与 --init 互斥"),
+            ("测试", False, [4]*3, count_error),
+            ("测试", False, [4]*5, count_error),
+            ("测试", False, [4, 4.2], "步长 0.5"),
+            ("测试", False, [8.5], "1.0–8.0"),
+        ]:
+            with self.subTest(values=values, error=error):
+                with self.assertRaisesRegex(ValueError, error):
+                    r.record(storm, dict(utc=at(0), init=init), seed=values, directory=self.directory)
+                argv = ["dvorak_dt.py", "--seed", *map(str, values)]
+                if storm:
+                    argv.extend(["--storm", storm])
+                if init:
+                    argv.append("--init")
+                with patch.object(sys, "argv", argv), patch.object(sys, "stderr", StringIO()) as err:
+                    with self.assertRaises(SystemExit) as exit_info:
+                        dt.main()
+                    self.assertEqual(exit_info.exception.code, 2)
+                    self.assertIn(error, err.getvalue())
+
+    def test_prompt(self):
+        with patch.object(r, "RECORDS", self.directory):
+            for prompt in ("首次建档规则参数", "可选规则参数"):
+                with patch("builtins.input", side_effect=["2026-01-01T00:00 12 120", "测试", ""]) as ask:
+                    dt.interactive_args("2")
+                    self.assertEqual(ask.call_count, 3)
+                    self.assertIn(prompt, ask.call_args.args[0])
+                self.path.touch()
 
 
 class Live(unittest.TestCase):

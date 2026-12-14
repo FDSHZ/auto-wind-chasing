@@ -407,7 +407,10 @@ def interactive_args(entry):
     storm = input(f"风暴 ID（回车使用 {storm or '单帧模式'}）：").strip() or storm
     if storm:
         args.extend(["--storm", storm])
-        args.extend(shlex.split(input("可选规则参数（如 --trend D --rate rapid）：")))
+        prompt = "可选规则参数（如 --trend D --rate rapid）："
+        if not (rules.RECORDS / f"{storm}.json").exists():
+            prompt = "首次建档规则参数（初生扰动直接回车；半途切入示例 --seed 4.5 5.0 --trend D）："
+        args.extend(shlex.split(input(prompt)))
     return args
 
 
@@ -420,6 +423,8 @@ def main():
     parser.add_argument("--interactive")
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--storm")
+    parser.add_argument("--seed", nargs="+", type=float, metavar="FT",
+                        help="半途起报，提供 1、2 或 4 个历史 FT 值")
     parser.add_argument("--trend", choices=["D", "S", "W"])
     parser.add_argument("--rate", choices=rules.RATES)
     parser.add_argument("--bf", type=float, choices=[.5, 1.])
@@ -436,7 +441,15 @@ def main():
     parser.add_argument("--pattern", choices=["auto", "eye", "embc"], default="auto")
     parser.add_argument("--no-auto-eye", action="store_true")
     parser.add_argument("--search", type=float, default=45, help="搜眼半宽 nmi")
-    args = parser.parse_args()
+    def parse_args(options=None):
+        args = parser.parse_args(options)
+        try:
+            rules.validate_seed(args.storm, args.init, args.seed)
+        except ValueError as exc:
+            parser.error(str(exc))
+        return args
+
+    args = parse_args()
     if args.list_storms:
         print(json.dumps(hsd.active_storms(), ensure_ascii=False, indent=2))
         return
@@ -446,7 +459,7 @@ def main():
         options = interactive_args(args.interactive)
         if options is None:
             return
-        args = parser.parse_args(options)
+        args = parse_args(options)
     if not args.center:
         parser.error("请指定 --center 纬度 经度")
     if args.storm and args.local and args.utc == "latest":
@@ -515,7 +528,7 @@ def main():
                       CF=report["CF"])
         report.pop("note")
         report.pop("prerequisite", None)
-        report.update(rules.record(args.storm, inputs, dry_run=args.dry_run,
+        report.update(rules.record(args.storm, inputs, seed=args.seed, dry_run=args.dry_run,
                                    history_file=args.history_file), storm=args.storm)
     render(path, t, center, step, report)
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))

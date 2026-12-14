@@ -29,6 +29,28 @@ def grade(value):
     return value
 
 
+def expand_seed(values):
+    if len(values) not in (1, 2, 4):
+        raise ValueError("--seed 仅接受 1、2 或 4 个历史 FT 值")
+    values = [grade(value) for value in values]
+    if len(values) == 1:
+        return values * 4
+    if len(values) == 2:
+        a, b = values
+        return [a, a + int(b - a) / 2, b, b]
+    return values
+
+
+def validate_seed(storm, init, seed):
+    if seed is None:
+        return None
+    if not storm:
+        raise ValueError("--seed 必须配合 --storm 使用")
+    if init:
+        raise ValueError("--seed 与 --init 互斥")
+    return expand_seed(seed)
+
+
 def bounded(value):
     return max(1., min(8., value))
 
@@ -186,18 +208,25 @@ def analyze(history, data):
                 wind_jma_10min_kt=JMA[index], triggers=triggers, inputs=data)
 
 
-def record(storm, data, *, dry_run=False, history_file=None, directory=RECORDS):
+def record(storm, data, *, seed=None, dry_run=False, history_file=None, directory=RECORDS):
+    seed = validate_seed(storm, data.get("init"), seed)
     if not re.fullmatch(r"[\w-][\w.-]*", storm):
         raise ValueError("风暴 ID 只能包含文字、数字、下划线、点和连字符")
     path = Path(history_file) if history_file else directory / (storm + ".json")
     rows = json.loads(path.read_text(encoding="utf-8")) if history_file or path.exists() else []
     keyed = {}
+    key = stamp(data["utc"])
+    if seed is not None:
+        if any(not row.get("seeded") and stamp(row["utc"]) != key for row in rows):
+            raise ValueError("已有其他时次的真实记录，不能使用 --seed")
+        now = instant(key)
+        rows = [dict(utc=stamp((now - hours * HOUR).isoformat()), FT=ft, seeded=True)
+                for hours, ft in zip((24, 18, 12, 6), seed)]
     for row in rows:
         row["FT"] = grade(row["FT"])
         if "CI" in row:
             row["CI"] = grade(row["CI"])
         keyed[stamp(row["utc"])] = row
-    key = stamp(data["utc"])
     keyed[key] = {"inputs": data}
     result = []
     start = 0
@@ -207,9 +236,10 @@ def record(storm, data, *, dry_run=False, history_file=None, directory=RECORDS):
         row = keyed[utc]
         if row.get("inputs", {}).get("init"):
             start = len(result)
-        if instant(utc) >= instant(key):
+        replay = instant(utc) >= instant(key)
+        if replay and not row.get("seeded"):
             row = analyze(result[start:], row["inputs"])
-        elif "CI" not in row:
+        elif "CI" not in row or replay:
             row["CI"] = intensity(result[start:], instant(utc), row["FT"],
                                   row.get("ci_rule", data.get("ci_rule", "beven")))
         if utc == key:
