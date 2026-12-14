@@ -165,6 +165,138 @@ class Rules(unittest.TestCase):
             r.analyze(rows((0, 2), (18, 7)), dict(utc=at(24), manual_dt=5))
 
 
+class FlexibleWindows(unittest.TestCase):
+    def test_interpolation_and_rate(self):
+        for gap in (9, 15):
+            hist = rows((0, 4), (gap, 5))
+            out = r.analyze(hist, dict(utc=at(24 + gap/4), trend="S"))
+            self.assertEqual(out["MET"], 4.5)
+            self.assertIn("24h 基准内插", out["triggers"])
+        self.assertEqual(r.rate_for(rows((0, 3), (15, 3), (27, 4.5), (33, 5)), "D"), "rapid")
+        self.assertIsNone(r.reference(rows((0, 3), (25, 4)), r.instant(at(36)), 24))
+
+    def test_embc(self):
+        def check(hist):
+            return r.analyze(hist, dict(utc=at(24), pattern="embc", CF=4))
+        self.assertEqual(check(rows((6, 3), (15, 4)))["DT"], 4)
+        self.assertIsNone(check(rows((15, 4)))["DT"])
+        self.assertIsNone(check(rows((9, 3)))["DT"])
+        self.assertIsNone(check(rows((-1, 4)))["DT"])
+        out = check(rows((9, 3.5)))
+        self.assertEqual(out["DT"], 4)
+        self.assertIn("EMBC 参考最近前序记录", out["triggers"])
+
+    def test_continuous_limits(self):
+        for gap, width, change in [(9, 1.25, 1), (15, 1.75, 1.5), (3, .75, .5)]:
+            for sign in (1, -1):
+                hist = rows((0, 4 + sign), (24-gap, 4))
+                out = r.analyze(hist, dict(utc=at(24), manual_dt=4+3*sign))
+                self.assertEqual(out["FT"], 4 + sign*change)
+                self.assertIn(f"触发 {gap:.1f}h ±{width:.2f}", out["triggers"])
+        first = r.analyze(rows((0, 1.5)), dict(utc=at(9), manual_dt=5))
+        self.assertIn("触发 9.0h ±1.00", first["triggers"])
+        with self.assertRaisesRegex(ValueError, "交集为空"):
+            r.analyze(rows((0, 4), (20, 3.5), (21, 5)), dict(utc=at(24)))
+
+
+class Catchup(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        directory = Path(folder.name)
+        self.path = directory / "测试.json"
+        self.raw = json.dumps([dict(utc=at(0), FT=4, center=[12, 120], trend="S")])
+        self.path.write_text(self.raw, encoding="utf-8")
+        self.mock(r, "RECORDS", directory)
+        self.download = self.mock(h, "download")
+        self.download.side_effect = lambda utc, *args: (r.instant(utc), ["fixture"])
+        self.mock(h, "read_hsd").return_value = (dict(band_num=13), None)
+        self.mock(h, "sample").return_value = dt.np.zeros((3, 3))
+        self.mock(dt, "grid").return_value = (12, 120)
+        self.mock(h, "required_segments").return_value = [4]
+        self.mock(dt, "find_eye").return_value = None
+        self.mock(dt, "embc").side_effect = lambda *args: dict(pattern="embc", CF=4.5)
+        self.render = self.mock(dt, "render")
+
+    def mock(self, obj, name, *values):
+        ctx = patch.object(obj, name, *values)
+        self.addCleanup(ctx.stop)
+        return ctx.start()
+
+    def run_cli(self, *extra, hour=18):
+        argv = ["dt", "--catchup", "--storm", "测试", "--utc", at(hour),
+                "--center", "13", "122", *extra]
+        with patch.object(sys, "argv", argv), patch.object(sys, "stdout", StringIO()) as out:
+            dt.main()
+            return json.loads(out.getvalue())
+
+    def test_dateline_and_windows(self):
+        lat, lon = dt.interpolate_center([10, 179], [10, -179], .5)
+        self.assertGreater(lat, 10)
+        self.assertAlmostEqual(abs(lon), 180)
+        self.assertEqual(list(dt.missing_slots(rows((10.5, 4)), r.instant(at(4.5)),
+                                               r.instant(at(19.5)))), [])
+        self.assertEqual(list(dt.missing_slots([], BASE, r.instant(at(7.5)))), [])
+        self.assertEqual(len(list(dt.missing_slots([], BASE, r.instant(at(48))))), 7)
+
+    def test_backfills_and_isolation(self):
+        out = self.run_cli("--manual-dt", "6", "--pt", "5", "--bf", "1",
+                           "--rate", "rapid", "--ci-rule", "1984", "--allow-ri")
+        self.assertEqual(out["backfilled"], [r.stamp(at(t)) for t in (6, 12)])
+        self.assertEqual(out["DT"], 6)
+        self.assertEqual(self.render.call_count, 3)
+        history = json.loads(self.path.read_bytes())
+        self.assertEqual([row.get("DT") for row in history], [None, None, 4.5, 6])
+        for row in history[1:3]:
+            self.assertIs(row["backfilled"], True)
+            self.assertIn("自动回补帧", row["triggers"])
+            self.assertEqual((row["trend"], row["ci_rule"], row["rate"]), ("S", "1984", "normal"))
+            self.assertFalse(set(row["inputs"]).intersection(
+                ("manual_dt", "pt", "bf", "allow_ri", "ccc", "unclear_dt", "seed")))
+        self.assertEqual(self.run_cli()["backfilled"], [])
+
+    def test_readonly(self):
+        for opts in [("--dry-run",), ("--history-file", str(self.path))]:
+            self.render.reset_mock()
+            out = self.run_cli(*opts, "--manual-dt", "3")
+            self.assertEqual(len(out["backfilled"]), 2)
+            # The 12 UTC fill at FT 4.5 limits the current drop to 3.5.
+            self.assertEqual((out["DT"], out["FT"], out["CI"]), (3, 3.5, 4.5))
+            self.render.assert_called_once()
+            self.assertEqual(self.path.read_text(encoding="utf-8"), self.raw)
+
+    def test_missing_and_nearby(self):
+        def download(utc, *args):
+            time = r.instant(utc)
+            if time.hour == 18 or (time.hour, time.minute) == (12, 10):
+                return time, ["fixture"]
+            raise dt.HTTPError("", 404, "", {}, None)
+        self.download.side_effect = download
+        with patch.object(sys, "stderr", StringIO()) as err:
+            out = self.run_cli("--dry-run")
+        self.assertIn("跳过回补", err.getvalue())
+        self.assertEqual(out["backfilled"], ["2026-01-01T12:10:00Z"])
+        self.assertEqual([r.instant(c.args[0]).strftime("%H%M") for c in self.download.call_args_list],
+                         ["1800", "0600", "0550", "0610", "0540", "0620", "1200", "1150", "1210"])
+
+    def test_limit_and_options(self):
+        with self.assertRaisesRegex(ValueError, "距上次定位超过 48 小时"):
+            self.run_cli(hour=49)
+        self.download.assert_called_once()
+        self.render.assert_not_called()
+        for options in [[], ["--storm", "A", "--init"], ["--storm", "A", "--local", "file"]]:
+            with patch.object(sys, "argv", ["dt", "--catchup", *options]), patch.object(
+                    sys, "stderr", StringIO()) as err, self.assertRaises(SystemExit):
+                dt.main()
+            self.assertIn("--catchup 必须", err.getvalue())
+
+    def test_prompt(self):
+        for hour in (7.5, 8):
+            with patch("builtins.input", side_effect=[at(hour)+" 12 120", "测试", ""]) as ask:
+                dt.interactive_args("2")
+            self.assertEqual("--catchup" in ask.call_args.args[0], hour > 7.5)
+
+
 class Seed(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()

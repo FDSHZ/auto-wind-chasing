@@ -62,11 +62,26 @@ def match(history, now, hours):
         return near
 
 
+def reference(history, now, hours, triggers=None):
+    near = match(history, now, hours)
+    if near:
+        return near
+    target = now - hours * HOUR
+    for before, after in zip(history, history[1:]):
+        left, right = instant(before["utc"]), instant(after["utc"])
+        if left < target < right and right - left <= 24 * HOUR:
+            fraction = (target - left) / (right - left)
+            raw = before["FT"] + fraction * (after["FT"] - before["FT"])
+            if triggers is not None:
+                triggers.append(f"{hours}h 基准内插")
+            return {"FT": bounded(math.floor(raw * 2 + .5) / 2)}
+
+
 def rate_for(history, trend):
     if trend != "S" and len(history) >= 2:
         changes = []
         for row in history[-2:]:
-            old = match(history, instant(row["utc"]), 24)
+            old = reference(history, instant(row["utc"]), 24)
             if not old:
                 return "normal"
             changes.append((row["FT"] - old["FT"]) * (1 if trend == "D" else -1))
@@ -119,7 +134,7 @@ def analyze(history, data):
         history = []
     triggers = []
     prev = history[-1] if history else None
-    old = match(history, now, 24)
+    old = reference(history, now, 24, triggers)
     age = (now - instant(history[0]["utc"])) / HOUR if history else 0
     first_day = not prev or (age <= 24 and history[0]["FT"] <= 1.5)
     trend = data.get("trend") or ("D" if first_day else "S")
@@ -138,7 +153,11 @@ def analyze(history, data):
     cf = data.get("CF")
     dt = data.get("manual_dt")
     if data.get("pattern") == "embc" and dt is None and not ccc:
-        prior = match(history, now, 12)
+        prior = reference(history, now, 12)
+        if (prior is None and prev and 12 * HOUR < now - instant(prev["utc"]) < 24 * HOUR
+                and prev["FT"] >= 3.5):
+            prior = prev
+            triggers.append("EMBC 参考最近前序记录")
         if prior is None or prior["FT"] < 3.5:
             cf = None
             triggers.append("EMBC 未启用：12h 前 FT 未达 3.5")
@@ -181,12 +200,23 @@ def analyze(history, data):
             triggers.append("首评 FT ≤ 1.5")
         else:
             limits = [("MET ±1.0", met-1, met+1)]
-            for hours, width in [(6, 1.), (12, 1.5), (18, 2.), (24, 2.5)]:
+            windows = {6: 1., 12: 1.5, 18: 2., 24: 2.5}
+            for hours, width in windows.items():
                 ref = match(history, now, hours)
                 if ref:
                     if hours == 6 and first_day:
                         width = .5
                     limits.append((f"{hours}h ±{width}", ref["FT"]-width, ref["FT"]+width))
+            for ref in reversed(history):
+                gap = (now - instant(ref["utc"])) / HOUR
+                if gap > 24:
+                    break
+                if gap <= 0 or any(abs(gap - h) <= 1.5 for h in windows):
+                    continue
+                width = .5 + gap / 12
+                if first_day and gap < 12:
+                    width = .5 + max(0, gap - 6) / 6
+                limits.append((f"{gap:.1f}h ±{width:.2f}", ref["FT"]-width, ref["FT"]+width))
             if age <= 24 and history[0]["FT"] == 1:
                 limits.append(("首日 T1.0 上限", 1., 2.5))
             low = max(x[1] for x in limits)
@@ -196,9 +226,11 @@ def analyze(history, data):
                 if not lo <= ft <= hi:
                     triggers.append(("RI 突破 " if ri else "触发 ") + label)
             if not ri:
-                if low > high:
+                low_step = math.ceil(low * 2 - 1e-9) / 2
+                high_step = math.floor(high * 2 + 1e-9) / 2
+                if low_step > high_step:
                     raise ValueError("规则 8 交集为空，请复核历史与趋势")
-                ft = max(low, min(ft, high))
+                ft = max(low_step, min(ft, high_step))
     rule = data.get("ci_rule", "beven")
     ci = intensity(history, now, ft, rule)
     index = int(ci*2)-2
@@ -208,12 +240,18 @@ def analyze(history, data):
                 wind_jma_10min_kt=JMA[index], triggers=triggers, inputs=data)
 
 
-def record(storm, data, *, seed=None, dry_run=False, history_file=None, directory=RECORDS):
-    seed = validate_seed(storm, data.get("init"), seed)
+def load_history(storm, history_file=None, directory=None):
     if not re.fullmatch(r"[\w-][\w.-]*", storm):
         raise ValueError("风暴 ID 只能包含文字、数字、下划线、点和连字符")
-    path = Path(history_file) if history_file else directory / (storm + ".json")
+    path = Path(history_file) if history_file else (directory or RECORDS) / (storm + ".json")
     rows = json.loads(path.read_text(encoding="utf-8")) if history_file or path.exists() else []
+    return path, rows
+
+
+def record(storm, data, *, seed=None, dry_run=False, history_file=None, directory=None,
+           backfills=(), on_backfill=None):
+    seed = validate_seed(storm, data.get("init"), seed)
+    path, rows = load_history(storm, history_file, directory)
     keyed = {}
     key = stamp(data["utc"])
     if seed is not None:
@@ -227,7 +265,11 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
         if "CI" in row:
             row["CI"] = grade(row["CI"])
         keyed[stamp(row["utc"])] = row
+    pending = {stamp(item["utc"]): item for item in backfills}
+    for utc, item in pending.items():
+        keyed[utc] = {"inputs": dict(item, backfilled=True)}
     keyed[key] = {"inputs": data}
+    earliest = min([key, *pending], key=instant)
     result = []
     start = 0
     for utc in sorted(keyed, key=instant):
@@ -236,9 +278,12 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
         row = keyed[utc]
         if row.get("inputs", {}).get("init"):
             start = len(result)
-        replay = instant(utc) >= instant(key)
-        if replay and not row.get("seeded"):
+        replay = instant(utc) >= instant(earliest)
+        if replay and not row.get("seeded") and "inputs" in row:
             row = analyze(result[start:], row["inputs"])
+            if row["inputs"].get("backfilled"):
+                row["backfilled"] = True
+                row["triggers"].append("自动回补帧")
         elif "CI" not in row or replay:
             row["CI"] = intensity(result[start:], instant(utc), row["FT"],
                                   row.get("ci_rule", data.get("ci_rule", "beven")))
@@ -246,6 +291,11 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
             current = row
         result.append(row)
     if not dry_run and not history_file:
+        if on_backfill:
+            for row in result:
+                if stamp(row["utc"]) in pending:
+                    on_backfill(row)
+        directory = path.parent
         directory.mkdir(parents=True, exist_ok=True)
         body = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
         with tempfile.NamedTemporaryFile("w", dir=directory, encoding="utf-8", delete=False) as f:

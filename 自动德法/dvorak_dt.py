@@ -1,5 +1,8 @@
 """Single-frame BD diagnostics. Arrays have north at the top and odd side length."""
 import argparse
+from datetime import datetime, timedelta, timezone
+from urllib.error import HTTPError
+import sys
 import json
 import shlex
 import subprocess
@@ -383,89 +386,8 @@ def render(path, t, center, step, report):
     image.save(path)
 
 
-def interactive_args(entry):
-    args = []
-    storm = ""
-    if entry == "1":
-        live = hsd.active_storms()
-        print(live["status"])
-        for i, fix in enumerate(live["storms"], 1):
-            print(i, fix["source"], fix["id"], fix["name"], fix["utc"], fix["center"])
-        if not live["storms"]:
-            return None
-        choice = int(input("选择序号："))
-        if not 1 <= choice <= len(live["storms"]):
-            raise ValueError("序号超出范围")
-        fix = live["storms"][choice-1]
-        storm = f"{fix['source']}-{fix['utc'][:4]}-{fix['id']}"
-        args.extend(["--center", *map(str, fix["center"])])
-    else:
-        if entry != "2":
-            args.extend(["--local", *shlex.split(entry)])
-        utc, lat, lon = input("UTC 纬度 经度（如 2021-04-17T18:00 12.7 128.3）：").split()
-        args.extend(["--utc", utc, "--center", lat, lon])
-    storm = input(f"风暴 ID（回车使用 {storm or '单帧模式'}）：").strip() or storm
-    if storm:
-        args.extend(["--storm", storm])
-        prompt = "可选规则参数（如 --trend D --rate rapid）："
-        if not (rules.RECORDS / f"{storm}.json").exists():
-            prompt = "首次建档规则参数（初生扰动直接回车；半途切入示例 --seed 4.5 5.0 --trend D）："
-        args.extend(shlex.split(input(prompt)))
-    return args
-
-
-def main():
+def measure(args, parser, interactive=False):
     base = Path(__file__).resolve().parent
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--utc", default="latest")
-    parser.add_argument("--center", nargs=2, type=float)
-    parser.add_argument("--list-storms", action="store_true")
-    parser.add_argument("--interactive")
-    parser.add_argument("--preview", action="store_true")
-    parser.add_argument("--storm")
-    parser.add_argument("--seed", nargs="+", type=float, metavar="FT",
-                        help="半途起报，提供 1、2 或 4 个历史 FT 值")
-    parser.add_argument("--trend", choices=["D", "S", "W"])
-    parser.add_argument("--rate", choices=rules.RATES)
-    parser.add_argument("--bf", type=float, choices=[.5, 1.])
-    parser.add_argument("--pt", type=rules.grade)
-    parser.add_argument("--manual-dt", type=rules.grade)
-    parser.add_argument("--ci-rule", choices=["beven", "1984"], default="beven")
-    parser.add_argument("--history-file", type=Path)
-    for name in ("ccc", "unclear-dt", "allow-ri", "init", "dry-run"):
-        parser.add_argument("--" + name, action="store_true")
-    parser.add_argument("--band", type=int, choices=range(7, 17), default=13)
-    parser.add_argument("--local", "--files", type=Path, nargs="+")
-    parser.add_argument("--cache", type=Path, default=base / "缓存")
-    parser.add_argument("--output", type=Path)
-    parser.add_argument("--pattern", choices=["auto", "eye", "embc"], default="auto")
-    parser.add_argument("--no-auto-eye", action="store_true")
-    parser.add_argument("--search", type=float, default=45, help="搜眼半宽 nmi")
-    def parse_args(options=None):
-        args = parser.parse_args(options)
-        try:
-            rules.validate_seed(args.storm, args.init, args.seed)
-        except ValueError as exc:
-            parser.error(str(exc))
-        return args
-
-    args = parse_args()
-    if args.list_storms:
-        print(json.dumps(hsd.active_storms(), ensure_ascii=False, indent=2))
-        return
-    interactive = args.interactive is not None
-    preview = args.preview
-    if interactive:
-        options = interactive_args(args.interactive)
-        if options is None:
-            return
-        args = parse_args(options)
-    if not args.center:
-        parser.error("请指定 --center 纬度 经度")
-    if args.storm and args.local and args.utc == "latest":
-        parser.error("本地文件写入历史须指定 --utc")
-    if not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180 and 0 <= args.search <= 100):
-        parser.error("请检查经纬度及搜眼范围 (0–100 nmi)")
     center = args.center
     step, radius = .5, 150
     auto = not args.no_auto_eye and args.pattern != "embc" and args.search > 0
@@ -521,16 +443,200 @@ def main():
     report.update(utc=utc, band=band, input_center=args.center, center=center,
                   min_c=float(np.nanmin(t)), note="未计外带 BF", png=str(path),
                   segments=[str(p) for p in paths])
+    return report, t
+
+
+def frame_inputs(report):
+    report.pop("note", None)
+    report.pop("prerequisite", None)
+    return dict(utc=report["utc"], center=list(map(float, report["center"])),
+                pattern=report["pattern"], CF=report["CF"])
+
+
+def last_fix(rows, now):
+    def valid(row):
+        center = row.get("center")
+        return (isinstance(center, (list, tuple)) and len(center) == 2
+                and all(type(v) in (int, float) and abs(v) <= limit
+                        for v, limit in zip(center, (90, 180))))
+
+    return max((row for row in rows if valid(row) and rules.instant(row["utc"]) < now),
+               key=lambda row: rules.instant(row["utc"]), default=None)
+
+
+def interpolate_center(start, end, fraction):
+    def vector(center):
+        lat, lon = np.radians(center)
+        return np.array([np.cos(lat)*np.cos(lon), np.cos(lat)*np.sin(lon), np.sin(lat)])
+
+    point = (1 - fraction)*vector(start) + fraction*vector(end)
+    length = np.linalg.norm(point)
+    if length < 1e-12:
+        raise ValueError("两次定位互为对跖点，无法内插中心")
+    x, y, z = point / length
+    return [float(np.degrees(np.arctan2(z, np.hypot(x, y)))), float(np.degrees(np.arctan2(y, x)))]
+
+
+def missing_slots(rows, start, now):
+    margin = 1.5 * rules.HOUR
+    if now - start <= 7.5 * rules.HOUR:
+        return
+    if now - start > 48 * rules.HOUR:
+        raise ValueError("距上次定位超过 48 小时，路径内插误差过大，请先手动补一帧中间时次或新建风暴 ID")
+    times = [rules.instant(row["utc"]) for row in rows]
+    slot = start.replace(hour=start.hour // 6 * 6, minute=0, second=0, microsecond=0)
+    while slot < now - margin:
+        if slot > start + margin and all(abs(slot - t) > margin for t in times):
+            yield slot
+        slot += 6 * rules.HOUR
+
+
+def catchup(args, parser, current):
+    now = rules.instant(current["utc"])
+    _, rows = rules.load_history(args.storm, args.history_file)
+    anchor = last_fix(rows, now)
+    fills, images = [], {}
+    if not anchor:
+        return fills, images
+    start = rules.instant(anchor["utc"])
+    for slot in missing_slots(rows, start, now):
+        guess = interpolate_center(anchor["center"], current["center"], (slot-start)/(now-start))
+        for minutes in (0, -10, 10, -20, 20):
+            target = slot + timedelta(minutes=minutes)
+            options = argparse.Namespace(utc=target.isoformat(), center=guess, storm=args.storm,
+                                         band=args.band, cache=args.cache, local=None, output=None,
+                                         pattern="auto", no_auto_eye=False, search=45)
+            try:
+                frame, field = measure(options, parser)
+                break
+            except HTTPError as exc:
+                if exc.code not in (403, 404):
+                    raise
+        else:
+            print(f"警告：{slot.isoformat()} 及临近时次缺帧，跳过回补", file=sys.stderr)
+            continue
+        fills.append(dict(frame_inputs(frame), trend=args.trend or anchor.get("trend"),
+                          ci_rule=args.ci_rule, rate=None))
+        if not args.dry_run and not args.history_file:
+            images[rules.stamp(frame["utc"])] = frame, field
+    return fills, images
+
+
+def interactive_args(entry):
+    utc = "latest"
+    args = []
+    storm = ""
+    if entry == "1":
+        live = hsd.active_storms()
+        print(live["status"])
+        for i, fix in enumerate(live["storms"], 1):
+            print(i, fix["source"], fix["id"], fix["name"], fix["utc"], fix["center"])
+        if not live["storms"]:
+            return None
+        choice = int(input("选择序号："))
+        if not 1 <= choice <= len(live["storms"]):
+            raise ValueError("序号超出范围")
+        fix = live["storms"][choice-1]
+        storm = f"{fix['source']}-{fix['utc'][:4]}-{fix['id']}"
+        args.extend(["--center", *map(str, fix["center"])])
+    else:
+        if entry != "2":
+            args.extend(["--local", *shlex.split(entry)])
+        utc, lat, lon = input("UTC 纬度 经度（如 2021-04-17T18:00 12.7 128.3）：").split()
+        args.extend(["--utc", utc, "--center", lat, lon])
+    storm = input(f"风暴 ID（回车使用 {storm or '单帧模式'}）：").strip() or storm
+    if storm:
+        args.extend(["--storm", storm])
+        prompt = "可选规则参数（如 --trend D --rate rapid）："
+        if not (rules.RECORDS / f"{storm}.json").exists():
+            prompt = "首次建档规则参数（初生扰动直接回车；半途切入示例 --seed 4.5 5.0 --trend D）："
+        elif entry in ("1", "2"):
+            now = datetime.now(timezone.utc) if utc == "latest" else rules.instant(utc)
+            try:
+                _, rows = rules.load_history(storm)
+            except json.JSONDecodeError:
+                rows = []
+            anchor = last_fix(rows, now)
+            if anchor and now - rules.instant(anchor["utc"]) > 7.5 * rules.HOUR:
+                prompt = "检测到距上次定位已超 6h，可选规则参数（加 --catchup 自动补齐中间整点，如 --catchup --trend D）："
+        args.extend(shlex.split(input(prompt)))
+    return args
+
+
+def main():
+    base = Path(__file__).resolve().parent
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--utc", default="latest")
+    parser.add_argument("--center", nargs=2, type=float)
+    parser.add_argument("--list-storms", action="store_true")
+    parser.add_argument("--interactive")
+    parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--storm")
+    parser.add_argument("--catchup", action="store_true", help="自动回补缺失的 UTC 整 6 小时帧")
+    parser.add_argument("--seed", nargs="+", type=float, metavar="FT",
+                        help="半途起报，提供 1、2 或 4 个历史 FT 值")
+    parser.add_argument("--trend", choices=["D", "S", "W"])
+    parser.add_argument("--rate", choices=rules.RATES)
+    parser.add_argument("--bf", type=float, choices=[.5, 1.])
+    parser.add_argument("--pt", type=rules.grade)
+    parser.add_argument("--manual-dt", type=rules.grade)
+    parser.add_argument("--ci-rule", choices=["beven", "1984"], default="beven")
+    parser.add_argument("--history-file", type=Path)
+    for name in ("ccc", "unclear-dt", "allow-ri", "init", "dry-run"):
+        parser.add_argument("--" + name, action="store_true")
+    parser.add_argument("--band", type=int, choices=range(7, 17), default=13)
+    parser.add_argument("--local", "--files", type=Path, nargs="+")
+    parser.add_argument("--cache", type=Path, default=base / "缓存")
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--pattern", choices=["auto", "eye", "embc"], default="auto")
+    parser.add_argument("--no-auto-eye", action="store_true")
+    parser.add_argument("--search", type=float, default=45, help="搜眼半宽 nmi")
+    def parse_args(options=None):
+        args = parser.parse_args(options)
+        if args.catchup and (not args.storm or args.local or args.init):
+            parser.error("--catchup 必须配合 --storm 使用，且不能与 --local 或 --init 同用")
+        try:
+            rules.validate_seed(args.storm, args.init, args.seed)
+        except ValueError as exc:
+            parser.error(str(exc))
+        return args
+
+    args = parse_args()
+    if args.list_storms:
+        print(json.dumps(hsd.active_storms(), ensure_ascii=False, indent=2))
+        return
+    interactive = args.interactive is not None
+    preview = args.preview
+    if interactive:
+        options = interactive_args(args.interactive)
+        if options is None:
+            return
+        args = parse_args(options)
+    if not args.center:
+        parser.error("请指定 --center 纬度 经度")
+    if args.storm and args.local and args.utc == "latest":
+        parser.error("本地文件写入历史须指定 --utc")
+    if not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180 and 0 <= args.search <= 100):
+        parser.error("请检查经纬度及搜眼范围 (0–100 nmi)")
+    report, t = measure(args, parser, interactive)
     if args.storm:
         inputs = {k: vars(args)[k] for k in ("trend", "rate", "bf", "pt", "manual_dt",
                   "unclear_dt", "ccc", "allow_ri", "init", "ci_rule")}
-        inputs.update(utc=utc, center=list(map(float, center)), pattern=report["pattern"],
-                      CF=report["CF"])
-        report.pop("note")
-        report.pop("prerequisite", None)
+        inputs.update(frame_inputs(report))
+        fills, images = catchup(args, parser, report) if args.catchup else ([], {})
+
+        def draw_fill(row):
+            frame, field = images[row["utc"]]
+            frame.update(row, storm=args.storm)
+            render(Path(frame["png"]), field, frame["center"], .5, frame)
+
         report.update(rules.record(args.storm, inputs, seed=args.seed, dry_run=args.dry_run,
-                                   history_file=args.history_file), storm=args.storm)
-    render(path, t, center, step, report)
+                                   history_file=args.history_file, backfills=fills,
+                                   on_backfill=draw_fill), storm=args.storm)
+        if args.catchup:
+            report["backfilled"] = [rules.stamp(item["utc"]) for item in fills]
+    path = Path(report["png"])
+    render(path, t, report["center"], .5, report)
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     if preview:
         subprocess.run(["/usr/bin/open", str(path)], check=True)
