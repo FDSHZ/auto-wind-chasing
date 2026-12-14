@@ -1,6 +1,8 @@
 """Single-frame BD diagnostics. Arrays have north at the top and odd side length."""
 import argparse
 import json
+import shlex
+import subprocess
 from pathlib import Path
 import struct
 
@@ -8,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 import hsd_inputs as hsd
+import dvorak_rules as rules
 
 EARTH_KM = 6371.0088
 NMI_KM = 1.852
@@ -275,6 +278,22 @@ def font(size, bold=False):
     return ImageFont.load_default(size=size)
 
 
+def display_time(utc):
+    return "LOCAL" if utc == "LOCAL" else rules.instant(utc).strftime("%Y-%m-%d %H:%M   UTC")
+
+
+def storm_kind(report):
+    if report["ccc"]:
+        return "CCC"
+    if report["inputs"].get("manual_dt") is not None:
+        return "人工 DT"
+    if report["pattern"] == "eye":
+        return "眼型"
+    if report["pattern"] == "embc" and report["CF"] is not None:
+        return "嵌入中心型"
+    return "PT / MET"
+
+
 def render(path, t, center, step, report):
     ink, pale, accent = "#112636", "#bbced7", "#64e4cd"
     image = Image.new("RGB", (1280, 1150), ink)
@@ -289,7 +308,7 @@ def render(path, t, center, step, report):
 
     label(40, 44, "红外增强  /  BD", 32, accent, True)
     ns, ew = ("N" if center[0] >= 0 else "S"), ("E" if center[1] >= 0 else "W")
-    label(350, 45, f"{report['utc']}   UTC     B{report['band']:02}     "
+    label(350, 45, f"{display_time(report['utc'])}     B{report['band']:02}     "
           f"{abs(center[0]):.3f}° {ns}    {abs(center[1]):.3f}° {ew}", 23, width=880)
     side = 900
     scale = side/(len(t)*step)
@@ -340,7 +359,14 @@ def render(path, t, center, step, report):
         label(1084, y+16, bounds[i], 18, pale)
     draw.rounded_rectangle((35, 1028, 1245, 1136), 14, fill="#203d50")
     r = report
-    if r["pattern"] == "eye":
+    if "CI" in r:
+        dt = "—" if r["DT"] is None else f"{r['DT']:.1f}"
+        kind = storm_kind(r)
+        line1 = (f"{kind}      DT {dt}      MET {r['MET']:.1f}      "
+                 f"FT {r['FT']:.1f}      CI {r['CI']:.1f}")
+        line2 = (f"1min  {r['wind_1min_kt']} kt        JMA 10min  {r['wind_jma_10min_kt']} kt"
+                 f"        趋势 {r['trend']}  /  {r['rate']}        CI  /  {r['ci_rule']}")
+    elif r["pattern"] == "eye":
         line1 = (f"眼型    {r['E_level']} 最窄 {r['widths_nmi'][r['E_level']]:.1f} nmi"
                  f"     E# {r['E']:.1f}     EA {r['EA']:+.1f}     CF {r['CF']:.1f}    （未计外带 BF）")
         line2 = (f"包围环 {r['ring']}     眼温 {r['eye_c']:+.1f} °C  /  {r['eye_level']}"
@@ -357,11 +383,52 @@ def render(path, t, center, step, report):
     image.save(path)
 
 
+def interactive_args(entry):
+    args = []
+    storm = ""
+    if entry == "1":
+        live = hsd.active_storms()
+        print(live["status"])
+        for i, fix in enumerate(live["storms"], 1):
+            print(i, fix["source"], fix["id"], fix["name"], fix["utc"], fix["center"])
+        if not live["storms"]:
+            return None
+        choice = int(input("选择序号："))
+        if not 1 <= choice <= len(live["storms"]):
+            raise ValueError("序号超出范围")
+        fix = live["storms"][choice-1]
+        storm = f"{fix['source']}-{fix['utc'][:4]}-{fix['id']}"
+        args.extend(["--center", *map(str, fix["center"])])
+    else:
+        if entry != "2":
+            args.extend(["--local", *shlex.split(entry)])
+        utc, lat, lon = input("UTC 纬度 经度（如 2021-04-17T18:00 12.7 128.3）：").split()
+        args.extend(["--utc", utc, "--center", lat, lon])
+    storm = input(f"风暴 ID（回车使用 {storm or '单帧模式'}）：").strip() or storm
+    if storm:
+        args.extend(["--storm", storm])
+        args.extend(shlex.split(input("可选规则参数（如 --trend D --rate rapid）：")))
+    return args
+
+
 def main():
     base = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--utc", default="latest")
-    parser.add_argument("--center", nargs=2, type=float, required=True)
+    parser.add_argument("--center", nargs=2, type=float)
+    parser.add_argument("--list-storms", action="store_true")
+    parser.add_argument("--interactive")
+    parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--storm")
+    parser.add_argument("--trend", choices=["D", "S", "W"])
+    parser.add_argument("--rate", choices=rules.RATES)
+    parser.add_argument("--bf", type=float, choices=[.5, 1.])
+    parser.add_argument("--pt", type=rules.grade)
+    parser.add_argument("--manual-dt", type=rules.grade)
+    parser.add_argument("--ci-rule", choices=["beven", "1984"], default="beven")
+    parser.add_argument("--history-file", type=Path)
+    for name in ("ccc", "unclear-dt", "allow-ri", "init", "dry-run"):
+        parser.add_argument("--" + name, action="store_true")
     parser.add_argument("--band", type=int, choices=range(7, 17), default=13)
     parser.add_argument("--local", "--files", type=Path, nargs="+")
     parser.add_argument("--cache", type=Path, default=base / "缓存")
@@ -370,6 +437,20 @@ def main():
     parser.add_argument("--no-auto-eye", action="store_true")
     parser.add_argument("--search", type=float, default=45, help="搜眼半宽 nmi")
     args = parser.parse_args()
+    if args.list_storms:
+        print(json.dumps(hsd.active_storms(), ensure_ascii=False, indent=2))
+        return
+    interactive = args.interactive is not None
+    preview = args.preview
+    if interactive:
+        options = interactive_args(args.interactive)
+        if options is None:
+            return
+        args = parser.parse_args(options)
+    if not args.center:
+        parser.error("请指定 --center 纬度 经度")
+    if args.storm and args.local and args.utc == "latest":
+        parser.error("本地文件写入历史须指定 --utc")
     if not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180 and 0 <= args.search <= 100):
         parser.error("请检查经纬度及搜眼范围 (0–100 nmi)")
     center = args.center
@@ -419,13 +500,31 @@ def main():
             t = hsd.sample(frames, *grid(center, radius, step))
         report = embc(t, step)
     stamp = utc.replace(":", "").replace(" ", "_").replace("-", "")
-    path = args.output or base / "出图/测试" / f"{stamp}_B{band:02}_BD.png"
+    folder = base / ("出图" if interactive or args.storm else "出图/测试")
+    if interactive or args.storm:
+        stamp = rules.instant(utc).strftime("%Y%m%d_%H%M")
+    prefix = f"{args.storm}_" if args.storm else ""
+    path = args.output or folder / f"{prefix}{stamp}_B{band:02}_BD.png"
     report.update(utc=utc, band=band, input_center=args.center, center=center,
                   min_c=float(np.nanmin(t)), note="未计外带 BF", png=str(path),
                   segments=[str(p) for p in paths])
+    if args.storm:
+        inputs = {k: vars(args)[k] for k in ("trend", "rate", "bf", "pt", "manual_dt",
+                  "unclear_dt", "ccc", "allow_ri", "init", "ci_rule")}
+        inputs.update(utc=utc, center=list(map(float, center)), pattern=report["pattern"],
+                      CF=report["CF"])
+        report.pop("note")
+        report.pop("prerequisite", None)
+        report.update(rules.record(args.storm, inputs, dry_run=args.dry_run,
+                                   history_file=args.history_file), storm=args.storm)
     render(path, t, center, step, report)
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    if preview:
+        subprocess.run(["/usr/bin/open", str(path)], check=True)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, OSError, EOFError, struct.error) as exc:
+        raise SystemExit(f"分析失败：{exc}") from exc

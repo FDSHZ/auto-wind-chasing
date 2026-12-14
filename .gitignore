@@ -16,3 +16,7 @@ __pycache__/
 *.nc
 *.DAT
 *.DAT.bz2
+自动德法/记录/
+自动德法/出图/测试/
+自动德法/出图/**/*.png
+自动德法/summary.json

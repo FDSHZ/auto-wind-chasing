@@ -1,7 +1,10 @@
 """Himawari FLDK infrared HSD segments. Public pixel coordinates are one-based."""
 import bz2
+import json
+import re
+from xml.etree import ElementTree
 from datetime import datetime, timedelta, timezone
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 import struct
 from urllib.error import HTTPError
@@ -182,3 +185,115 @@ def sample(frames, lat, lon):
         valid = (row >= 0) & (row < m["lines"]) & (ix >= 0) & (ix < m["columns"])
         out[valid] = calibrate(counts[row[valid], ix[valid]], m)
     return out
+
+
+JMA_BASE = "https://www.jma.go.jp/bosai/typhoon/data/"
+JTWC_BASE = "https://www.metoc.navy.mil/jtwc/"
+
+
+def read_feed(url):
+    with urlopen(url, timeout=10) as response:
+        return response.read().decode("utf-8-sig")
+
+
+def jma_fix(target, forecast, specs):
+    rows = forecast if isinstance(forecast, list) else [forecast]
+    obs = next((r for r in rows if r.get("part") in ("a", "analysis")), rows[0])
+    if isinstance(specs, list):
+        specs = specs[0] if specs else {}
+    fields = {**target, **specs, **obs}
+    number = (fields.get("typhoonNumber") or fields.get("number")
+              or target.get("tcCode") or target["tropicalCyclone"])
+    name = fields.get("name") or fields.get("nameEn") or fields.get("typhoonName") or ""
+    dt = datetime.fromisoformat(obs.get("time") or obs["validTime"])
+    return str(number), name, dt.replace(tzinfo=dt.tzinfo or UTC), obs["center"]
+
+
+def warning_time(code, now):
+    # WMO warning times omit month and year.
+    dates = [now + timedelta(days=i) for i in range(-16, 17)]
+    day = min((d for d in dates if d.day == int(code[:2])), key=lambda d: abs(d-now))
+    return day.replace(hour=int(code[2:4]), minute=int(code[4:]), second=0, microsecond=0)
+
+
+def jtwc_fixes(body, now):
+    body = " ".join(body.upper().split())
+    storm = r"\b((?:WP|SH)\d{2}(?:\d{2,4})?|\d{2}[WPS])\s*\(([^)]+)\)"
+    position = r"(\d+(?:\.\d+)?)\s*([NS])\s+(\d+(?:\.\d+)?)\s*([EW])"
+
+    def fix(number, name, dt, lat, ns, lon, ew):
+        return number, name, dt, (float(lat)*(-1 if ns == "S" else 1),
+                                  float(lon)*(-1 if ew == "W" else 1))
+
+    ident = re.search(storm, body)
+    loc = re.search(r"WARNING POSITION:\s*(\d{6})Z\s*-*\s*NEAR\s+" + position, body)
+    if ident and loc:
+        yield fix(*ident.groups(), warning_time(loc[1], now), *loc.groups()[1:])
+    advisory = (r"AT (\d{2}[A-Z]{3}\d{2,4} \d{4})Z, [^,.]{1,60}?" + storm
+                + r" WAS LOCATED NEAR " + position)
+    for found in re.finditer(advisory, body):
+        fmt = "%d%b%y %H%M" if len(found[1]) == 12 else "%d%b%Y %H%M"
+        dt = datetime.strptime(found[1], fmt).replace(tzinfo=UTC)
+        yield fix(found[2], found[3], dt, *found.groups()[3:])
+
+
+def active_storms(read=read_feed, now=None):
+    now = now or datetime.now(UTC)
+    fixes = {}
+    failures = []
+    errors = (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError,
+              AttributeError, ElementTree.ParseError, OverflowError)
+
+    def add(source, number, name, dt, center):
+        lat, lon = map(float, center)
+        if not (-90 <= lat <= 90 and -180 <= lon <= 360):
+            return
+        if lon > 180:
+            lon -= 360
+        if not np.isfinite(project(lat, lon)).all():
+            return
+        utc = dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%MZ")
+        key = source, number
+        if key not in fixes or fixes[key]["utc"] < utc:
+            fixes[key] = dict(source=source, id=number, name=name, utc=utc, center=[lat, lon])
+
+    try:
+        targets = json.loads(read(JMA_BASE + "targetTc.json"))
+        for target in targets:
+            try:
+                if target.get("category") == "LOW":
+                    continue
+                code = target.get("tcCode") or target["tropicalCyclone"]
+                if not re.fullmatch(r"[\w-]+", str(code)):
+                    continue
+                base = f"{JMA_BASE}{code}/"
+                forecast = json.loads(read(base + "forecast.json"))
+                try:
+                    specs = json.loads(read(base + "specifications.json"))
+                except errors:
+                    failures.append("JMA 名称")
+                    specs = {}
+                add("JMA", *jma_fix(target, forecast, specs))
+            except errors:
+                failures.append("JMA 实况")
+    except errors:
+        failures.append("JMA")
+
+    products = []
+    try:
+        rss = ElementTree.fromstring(read(JTWC_BASE + "rss/jtwc.rss"))
+        links = " ".join(rss.itertext())
+        products = sorted(set(re.findall(r"\b(?:wp|sh)\d{4,6}web\.txt", links.lower())))
+    except errors:
+        failures.append("JTWC RSS")
+    for product in products + ["abpwweb.txt"]:
+        try:
+            body = read(JTWC_BASE + "products/" + product)
+            for item in jtwc_fixes(body, now):
+                add("JTWC", *item)
+        except errors:
+            failures.append("JTWC " + product)
+    status = f"葵花可视范围内 {len(fixes)} 个初猜" if fixes else "暂未获取可视范围内的活跃系统"
+    if failures:
+        status += "，以下来源未能读取，请稍后重试：" + "、".join(failures)
+    return dict(status=status, storms=list(fixes.values()))

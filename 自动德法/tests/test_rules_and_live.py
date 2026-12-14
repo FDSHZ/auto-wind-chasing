@@ -1,0 +1,197 @@
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dvorak_rules as r
+import dvorak_dt as dt
+import hsd_inputs as h
+
+BASE = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+
+def at(hours):
+    return (BASE + hours*r.HOUR).isoformat()
+
+
+def rows(*pairs):
+    return [dict(utc=at(t), FT=f) for t, f in pairs]
+
+
+class Rules(unittest.TestCase):
+    def test_bf(self):
+        for met, expected in [(5.5, 5.5), (5, 5)]:
+            out = r.analyze(rows((0, met)), dict(utc=at(24), CF=5., bf=.5, trend="S"))
+            self.assertEqual(out["DT"], expected)
+            self.assertEqual(out["BF"], expected-5)
+        self.assertEqual(r.analyze(rows((0, 4)), dict(utc=at(24), CF=3.5, bf=1))["BF"], 0)
+
+    def test_bf_cap(self):
+        out = r.analyze(rows((0, 4.5)), dict(utc=at(24), CF=4., bf=1.))
+        self.assertEqual((out["BF"], out["DT"], out["MET"]), (.5, 4.5, 4.5))
+        self.assertIn("BF 截断至 CF + BF = MET", out["triggers"])
+
+    def test_embc_history(self):
+        data = dict(utc=at(24), pattern="embc", CF=4., bf=.5)
+        for hist, pt, ft in [(rows((0, 4.5)), None, 4.5), (rows((0, 4.5), (12, 3)), 4., 4.)]:
+            out = r.analyze(hist, dict(data, pt=pt))
+            self.assertEqual((out["CF"], out["BF"], out["DT"], out["dt_clear"], out["FT"]),
+                             (None, 0, None, False, ft))
+            self.assertIn("EMBC 未启用：12h 前 FT 未达 3.5", out["triggers"])
+            self.assertEqual(dt.storm_kind(out), "PT / MET")
+        valid = r.analyze(rows((0, 4.5), (12, 3.5)), data)
+        self.assertEqual((valid["CF"], valid["DT"], dt.storm_kind(valid)), (4., 4.5, "嵌入中心型"))
+        manual = r.analyze([], dict(data, manual_dt=3.))
+        self.assertEqual((manual["CF"], manual["DT"], dt.storm_kind(manual)), (4., 3., "人工 DT"))
+
+    def test_storm_labels(self):
+        out = r.analyze([], dict(utc=at(0), pattern="eye", CF=5.))
+        self.assertEqual(dt.storm_kind(out), "眼型")
+        self.assertEqual(out["utc"], "2026-01-01T00:00:00Z")
+        self.assertEqual(dt.display_time(out["utc"]), "2026-01-01 00:00   UTC")
+        self.assertEqual(dt.display_time("LOCAL"), "LOCAL")
+
+    def test_intersection(self):
+        hist = rows((0, 5), (18, 4.5))
+        out = r.analyze(hist, dict(utc=at(24), manual_dt=6.5))
+        self.assertEqual((out["MET"], out["FT"]), (5, 5.5))
+        for hours, limit in [(6, 1), (12, 1.5), (18, 2)]:
+            hist = rows((0, 5), (24-hours+1.5, 5-limit))
+            self.assertEqual(r.analyze(hist, dict(utc=at(24), CF=6))["FT"], 5)
+
+    def test_xavier(self):
+        out = r.analyze(rows((0, 3.5)), dict(utc=at(24), trend="D", rate="rapid",
+                                            manual_dt=6.5, allow_ri=True))
+        self.assertEqual((out["MET"], out["FT"], out["CI"]), (5, 6.5, 6.5))
+        for label in ["MET", "24h"]:
+            self.assertIn("RI 突破 " + label, " ".join(out["triggers"]))
+        weak = r.analyze(rows((0, 6), (12, 6.5), (18, 6)), dict(utc=at(24), trend="W", CF=5))
+        self.assertEqual((weak["FT"], weak["CI"], weak["wind_1min_kt"]), (5, 6, 115))
+
+    def sequence(self, values, rule):
+        hist = []
+        for i, ft in enumerate(values):
+            ci = r.intensity(hist, BASE + 6*i*r.HOUR, ft, rule)
+            hist.append(dict(utc=at(i*6), FT=ft, CI=ci))
+        return [row["CI"] for row in hist]
+
+    def test_beven_page92(self):
+        rising = [1.5, 2, 2.5, 3, 3.5, 4, 4.5]
+        self.assertEqual(self.sequence(rising, "beven"), rising)
+        self.assertEqual(self.sequence([6, 5.5, 4.5, 4, 3.5, 3, 2], "beven"),
+                         [6, 6, 5.5, 5, 4.5, 4, 3])
+        self.assertEqual(self.sequence([6, 5, 4.5, 4.5, 4.5, 4, 3.5], "beven"),
+                         [6, 6, 5.5, 5, 4.5, 4.5, 4.5])
+        fourth = [5.5, 5, 4.5, 3.5, 4, 4.5, 5]
+        self.assertEqual(self.sequence(fourth, "beven"), [5.5, 5.5, 5.5, 4.5, 4.5, 4.5, 5])
+        self.assertEqual(self.sequence(fourth, "1984"), [5.5]*7)
+
+    def test_extended_weakening(self):
+        self.assertEqual(self.sequence([6, 5.5, 5, 4, 3.5], "1984"), [6, 6, 6, 6, 4.5])
+        self.assertEqual(self.sequence([6, 5.5, 5.5, 5.5, 5.5], "1984")[-1], 6)
+
+    def test_ccc(self):
+        for initial, rate, expected in [(3.5, "normal", [3.5]*4), (2, "normal", [2.5]*4),
+                                        (3., "rapid", [3.5, 4., 4., 4.])]:
+            hist = rows((0, initial))
+            hist[0].update(trend="D", rate=rate)
+            for t in (6, 12, 18, 24):
+                hist.append(r.analyze(hist, dict(utc=at(t), ccc=True, manual_dt=7)))
+                self.assertEqual("CCC 沿前期趋势至 12h 后持平" in hist[-1]["triggers"], initial <= 3)
+            self.assertEqual([item["FT"] for item in hist[1:]], expected)
+            self.assertIsNone(hist[-1]["DT"])
+            self.assertEqual(dt.storm_kind(hist[-1]), "CCC")
+        self.assertEqual(r.analyze([dict(utc=at(0), FT=2, ccc=True)], dict(utc=at(6), ccc=True))["FT"], 1.)
+
+    def test_first_day_and_reset(self):
+        hist = []
+        for t in range(0, 25, 6):
+            hist.append(r.analyze(hist, dict(utc=at(t), CF=8 if t else 1)))
+        self.assertEqual([row["FT"] for row in hist], [1, 1.5, 2, 2.5, 2.5])
+        reset = r.analyze(hist, dict(utc=at(30), init=True, CF=8, allow_ri=True))
+        self.assertEqual((reset["MET"], reset["FT"], reset["CI"]), (1, 1.5, 1.5))
+        for bad in [0, 1.2, 8.5]:
+            with self.assertRaises(ValueError):
+                r.grade(bad)
+
+    def test_rate_and_pt(self):
+        for change, rate in [(1.5, "rapid"), (-.5, "slow"), (1., "normal")]:
+            hist = rows((0, 4), (6, 4), (24, 4+change), (30, 4+change))
+            out = r.analyze(hist, dict(utc=at(36), trend="W" if change < 0 else "D",
+                                       manual_dt=2, unclear_dt=True, pt=4+change+.5))
+            self.assertEqual((out["rate"], out["FT"]), (rate, 4+change+.5))
+
+    def test_replay(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            path = directory / "风暴.json"
+
+            def insert(t, cf, **opts):
+                return r.record("风暴", dict(utc=at(t), CF=cf), directory=directory, **opts)
+
+            insert(0, 1, dry_run=True)
+            self.assertFalse(path.exists())
+            insert(0, 1)
+            insert(6, 3)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))[-1]["FT"], 1.5)
+            insert(0, 1.5)
+            before = path.read_bytes()
+            self.assertEqual([x["FT"] for x in json.loads(before)], [1.5, 2])
+            insert(0, 1, dry_run=True)
+            insert(12, 3, history_file=path)
+            self.assertEqual(before, path.read_bytes())
+
+    def test_readonly_ft_and_ci_independence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            file = Path(folder) / "fixture.json"
+            hist = rows((0, 5.5), (6, 5), (12, 4.5), (18, 3.5), (30, 7))
+            raw = json.dumps(hist)
+            file.write_text(raw, encoding="utf-8")
+            out = r.record("demo", dict(utc=at(24), manual_dt=4, ci_rule="1984",
+                                        trend="W", pt=5), history_file=file)
+            self.assertEqual((out["FT"], out["CI"]), (4, 5.5))
+            self.assertEqual(file.read_text(encoding="utf-8"), raw)
+
+    def test_missing_dt_and_empty_intersection(self):
+        hist = rows((0, 4), (18, 4))
+        self.assertEqual(r.analyze(hist, dict(utc=at(24), pt=4.5))["FT"], 4.5)
+        self.assertEqual(r.analyze(hist, dict(utc=at(24), CF=5, unclear_dt=True))["FT"], 4)
+        with self.assertRaisesRegex(ValueError, "交集为空"):
+            r.analyze(rows((0, 2), (18, 7)), dict(utc=at(24), manual_dt=5))
+
+
+class Live(unittest.TestCase):
+    def test_jma(self):
+        fixtures = {"targetTc.json": [{"tcCode": "123"}],
+                    "123/forecast.json": [{"part": "f", "center": [20, 0]},
+                                          {"part": "a", "time": "2026-01-01T09:00+09:00",
+                                           "center": [15, 127]}],
+                    "123/specifications.json": {"typhoonNumber": "2601", "name": "ABC"}}
+        out = h.active_storms(lambda url: json.dumps(fixtures[url.removeprefix(h.JMA_BASE)]))
+        self.assertEqual(out["storms"], [dict(id="2601", source="JMA", utc="2026-01-01T00:00Z",
+                                              name="ABC", center=[15, 127])])
+
+    def test_rss_and_disk(self):
+        fixtures = {"jtwc.rss": """<rss xmlns="urn:rss"><item><description><![CDATA[
+                    <a href='/products/sh0726web.txt'>Warning</a>]]></description></item>
+                    <link>wp0126web.txt</link><link>sh0226web.txt</link></rss>""",
+                    "sh0726web.txt": "07P (ABC) WARNING POSITION: 010000Z --- NEAR 10.5S 165.4W",
+                    "wp0126web.txt": "01W (B) WARNING POSITION: 311800Z --- NEAR 12N 130E",
+                    "sh0226web.txt": "02S (C) WARNING POSITION: 010000Z --- NEAR 12S 25E",
+                    "abpwweb.txt": "AT 31DEC25 1800Z, TROPICAL CYCLONE 07P (ABC) WAS LOCATED NEAR 10S 165W"}
+        out = h.active_storms(lambda url: fixtures[url.split("/")[-1]], BASE)
+        items = {item["id"]: item for item in out["storms"]}
+        self.assertEqual(set(items), {"01W", "07P"})
+        self.assertEqual(items["07P"]["center"], [-10.5, -165.4])
+        self.assertEqual(items["01W"]["utc"], "2025-12-31T18:00Z")
+
+    def test_offline(self):
+        def offline(url):
+            raise OSError("offline")
+        for read in (offline, lambda url: "bad", lambda url: "[]" if url.endswith("json") else "<rss/>"):
+            out = h.active_storms(read)
+            self.assertEqual(out["storms"], [])
+            self.assertTrue(out["status"])

@@ -1,0 +1,224 @@
+"""UTC 顺序分析与可重放的风暴历史。"""
+from datetime import datetime, timedelta, timezone
+import json
+import math
+from pathlib import Path
+import re
+import tempfile
+
+WIND = [25, 25, 30, 35, 45, 55, 65, 77, 90, 102, 115, 127, 140, 155, 170]
+JMA = [22, 29, 36, 43, 50, 57, 64, 71, 78, 85, 93, 100, 107, 115, 122]
+RATES = {"slow": .5, "normal": 1., "rapid": 1.5}
+HOUR = timedelta(hours=1)
+RECORDS = Path(__file__).resolve().parent / "记录"
+
+
+def instant(value):
+    dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def stamp(value):
+    return instant(value).isoformat().replace("+00:00", "Z")
+
+
+def grade(value):
+    value = float(value)
+    if not (1 <= value <= 8 and (value * 2).is_integer()):
+        raise ValueError("T 数须在 1.0–8.0 之间，步长 0.5")
+    return value
+
+
+def bounded(value):
+    return max(1., min(8., value))
+
+
+def match(history, now, hours):
+    target = now - hours * HOUR
+    near = min(history, key=lambda r: abs(instant(r["utc"]) - target), default=None)
+    if near and abs(instant(near["utc"]) - target) <= 1.5 * HOUR:
+        return near
+
+
+def rate_for(history, trend):
+    if trend != "S" and len(history) >= 2:
+        changes = []
+        for row in history[-2:]:
+            old = match(history, instant(row["utc"]), 24)
+            if not old:
+                return "normal"
+            changes.append((row["FT"] - old["FT"]) * (1 if trend == "D" else -1))
+        if min(changes) > 1:
+            return "rapid"
+        if all(0 < d < 1 for d in changes):
+            return "slow"
+    return "normal"
+
+
+def advance(row, until):
+    hours = (until - instant(row["utc"])) / HOUR
+    delta = {"S": 0, "D": 1, "W": -1}[row.get("trend", "D")]
+    steps = math.floor(hours * RATES[row.get("rate", "normal")] / 12 + .5)
+    return bounded(row["FT"] + delta * steps / 2)
+
+
+def intensity(history, now, ft, rule):
+    if rule == "beven":
+        peak = max([ft] + [r["FT"] for r in history if now - 12*HOUR <= instant(r["utc"]) <= now])
+        return min(peak, ft + 1)
+    if not history:
+        return ft
+    prev = history[-1]
+    last = prev.get("CI", prev["FT"])
+    if ft >= last:
+        return ft
+    if ft > prev["FT"]:
+        return last
+    # Trace the current non-increasing stretch to its first actual drop.
+    start = None
+    following = ft
+    next_time = now
+    for row in reversed(history):
+        if following > row["FT"]:
+            break
+        if following < row["FT"]:
+            start = next_time
+        next_time = instant(row["utc"])
+        following = row["FT"]
+    if start is None or now - start <= 12*HOUR:
+        return last
+    old = match(history, now, 24)
+    return min(last, ft + (.5 if old and old["FT"] - ft == .5 else 1))
+
+
+def analyze(history, data):
+    now = instant(data["utc"])
+    if data.get("init"):
+        history = []
+    triggers = []
+    prev = history[-1] if history else None
+    old = match(history, now, 24)
+    age = (now - instant(history[0]["utc"])) / HOUR if history else 0
+    first_day = not prev or (age <= 24 and history[0]["FT"] <= 1.5)
+    trend = data.get("trend") or ("D" if first_day else "S")
+    rate = data.get("rate") or rate_for(history, trend)
+    if not prev:
+        met = 1.
+    elif old:
+        met = bounded(old["FT"] + {"D": 1, "W": -1, "S": 0}[trend] * RATES[rate])
+    elif age < 24:
+        met = advance(dict(history[0], trend=trend, rate=rate), now)
+    else:
+        met = prev["FT"]
+        triggers.append("缺少 24h 记录，MET 暂取前次 FT")
+
+    ccc = bool(data.get("ccc"))
+    cf = data.get("CF")
+    dt = data.get("manual_dt")
+    if data.get("pattern") == "embc" and dt is None and not ccc:
+        prior = match(history, now, 12)
+        if prior is None or prior["FT"] < 3.5:
+            cf = None
+            triggers.append("EMBC 未启用：12h 前 FT 未达 3.5")
+    bf = data.get("bf") or 0.
+    if bf not in (0., .5, 1.):
+        raise ValueError("BF 仅支持 0.5 或 1.0")
+    if bf and (ccc or cf is None or cf < 4 or cf >= met):
+        triggers.append("BF 未计入，须非 CCC 且 4.0 ≤ CF < MET")
+        bf = 0.
+    elif bf and cf + bf > met:
+        bf = min(bf, met - cf)
+        triggers.append("BF 截断至 CF + BF = MET")
+    if dt is None and cf is not None:
+        dt = bounded(cf + bf)
+    pt = data.get("pt")
+    if pt is not None:
+        pt = grade(pt)
+    if dt is not None:
+        dt = grade(dt)
+    clear = dt is not None and not data.get("unclear_dt") and not ccc
+    if ccc:
+        dt = pt = None
+        base = next((row for row in reversed(history) if not row.get("ccc")), None)
+        if base and base["FT"] <= 3.0:
+            ft = advance(base, min(now, instant(base["utc"]) + 12 * HOUR))
+            triggers.append("CCC 沿前期趋势至 12h 后持平")
+        else:
+            ft = base["FT"] if base else 1.
+            triggers.append("CCC 保持")
+    else:
+        if clear:
+            ft, source = dt, "DT"
+        elif pt is not None and pt != met:
+            ft, source = pt, "PT"
+        else:
+            ft, source = met, "MET"
+        triggers.append("初选 " + source)
+        if not prev:
+            ft = min(ft, 1.5)
+            triggers.append("首评 FT ≤ 1.5")
+        else:
+            limits = [("MET ±1.0", met-1, met+1)]
+            for hours, width in [(6, 1.), (12, 1.5), (18, 2.), (24, 2.5)]:
+                ref = match(history, now, hours)
+                if ref:
+                    if hours == 6 and first_day:
+                        width = .5
+                    limits.append((f"{hours}h ±{width}", ref["FT"]-width, ref["FT"]+width))
+            if age <= 24 and history[0]["FT"] == 1:
+                limits.append(("首日 T1.0 上限", 1., 2.5))
+            low = max(x[1] for x in limits)
+            high = min(x[2] for x in limits)
+            ri = data.get("allow_ri")
+            for label, lo, hi in limits:
+                if not lo <= ft <= hi:
+                    triggers.append(("RI 突破 " if ri else "触发 ") + label)
+            if not ri:
+                if low > high:
+                    raise ValueError("规则 8 交集为空，请复核历史与趋势")
+                ft = max(low, min(ft, high))
+    rule = data.get("ci_rule", "beven")
+    ci = intensity(history, now, ft, rule)
+    index = int(ci*2)-2
+    return dict(utc=stamp(data["utc"]), center=data.get("center"), pattern=data.get("pattern"),
+                CF=cf, BF=bf, DT=dt, dt_clear=clear, ccc=ccc, trend=trend, rate=rate,
+                MET=met, PT=pt, FT=ft, CI=ci, ci_rule=rule, wind_1min_kt=WIND[index],
+                wind_jma_10min_kt=JMA[index], triggers=triggers, inputs=data)
+
+
+def record(storm, data, *, dry_run=False, history_file=None, directory=RECORDS):
+    if not re.fullmatch(r"[\w-][\w.-]*", storm):
+        raise ValueError("风暴 ID 只能包含文字、数字、下划线、点和连字符")
+    path = Path(history_file) if history_file else directory / (storm + ".json")
+    rows = json.loads(path.read_text(encoding="utf-8")) if history_file or path.exists() else []
+    keyed = {}
+    for row in rows:
+        row["FT"] = grade(row["FT"])
+        if "CI" in row:
+            row["CI"] = grade(row["CI"])
+        keyed[stamp(row["utc"])] = row
+    key = stamp(data["utc"])
+    keyed[key] = {"inputs": data}
+    result = []
+    start = 0
+    for utc in sorted(keyed, key=instant):
+        if history_file and instant(utc) > instant(key):
+            break
+        row = keyed[utc]
+        if row.get("inputs", {}).get("init"):
+            start = len(result)
+        if instant(utc) >= instant(key):
+            row = analyze(result[start:], row["inputs"])
+        elif "CI" not in row:
+            row["CI"] = intensity(result[start:], instant(utc), row["FT"],
+                                  row.get("ci_rule", data.get("ci_rule", "beven")))
+        if utc == key:
+            current = row
+        result.append(row)
+    if not dry_run and not history_file:
+        directory.mkdir(parents=True, exist_ok=True)
+        body = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
+        with tempfile.NamedTemporaryFile("w", dir=directory, encoding="utf-8", delete=False) as f:
+            f.write(body + "\n")
+        Path(f.name).replace(path)
+    return current
