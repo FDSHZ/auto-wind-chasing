@@ -1,12 +1,14 @@
 import gzip
 from pathlib import Path
 import struct
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
 import h5py
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from microwave_inputs import read_scene
 
 

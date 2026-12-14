@@ -215,7 +215,7 @@ def closest(orbit, start, end, center):
 
 
 def adjacent(left, right):
-    return (left.platform == right.platform == "gmi" and left.orbit == right.orbit
+    return (left.platform == right.platform == "gmi"
             and 0 <= (right.start-left.end).total_seconds() <= 30)
 
 
@@ -268,7 +268,7 @@ def download(item, cache):
         return path
     resource = f"/1C/{item.folder}/{item.name}"
     try:
-        response = pps_open("/data" + resource)
+        response = pps_open("/text" + resource)
     except HTTPError as error:
         if error.code != 404:
             raise

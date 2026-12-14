@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 from urllib.error import HTTPError
 
 import h5py
@@ -26,7 +26,7 @@ REF = datetime(2026, 1, 1, 12, tzinfo=UTC)
 TLE = """1 39574U 14009C   26001.50000000  .00000000  00000-0  00000-0 0  9990
 2 39574  65.0000 280.0000 0000000   0.0000   0.0000 15.50000000000000"""
 FIRST = "1C.GPM.GMI.20260101-S115500-E115959.000001.V07A.RT-H5"
-SECOND = "1C.GPM.GMI.20260101-S120000-E120459.000001.V07A.RT-H5"
+SECOND = "1C.GPM.GMI.20260101-S120000-E120459.000002.V07A.RT-H5"
 MISS = "1C.GPM.GMI.20260101-S121000-E121459.000002.V07A.RT-H5"
 
 
@@ -99,7 +99,7 @@ class NRT(unittest.TestCase):
         data.headers = {"Content-Length": "3"}
         with patch.object(p, "pps_open", return_value=data) as get:
             path = p.download(p.parse_granule(FIRST), self.cache)
-            self.assertTrue(get.call_args.args[0].endswith("/" + FIRST))
+            get.assert_called_once_with("/text/1C/GMI/" + FIRST)
             self.assertEqual(path.read_bytes(), b"abc")
             self.assertFalse(list(self.cache.glob("*.part")))
         short = io.BytesIO(b"bad")
@@ -108,6 +108,21 @@ class NRT(unittest.TestCase):
             p.download(p.parse_granule(SECOND), self.cache)
         self.assertFalse((self.cache/SECOND).exists())
         self.assertFalse(list(self.cache.glob("*.part")))
+
+    def test_download_fallback_only_on_404(self):
+        item = p.parse_granule(FIRST)
+        resource = "/1C/GMI/" + FIRST
+        for code in (401, 403, 500):
+            with self.subTest(code=code), patch.object(
+                    p, "pps_open", side_effect=HTTPError("", code, "", {}, None)) as get:
+                with self.assertRaises(HTTPError):
+                    p.download(item, self.cache)
+                get.assert_called_once_with("/text" + resource)
+        data = io.BytesIO(b"abc")
+        data.headers = {}
+        with patch.object(p, "pps_open", side_effect=[HTTPError("", 404, "", {}, None), data]) as get:
+            self.assertEqual(p.download(item, self.cache).read_bytes(), b"abc")
+            self.assertEqual(get.call_args_list, [call("/text" + resource), call(resource)])
 
     def test_platform_filter_and_quality(self):
         for prefix, sensor, folder, group in (
@@ -133,6 +148,10 @@ class NRT(unittest.TestCase):
                 self.assertEqual(hit.distance_km == 0, sensor == "AMSR2")
 
     def test_real_reader_join_skip_and_render(self):
+        left, right = map(p.parse_granule, (FIRST, SECOND))
+        self.assertNotEqual(left.orbit, right.orbit)
+        self.assertTrue(p.adjacent(left, right))
+        self.assertFalse(p.adjacent(right, p.parse_granule(MISS)))
         fixture(self.cache/FIRST, -0.12, 11, 59)
         fixture(self.cache/SECOND, -0.04, 12, 0)
         fixture(self.cache/MISS, 4, 12, 10)
