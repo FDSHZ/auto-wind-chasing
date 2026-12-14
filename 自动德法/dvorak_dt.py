@@ -549,7 +549,7 @@ def interactive_args(entry):
         args.extend(["--storm", storm])
         prompt = "可选规则参数（如 --trend D --rate rapid）："
         if not (rules.RECORDS / f"{storm}.json").exists():
-            prompt = "首次建档规则参数（初生扰动直接回车；半途切入示例 --seed 4.5 5.0 --trend D）："
+            prompt = "首次建档规则参数（初生扰动或已成眼台风直接回车；未成眼成熟系统输 --seed，也可指定 --seed 4.5 5.0）："
         elif entry in ("1", "2"):
             now = datetime.now(timezone.utc) if utc == "latest" else rules.instant(utc)
             try:
@@ -573,8 +573,8 @@ def main():
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--storm")
     parser.add_argument("--catchup", action="store_true", help="自动回补缺失的 UTC 整 6 小时帧")
-    parser.add_argument("--seed", nargs="+", type=float, metavar="FT",
-                        help="半途起报，提供 1、2 或 4 个历史 FT 值")
+    parser.add_argument("--seed", nargs="*", type=float, metavar="FT",
+                        help="半途起报，留空按人工 DT 或当帧 BDO CF 冷启动，也可提供 1、2 或 4 个历史 FT 值")
     parser.add_argument("--trend", choices=["D", "S", "W"])
     parser.add_argument("--rate", choices=rules.RATES)
     parser.add_argument("--bf", type=float, choices=[.5, 1.])

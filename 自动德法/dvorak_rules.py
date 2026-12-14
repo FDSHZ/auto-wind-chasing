@@ -30,8 +30,8 @@ def grade(value):
 
 
 def expand_seed(values):
-    if len(values) not in (1, 2, 4):
-        raise ValueError("--seed 仅接受 1、2 或 4 个历史 FT 值")
+    if len(values) not in (0, 1, 2, 4):
+        raise ValueError("--seed 仅接受 0、1、2 或 4 个历史 FT 值")
     values = [grade(value) for value in values]
     if len(values) == 1:
         return values * 4
@@ -53,6 +53,17 @@ def validate_seed(storm, init, seed):
 
 def bounded(value):
     return max(1., min(8., value))
+
+
+def bdo_seed(data):
+    if data.get("ccc") or data.get("unclear_dt"):
+        raise ValueError("无数字 --seed 不能与 --ccc 或 --unclear-dt 同用")
+    value = data.get("manual_dt")
+    if value is None:
+        if data.get("CF") is None:
+            raise ValueError("当前帧无有效客观 BDO CF，请补充 --manual-dt 或给定 --seed 数值")
+        value = bounded(data["CF"])
+    return [grade(value)] * 4
 
 
 def match(history, now, hours):
@@ -195,7 +206,10 @@ def analyze(history, data):
         else:
             ft, source = met, "MET"
         triggers.append("初选 " + source)
-        if not prev:
+        if not prev and clear and data.get("pattern") == "eye" and not data.get("init"):
+            met = ft = dt
+            triggers.append("BDO 冷启动")
+        elif not prev:
             ft = min(ft, 1.5)
             triggers.append("首评 FT ≤ 1.5")
         else:
@@ -254,9 +268,18 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
     path, rows = load_history(storm, history_file, directory)
     keyed = {}
     key = stamp(data["utc"])
+    has_other = any(not row.get("seeded") and stamp(row["utc"]) != key for row in rows)
+    if seed is not None and has_other:
+        raise ValueError("已有其他时次的真实记录，不能使用 --seed")
+    if data.get("init") and not has_other:
+        rows = [row for row in rows if not row.get("seeded")]
+    auto_eye = (seed is None and not has_other and data.get("pattern") == "eye"
+                and not (data.get("init") or data.get("ccc") or data.get("unclear_dt"))
+                and (data.get("manual_dt") is not None or data.get("CF") is not None))
+    cold_start = seed == [] or auto_eye
+    if cold_start:
+        seed = bdo_seed(data)
     if seed is not None:
-        if any(not row.get("seeded") and stamp(row["utc"]) != key for row in rows):
-            raise ValueError("已有其他时次的真实记录，不能使用 --seed")
         now = instant(key)
         rows = [dict(utc=stamp((now - hours * HOUR).isoformat()), FT=ft, seeded=True)
                 for hours, ft in zip((24, 18, 12, 6), seed)]
@@ -289,6 +312,8 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
                                   row.get("ci_rule", data.get("ci_rule", "beven")))
         if utc == key:
             current = row
+            if cold_start:
+                current["triggers"].append("BDO 冷启动")
         result.append(row)
     if not dry_run and not history_file:
         if on_backfill:

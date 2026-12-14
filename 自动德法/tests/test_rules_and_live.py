@@ -308,6 +308,74 @@ class Seed(unittest.TestCase):
         data = dict(utc=at(hour), CF=4., pattern="embc", trend="S")
         return r.record("测试", data, directory=self.directory, **options)
 
+    def test_eye_cold_start_and_followup(self):
+        data = dict(utc=at(0), pattern="eye", CF=5.)
+        first = r.record("测试", data, directory=self.directory)
+        self.assertEqual((first["MET"], first["FT"], first["CI"]), (5, 5, 5))
+        self.assertIn("BDO 冷启动", first["triggers"])
+        history = json.loads(self.path.read_bytes())
+        self.assertEqual([(row["utc"], row["FT"]) for row in history if row.get("seeded")],
+                         [(r.stamp(at(t)), 5) for t in (-24, -18, -12, -6)])
+        self.assertEqual(history[-1], first)
+        follow = self.insert(6)
+        self.assertEqual((follow["MET"], follow["DT"], follow["FT"]), (5, 4, 4))
+        self.assertNotIn("BDO 冷启动", follow["triggers"])
+        with self.assertRaisesRegex(ValueError, "已有其他时次的真实记录"):
+            self.insert(6, seed=[])
+
+    def test_eye_rerun_and_reset(self):
+        data = dict(utc=at(0), pattern="eye", CF=5.)
+        r.record("测试", data, directory=self.directory)
+        rerun = r.record("测试", dict(data, manual_dt=6), directory=self.directory)
+        self.assertEqual(rerun["MET"], 6)
+        self.assertEqual([row["FT"] for row in json.loads(self.path.read_bytes())], [6]*5)
+        reset = r.record("测试", dict(data, init=True), directory=self.directory)
+        self.assertEqual((reset["MET"], reset["FT"], reset["CI"]), (1, 1.5, 1.5))
+        self.assertNotIn("BDO 冷启动", reset["triggers"])
+        self.assertEqual(json.loads(self.path.read_bytes()), [reset])
+
+    def test_eye_direct_analysis(self):
+        data = dict(utc=at(0), pattern="eye", CF=5.)
+        first = r.analyze([], data)
+        self.assertEqual((first["MET"], first["FT"], first["DT"]), (5, 5, 5))
+        self.assertIn("BDO 冷启动", first["triggers"])
+        self.assertEqual(r.analyze([], dict(data, init=True))["FT"], 1.5)
+        for flags in (dict(ccc=True), dict(unclear_dt=True), dict(CF=None)):
+            out = r.record("测试", dict(data, **flags), directory=self.directory)
+            self.assertLessEqual(out["FT"], 1.5)
+            self.assertEqual(json.loads(self.path.read_bytes()), [out])
+
+    def test_embc_empty_seed(self):
+        self.assertLessEqual(self.insert(0)["FT"], 1.5)
+        first = self.insert(0, seed=[])
+        self.assertEqual((first["MET"], first["FT"], first["CI"]), (4, 4, 4))
+        self.assertIn("BDO 冷启动", first["triggers"])
+        history = json.loads(self.path.read_bytes())
+        self.assertEqual([row["FT"] for row in history if row.get("seeded")], [4]*4)
+
+    def test_empty_seed_cli(self):
+        argv = ["dvorak_dt.py", "--storm", "X", "--seed", "--trend", "D", "--center", "12", "120"]
+        report = dict(utc=at(0), center=[12, 120], pattern="embc", CF=4., png="test.png")
+        with (patch.object(sys, "argv", argv), patch.object(r, "RECORDS", self.directory),
+              patch.object(dt, "measure", return_value=(report, None)), patch.object(dt, "render"),
+              patch.object(sys, "stdout", StringIO()) as stdout):
+            dt.main()
+        out = json.loads(stdout.getvalue())
+        self.assertEqual((out["storm"], out["trend"], out["MET"], out["FT"]), ("X", "D", 5, 4))
+        self.assertIn("BDO 冷启动", out["triggers"])
+
+    def test_empty_seed_requires_clear_value(self):
+        data = dict(utc=at(0), pattern="embc", CF=None)
+        with self.assertRaisesRegex(ValueError, "当前帧无有效客观 BDO CF，请补充 --manual-dt 或给定 --seed 数值"):
+            r.record("测试", data, seed=[], directory=self.directory)
+        for flags in (dict(ccc=True), dict(unclear_dt=True)):
+            with self.assertRaisesRegex(ValueError, "--ccc 或 --unclear-dt"):
+                r.record("测试", dict(data, manual_dt=5, **flags), seed=[], directory=self.directory)
+        self.assertFalse(self.path.exists())
+        for values, expected in [(dict(manual_dt=5), 5), (dict(CF=4, manual_dt=6), 6), (dict(CF=9), 8)]:
+            out = r.record("测试", dict(data, **values), seed=[], directory=self.directory)
+            self.assertEqual((out["MET"], out["FT"]), (expected, expected))
+
     def test_seed_and_followup(self):
         for values, expected in [
             ([4.5], [4.5]*4),
@@ -357,8 +425,10 @@ class Seed(unittest.TestCase):
             self.assertEqual(self.path.read_bytes(), before)
 
     def test_invalid_seed(self):
-        count_error = "--seed 仅接受 1、2 或 4 个历史 FT 值"
+        count_error = "--seed 仅接受 0、1、2 或 4 个历史 FT 值"
         for storm, init, values, error in [
+            (None, False, [], "--seed 必须配合 --storm 使用"),
+            ("测试", True, [], "--seed 与 --init 互斥"),
             (None, False, [4], "--seed 必须配合 --storm 使用"),
             ("测试", True, [4], "--seed 与 --init 互斥"),
             ("测试", False, [4]*3, count_error),
