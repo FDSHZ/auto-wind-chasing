@@ -1,0 +1,187 @@
+import base64
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+import io
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+import h5py
+import numpy as np
+from PIL import Image
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT.parent / "自动德法"))
+import hsd_inputs
+import microwave_hd
+import pps_nrt as p
+
+UTC = timezone.utc
+REF = datetime(2026, 1, 1, 12, tzinfo=UTC)
+TLE = """1 39574U 14009C   26001.50000000  .00000000  00000-0  00000-0 0  9990
+2 39574  65.0000 280.0000 0000000   0.0000   0.0000 15.50000000000000"""
+FIRST = "1C.GPM.GMI.20260101-S115500-E115959.000001.V07A.RT-H5"
+SECOND = "1C.GPM.GMI.20260101-S120000-E120459.000001.V07A.RT-H5"
+MISS = "1C.GPM.GMI.20260101-S121000-E121459.000002.V07A.RT-H5"
+
+
+def fixture(path, lat, hour, minute):
+    with h5py.File(path, "w") as f:
+        g = f.create_group("S1")
+        g["Latitude"] = np.broadcast_to(np.array([[lat], [lat+0.04]]), (2, 5))
+        g["Longitude"] = np.tile(np.arange(-2, 3)*0.04, (2, 1))
+        g["Tc"] = np.full((2, 5, 9), 250.)
+        clock = g.create_group("ScanTime")
+        for name, value in zip(("Year", "Month", "DayOfMonth", "Hour", "Minute", "MilliSecond"),
+                               (2026, 1, 1, hour, minute, 123)):
+            clock[name] = [value, value]
+        clock["Second"] = [1, 2]
+
+
+class NRT(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cache = Path(tmp.name)
+
+    def test_auth(self):
+        with patch.object(p, "ROOT", self.cache/"project"), patch.dict(p.os.environ, {}, clear=True), \
+                patch.object(p.netrc, "netrc") as net, patch.object(p, "urlopen") as send:
+            net.return_value.hosts = {}
+            with self.assertRaisesRegex(ValueError, ".env"):
+                p.pps_email()
+            net.return_value.hosts = {p.HOST: ("Net@example.invalid", "", "")}
+            self.assertEqual(p.pps_email(), "net@example.invalid")
+            (self.cache/".env").write_text("PPS_EMAIL='File@example.invalid'", encoding="utf-8")
+            self.assertEqual(p.pps_email(), "file@example.invalid")
+            p.os.environ["PPS_EMAIL"] = "Env@example.invalid"
+            p.pps_open("/text/1C/")
+            token = send.call_args.args[0].get_header("Authorization")
+            self.assertEqual(base64.b64decode(token.split()[1]), b"env@example.invalid:env@example.invalid")
+
+    def test_midnight_and_windows(self):
+        item = p.parse_granule("1C.F17.SSMIS.20260101-S235800-E000200.V07.RT-H5")
+        self.assertEqual(item.end-item.start, timedelta(minutes=4))
+        self.assertEqual(item.platform, "f17")
+        _, lo, hi = p.time_window(REF.isoformat(), None)
+        self.assertEqual(hi-lo, timedelta(hours=6))
+        ref, lo, hi = p.time_window("latest", None)
+        self.assertEqual((hi, hi-lo), (ref, timedelta(hours=12)))
+        with patch.object(p, "pps_open", side_effect=HTTPError("", 404, "", {}, None)):
+            self.assertEqual(p.listing("GMI/*20260101*"), [])
+
+    def test_tle_cache_and_j2(self):
+        with patch.object(p, "urlopen", side_effect=OSError):
+            self.assertEqual(p.load_tles(self.cache), {})
+        with patch.object(p, "urlopen", return_value=io.BytesIO(TLE.encode())) as get:
+            orbits = p.load_tles(self.cache)
+            self.assertEqual(p.load_tles(self.cache), orbits)
+            get.assert_called_once()
+        orbit = orbits[39574]
+        self.assertEqual(orbit.epoch, REF)
+        item = p.parse_granule(SECOND)
+        # Greenwich sidereal angle is about 281 degrees at this epoch.
+        km, when = p.closest(orbit, REF, item.end, (0, -1))
+        self.assertLess(km, 120)
+        self.assertEqual(when, REF)
+        args = (REF, REF-timedelta(minutes=5), item.end)
+        self.assertEqual(p.candidates([item], orbits, (80, 90), *args), [])
+        self.assertEqual(p.candidates([p.parse_granule(FIRST), item], orbits, (0, -1), *args),
+                         [[p.parse_granule(FIRST), item]])
+
+    def test_download(self):
+        data = io.BytesIO(b"abc")
+        data.headers = {"Content-Length": "3"}
+        with patch.object(p, "pps_open", return_value=data) as get:
+            path = p.download(p.parse_granule(FIRST), self.cache)
+            self.assertTrue(get.call_args.args[0].endswith("/" + FIRST))
+            self.assertEqual(path.read_bytes(), b"abc")
+            self.assertFalse(list(self.cache.glob("*.part")))
+        short = io.BytesIO(b"bad")
+        short.headers = {"Content-Length": "9"}
+        with patch.object(p, "pps_open", return_value=short), self.assertRaises(OSError):
+            p.download(p.parse_granule(SECOND), self.cache)
+        self.assertFalse((self.cache/SECOND).exists())
+        self.assertFalse(list(self.cache.glob("*.part")))
+
+    def test_platform_filter_and_quality(self):
+        for prefix, sensor, folder, group in (
+            ("F17.SSMIS", "F17", "SSMIS", "S4"),
+            ("GCOMW1.AMSR2", "AMSR2", "AMSR2", "S5"),
+        ):
+            name = SECOND.replace("GPM.GMI", prefix)
+            path = self.cache/name
+            fixture(path, 0, 12, 0)
+            with h5py.File(path, "r+") as f:
+                f.move("S1", group)
+                f[group]["Quality"] = np.array([[1]*5, [0]*5])
+                if sensor == "AMSR2":
+                    f.copy(group, "S6")
+                    f["S6/Quality"][...] = 0
+            with patch.object(p, "listing", return_value=[
+                    "/1C/" + folder + "/" + name + "/", SECOND.replace("GPM.GMI", "F16.SSMIS")
+            ]) as listing, patch.object(p, "load_tles", return_value={}):
+                hit = p.fetch_overpass((0, 0), sensor=sensor, utc=REF.isoformat(), cache=self.cache)
+                listing.assert_called_once_with(folder + "/")
+                self.assertEqual(hit.paths, [path])
+                self.assertEqual(hit.scene.instrument.key, sensor.lower())
+                self.assertEqual(hit.distance_km == 0, sensor == "AMSR2")
+
+    def test_real_reader_join_skip_and_render(self):
+        fixture(self.cache/FIRST, -0.12, 11, 59)
+        fixture(self.cache/SECOND, -0.04, 12, 0)
+        fixture(self.cache/MISS, 4, 12, 10)
+        out = self.cache/"chart.png"
+        utc = "2026-01-01T12:12Z"
+        with patch.object(p, "listing", return_value=[MISS, SECOND, FIRST]), \
+                patch.object(p, "load_tles", return_value={}), \
+                patch.object(p, "download", wraps=p.download) as download:
+            result = p.fetch_overpass((0, 0), utc=utc, cache=self.cache)
+            self.assertEqual(download.call_args_list[0].args[0].name, MISS)
+            self.assertEqual([x.name for x in result.paths], [FIRST, SECOND])
+            self.assertEqual(result.scene.horns[""]["V"].shape, (4, 5))
+            self.assertEqual(result.overpass_utc, "2026-01-01T12:00:02.123Z")
+            self.assertEqual(result.distance_km, 0)
+            stdout = io.StringIO()
+            with patch.object(sys, "argv", ["cli", "--nrt", "--center", "0", "0", "--utc", utc,
+                                            "--out", str(out), "--cache", str(self.cache)]), redirect_stdout(stdout):
+                microwave_hd.main()
+            stats = json.loads(stdout.getvalue())
+            self.assertEqual(stats["channel"], "PCT")
+            self.assertEqual(stats["files"], [FIRST, SECOND])
+            self.assertEqual(stats["overpass_utc"], result.overpass_utc)
+            with Image.open(out) as image:
+                image.verify()
+
+    def test_cli_invalid(self):
+        for extra in ([], ["--center", "0", "0", "--demo"], ["--center", "0", "0", "file.h5"]):
+            with patch.object(sys, "argv", ["cli", "--nrt", "--out", "unused", *extra]), \
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                microwave_hd.main()
+            self.assertEqual(error.exception.code, 2)
+
+    def test_storms(self):
+        def read(url):
+            if "targetTc" in url:
+                return "[]"
+            if url.endswith(".rss"):
+                return "<rss>ep0126web.txt io0226web.txt cp0326web.txt</rss>"
+            if "abpw" in url:
+                return ""
+            ident = url.split("/")[-1][:6]
+            return f"{ident} (TEST) WARNING POSITION: 011200Z --- NEAR 12.0N 90.0W"
+        self.assertEqual(hsd_inputs.active_storms(read, REF)["storms"], [])
+        result = hsd_inputs.active_storms(read, REF, disk_only=False)
+        self.assertEqual({s["id"] for s in result["storms"]}, {"EP0126", "IO0226", "CP0326"})
+        stdout = io.StringIO()
+        with patch.object(hsd_inputs, "active_storms", return_value=result) as active, \
+                patch.object(sys, "argv", ["cli", "--list-storms"]), redirect_stdout(stdout):
+            microwave_hd.main()
+        active.assert_called_once_with(disk_only=False)
+        self.assertEqual(json.loads(stdout.getvalue()), result)
+

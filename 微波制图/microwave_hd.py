@@ -12,6 +12,7 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from microwave_inputs import INSTRUMENTS, read_scene, sensor_key
+from pps_nrt import CACHE, fetch_overpass
 
 EARTH_KM = 6371.0088
 TANGENT_FWHM_KM = 3.0
@@ -556,7 +557,13 @@ def main():
                         help="override the automatic map center")
     parser.add_argument("--width-km", type=float)
     parser.add_argument("--step-km", type=float, default=1.0)
-    parser.add_argument("--channel", choices=["H", "V", "PCT"], default="H")
+    parser.add_argument("--channel", choices=["H", "V", "PCT"])
+    parser.add_argument("--list-storms", action="store_true")
+    parser.add_argument("--nrt", action="store_true")
+    parser.add_argument("--utc", default="latest")
+    parser.add_argument("--lookback-hours", type=float, help="latest: 12 hours back, ISO: ±3 hours")
+    parser.add_argument("--cache", type=Path, default=CACHE)
+    parser.add_argument("--storm-name", default="")
     parser.add_argument("--pct-theta", type=float, default=0.818,
                         help="PCT=(1+theta)*V-theta*H, legacy 85 GHz coefficient by default")
     parser.add_argument("--range", nargs=2, type=float, metavar=("MIN", "MAX"))
@@ -567,16 +574,26 @@ def main():
     parser.add_argument("--label-max", type=float, default=220, help="maximum K to label in native layout")
     parser.add_argument("--no-labels", action="store_true", help="hide values in native layout")
     parser.add_argument("--label", default="", help="storm and observation time to show on the image")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--grid", type=Path, help="also save numerical results as a compressed NPZ")
     parser.add_argument("--zh", action="store_true", help="Chinese chart labels (macOS STHeiti or Noto CJK)")
     args = parser.parse_args()
-    if args.demo == (args.input is not None):
-        parser.error("Choose either --demo or one input file.")
+    if sum((args.demo, args.input is not None, args.nrt, args.list_storms)) != 1:
+        parser.error("Choose one input file, --demo, --nrt or --list-storms.")
+    if args.list_storms:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "自动德法"))
+        from hsd_inputs import active_storms
+        print(json.dumps(active_storms(disk_only=False), ensure_ascii=False))
+        return
+    if args.nrt and args.center is None:
+        parser.error("--nrt 需要 --center LAT LON")
+    if not args.out:
+        parser.error("出图需要 --out")
+    args.channel = args.channel or ("PCT" if args.nrt else "H")
     args.layout = args.layout or ("comparison" if args.demo else "native")
     native = args.layout == "native"
     if args.width_km is None:
-        args.width_km = 100 if native else 200
+        args.width_km = (160 if args.nrt else 100) if native else 200
     if args.range is None:
         args.range = NATIVE_RANGE if native else (155, 280)
     if not (math.isfinite(args.step_km) and 0.25 <= args.step_km <= 10
@@ -594,7 +611,16 @@ def main():
             instrument = INSTRUMENTS["amsr2"]
             swaths, center, center_source = simulate(), (0, 0), "simulation"
         else:
-            scene = read_scene(args.input, args.channel, args.sensor)
+            if args.nrt:
+                result = fetch_overpass(args.center, utc=args.utc, sensor=args.sensor,
+                                        window_hours=args.lookback_hours, width_km=args.width_km,
+                                        channel=args.channel, cache=args.cache)
+                scene = result.scene
+                if not args.label:
+                    args.label = "  /  ".join(filter(None, [args.storm_name, result.overpass_utc]))
+                args.out.parent.mkdir(parents=True, exist_ok=True)
+            else:
+                scene = read_scene(args.input, args.channel, args.sensor)
             instrument = scene.instrument
             swaths, center, center_source = project_scene(
                 scene.horns, scene.center, args.center, args.channel, args.pct_theta)
@@ -605,7 +631,7 @@ def main():
                   if args.zh else "No storm center in the file. Using the scan midpoint. Use --center to crop.",
                   file=sys.stderr)
         stats = {
-            "source": "synthetic" if args.demo else args.input.name,
+            "source": "synthetic" if args.demo else ("PPS NRT" if args.nrt else args.input.name),
             "center_latlon": None if args.demo else center,
             "center_source": center_source,
             "channel": "simulated TB" if args.demo else args.channel,
@@ -618,6 +644,9 @@ def main():
             "nominal_footprint_km": instrument.footprint,
             "source_time_utc": scene.time_utc if scene else None,
         }
+        if args.nrt:
+            stats.update(files=[p.name for p in result.paths], overpass_utc=result.overpass_utc,
+                         distance_km=result.distance_km)
         if native:
             subtitle = args.label.strip()
             if args.demo and not subtitle:

@@ -222,6 +222,44 @@ def pps_band_labels(tb, band):
     return description, match
 
 
+def scan_times(group):
+    """PPS ScanTime is UTC, one timestamp per row of this swath."""
+    clock = group.get("ScanTime")
+    names = ("Year", "Month", "DayOfMonth", "Hour", "Minute", "Second")
+    if clock is None or not set(names).issubset(clock):
+        return None
+    columns = [clock[k][...].ravel() for k in names]
+    ms = clock["MilliSecond"][...].ravel() if "MilliSecond" in clock else np.zeros_like(columns[0])
+    result = np.full(group["Latitude"].shape[0], "NaT", dtype="datetime64[ms]")
+    for i, row in enumerate(zip(*columns, ms, strict=True)):
+        year, month, day, hour, minute, second, millis = map(int, row)
+        if 0 <= millis < 1000 and 0 <= second <= 60:
+            try:
+                result[i] = datetime(year, month, day, hour, minute) + timedelta(
+                    seconds=second, milliseconds=millis)
+            except (ValueError, OverflowError):
+                continue
+    return result
+
+
+def concat_scenes(scenes):
+    """Join chronologically ordered GMI segments, retaining per-scan UTC."""
+    first = scenes[0]
+    if len(scenes) == 1:
+        return first
+    if any(s.instrument.key != "gmi" or set(s.horns) != {""} for s in scenes):
+        raise ValueError("仅支持同轨 GMI 分块拼接。")
+    chunks = [dict(s.horns[""]) for s in scenes]
+    if any("valid" in c for c in chunks):
+        for chunk in chunks:
+            if "valid" not in chunk:
+                chunk["valid"] = np.ones_like(chunk["lat"], dtype=bool)
+    if any(c.keys() != chunks[0].keys() for c in chunks):
+        raise ValueError("GMI 分块的通道或扫描时间字段不一致。")
+    fields = {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]}
+    return replace(first, horns={"": fields})
+
+
 def read_pps(file, channel, instrument, time_utc):
     horns = {}
     key = "ssmis" if instrument.key in ("f16", "f17", "f18") else instrument.key
@@ -243,6 +281,9 @@ def read_pps(file, channel, instrument, time_utc):
         if horn in horns:
             raise ValueError("PPS 文件有多个符合条件的扫描组，无法确定哪组对应目标频段。")
         fields = fields_at(group, "Latitude", "Longitude")
+        times = scan_times(group)
+        if times is not None:
+            fields["scan_utc"] = times
         for pol in selectors:
             i = indexes[pol]
             if tb.ndim != 3 or tb.shape[:2] != fields["lat"].shape or not 0 <= i < tb.shape[2]:

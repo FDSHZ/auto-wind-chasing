@@ -218,7 +218,7 @@ def warning_time(code, now):
 
 def jtwc_fixes(body, now):
     body = " ".join(body.upper().split())
-    storm = r"\b((?:WP|SH)\d{2}(?:\d{2,4})?|\d{2}[WPS])\s*\(([^)]+)\)"
+    storm = r"\b((?:WP|SH|IO|EP|CP)\d{2}(?:\d{2,4})?|\d{2}[WPSABEC])\s*\(([^)]+)\)"
     position = r"(\d+(?:\.\d+)?)\s*([NS])\s+(\d+(?:\.\d+)?)\s*([EW])"
 
     def fix(number, name, dt, lat, ns, lon, ew):
@@ -237,7 +237,7 @@ def jtwc_fixes(body, now):
         yield fix(found[2], found[3], dt, *found.groups()[3:])
 
 
-def active_storms(read=read_feed, now=None):
+def active_storms(read=read_feed, now=None, *, disk_only=True):
     now = now or datetime.now(UTC)
     fixes = {}
     failures = []
@@ -250,7 +250,7 @@ def active_storms(read=read_feed, now=None):
             return
         if lon > 180:
             lon -= 360
-        if not np.isfinite(project(lat, lon)).all():
+        if disk_only and not np.isfinite(project(lat, lon)).all():
             return
         utc = dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%MZ")
         key = source, number
@@ -283,7 +283,7 @@ def active_storms(read=read_feed, now=None):
     try:
         rss = ElementTree.fromstring(read(JTWC_BASE + "rss/jtwc.rss"))
         links = " ".join(rss.itertext())
-        products = sorted(set(re.findall(r"\b(?:wp|sh)\d{4,6}web\.txt", links.lower())))
+        products = sorted(set(re.findall(r"\b(?:wp|sh|io|ep|cp)\d{4,6}web\.txt", links.lower())))
     except errors:
         failures.append("JTWC RSS")
     for product in products + ["abpwweb.txt"]:
@@ -294,6 +294,8 @@ def active_storms(read=read_feed, now=None):
         except errors:
             failures.append("JTWC " + product)
     status = f"葵花可视范围内 {len(fixes)} 个初猜" if fixes else "暂未获取可视范围内的活跃系统"
+    if not disk_only:
+        status = f"全球共 {len(fixes)} 条活跃系统定位" if fixes else "暂未获取全球活跃系统"
     if failures:
         status += "，以下来源未能读取，请稍后重试：" + "、".join(failures)
     return dict(status=status, storms=list(fixes.values()))

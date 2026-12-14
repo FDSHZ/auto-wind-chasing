@@ -1,0 +1,357 @@
+"""NASA PPS 1C near-real-time swath search and measured coverage checks."""
+import base64
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
+import netrc
+import os
+from pathlib import Path
+import re
+from shutil import copyfileobj
+from tempfile import NamedTemporaryFile
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import numpy as np
+
+from microwave_inputs import Scene, concat_scenes, needed_channels, read_scene, sensor_key
+
+UTC = timezone.utc
+ROOT = Path(__file__).resolve().parent
+CACHE = ROOT / "缓存"
+HOST = "jsimpsonhttps.pps.eosdis.nasa.gov"
+BASE = f"https://{HOST}"
+
+
+def pps_email():
+    value = os.environ.get("PPS_EMAIL", "").strip()
+    env = ROOT.parent / ".env"
+    if not value and env.is_file():
+        for line in env.read_text(encoding="utf-8-sig").splitlines():
+            key, _, entry = line.partition("=")
+            if key.strip() == "PPS_EMAIL":
+                value = entry.split("#", 1)[0].strip().strip("'\"").strip()
+                break
+    if not value:
+        try:
+            value = netrc.netrc().hosts[HOST][0].strip()
+        except (OSError, netrc.NetrcParseError, KeyError):
+            pass
+    if not re.fullmatch(r"[^\s@:]+@[^\s@:]+", value):
+        raise ValueError("请在仓库根目录 .env 中配置 PPS_EMAIL，填写已开通 PPS NRT 的邮箱。")
+    return value.lower()
+
+
+def pps_open(path):
+    email = pps_email()
+    token = base64.b64encode(f"{email}:{email}".encode()).decode("ascii")
+    request = Request(BASE + path)
+    request.add_unredirected_header("Authorization", "Basic " + token)
+    return urlopen(request, timeout=60)
+
+
+def listing(path):
+    try:
+        with pps_open("/text/1C/" + path) as response:
+            return response.read().decode("utf-8").splitlines()
+    except HTTPError as error:
+        if error.code == 404:
+            return []
+        raise
+
+
+SATELLITES = {"gmi": 39574, "amsr2": 38337, "f16": 28054, "f17": 29522, "f18": 35951}
+TLE_URL = ("https://celestrak.org/NORAD/elements/gp.php?CATNR="
+           + ",".join(map(str, SATELLITES.values())) + "&FORMAT=TLE")
+HALF_WIDTH = {"GMI": 693, "AMSR2": 975, "SSMIS": 1104}
+
+
+@dataclass(frozen=True)
+class Granule:
+    name: str
+    platform: str
+    start: datetime
+    end: datetime
+    orbit: str
+
+    @property
+    def folder(self):
+        return "SSMIS" if self.platform.startswith("f") else self.platform.upper()
+
+
+@dataclass
+class Overpass:
+    scene: Scene
+    paths: list[Path]
+    overpass_utc: str
+    distance_km: float
+
+
+def parse_granule(name):
+    match = re.search(r"(\d{8})-S(\d{6})-E(\d{6})(?:\.(\d+)\.)?", name)
+    if not match or not re.fullmatch(r"1C[\w.-]+[.-]H(?:DF)?5(?:\.gz)?", name, re.I):
+        return None
+    platform = re.search(r"(?:DMSP-?F?|F)(1[678])|AMSR2|GMI", name.upper())
+    if not platform:
+        return None
+    start, end = [datetime.strptime(match[1] + stamp, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+                  for stamp in (match[2], match[3])]
+    if end < start:
+        end += timedelta(days=1)
+    key = "f" + platform[1] if platform[1] else platform[0].lower()
+    return Granule(name, key, start, end, match[4] or "")
+
+
+def time_window(utc, hours):
+    latest = utc == "latest"
+    if hours is None:
+        hours = 12 if latest else 3
+    if not np.isfinite(hours) or hours <= 0:
+        raise ValueError("--lookback-hours 必须为正数。")
+    ref = datetime.now(UTC) if latest else datetime.fromisoformat(utc)
+    ref = ref.replace(tzinfo=ref.tzinfo or UTC).astimezone(UTC)
+    span = timedelta(hours=hours)
+    return ref, ref - span, ref if latest else ref + span
+
+
+def find_granules(sensor, lower, upper):
+    folders = list(HALF_WIDTH) if sensor == "auto" else [
+        "SSMIS" if sensor.startswith("f") else sensor.upper()]
+    files = {}
+    for folder in folders:
+        for line in listing(folder + "/"):
+            name = line.strip().rstrip("/").split("/")[-1]
+            item = parse_granule(name)
+            if item and item.folder == folder and sensor in ("auto", folder.lower(), item.platform):
+                if item.start <= upper and item.end >= lower:
+                    files[name] = item
+    return sorted(files.values(), key=lambda f: f.start)
+
+
+@dataclass(frozen=True)
+class Orbit:
+    epoch: datetime
+    inclination: float
+    node: float
+    eccentricity: float
+    perigee: float
+    anomaly: float
+    motion: float
+
+
+def parse_tles(body):
+    result = {}
+    lines = body.splitlines()
+    for a, b in zip(lines, lines[1:]):
+        if not a.startswith("1 ") or not b.startswith("2 ") or a[2:7] != b[2:7]:
+            continue
+        try:
+            year = int(a[18:20])
+            epoch = datetime(2000 + year if year < 57 else 1900 + year, 1, 1, tzinfo=UTC)
+            epoch += timedelta(days=float(a[20:32]) - 1)
+            inc, node, ecc, arg, anomaly, revs = map(float, (
+                b[8:16], b[17:25], "0." + b[26:33], b[34:42], b[43:51], b[52:63]))
+            if 0 < revs < 20 and 0 <= ecc < 1 and np.isfinite([inc, node, arg, anomaly]).all():
+                result[int(a[2:7])] = Orbit(epoch, np.radians(inc), np.radians(node), ecc,
+                                            np.radians(arg), np.radians(anomaly), revs*2*np.pi/86400)
+        except (ValueError, OverflowError):
+            continue
+    return result
+
+
+def load_tles(cache):
+    path = cache / "tle_cache.txt"
+    previous = {}
+    try:
+        previous = parse_tles(path.read_text(encoding="utf-8"))
+        if previous and datetime.now(UTC).timestamp() - path.stat().st_mtime < 86400:
+            return previous
+    except (OSError, UnicodeError):
+        pass
+    try:
+        with urlopen(TLE_URL, timeout=12) as response:
+            body = response.read().decode("ascii")
+        current = parse_tles(body)
+        if current:
+            path.write_text(body, encoding="ascii")
+            return current
+    except (OSError, HTTPException, UnicodeError):
+        pass
+    return previous
+
+
+def distance(lat, lon, center):
+    """Great-circle km for degree inputs, including antimeridian crossings."""
+    a = (np.sin(np.radians(lat-center[0])/2)**2 + np.cos(np.radians(lat))
+         * np.cos(np.radians(center[0])) * np.sin(np.radians(lon-center[1])/2)**2)
+    return 12742 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+
+
+def closest(orbit, start, end, center):
+    seconds = (end-start).total_seconds()
+    offsets = np.arange(0, seconds, 25.0)
+    offsets = np.append(offsets, seconds)
+    dt = (start-orbit.epoch).total_seconds() + offsets
+    n, e = orbit.motion, orbit.eccentricity
+    a = (398600.4418/n**2)**(1/3)
+    c = np.cos(orbit.inclination)
+    # Secular J2 rates in rad/s for mean elements (km, seconds).
+    rate = 1.5 * 1.08262668e-3 * n * (6378.137/(a*(1-e*e)))**2
+    node = orbit.node - rate*c*dt
+    arg = orbit.perigee + rate*(5*c*c-1)*dt/2
+    # TLE mean motion already includes the first-order mean-anomaly drift.
+    mean = orbit.anomaly + n*dt
+    eccentric = mean
+    for _ in range(5):
+        eccentric = mean + e*np.sin(eccentric)
+    u = arg + np.arctan2(np.sqrt(1-e*e)*np.sin(eccentric), np.cos(eccentric)-e)
+    days = (start.timestamp()+offsets)/86400 - 10957.5
+    gmst = np.radians((280.46061837 + 360.98564736629*days) % 360)
+    lon = node + np.arctan2(c*np.sin(u), np.cos(u)) - gmst
+    lat = np.arcsin(np.sin(orbit.inclination)*np.sin(u))
+    km = distance(np.degrees(lat), np.degrees(lon), center)
+    i = np.argmin(km)
+    return float(km[i]), start + timedelta(seconds=float(offsets[i]))
+
+
+def adjacent(left, right):
+    return (left.platform == right.platform == "gmi" and left.orbit == right.orbit
+            and 0 <= (right.start-left.end).total_seconds() <= 30)
+
+
+def candidates(files, orbits, center, ref, lower, upper):
+    groups = []
+    gmi = [f for f in files if f.platform == "gmi"]
+    selected = {}
+    for item in files:
+        start, end = max(item.start, lower), min(item.end, upper)
+        orbit = orbits.get(SATELLITES[item.platform])
+        if orbit is None or abs(start-orbit.epoch) > timedelta(days=7):
+            groups.append(([item], min(max(ref, start), end)))
+            continue
+        km, when = closest(orbit, start, end, center)
+        if km <= HALF_WIDTH[item.folder] + 250:
+            if item.platform == "gmi":
+                selected[item] = (km, when)
+            else:
+                groups.append(([item], when))
+
+    # Extend only from actual hits, so a boundary cannot pull in a whole orbit.
+    expanded = set(selected)
+    for left, right in zip(gmi, gmi[1:]):
+        if adjacent(left, right):
+            if left in selected and (left.end-selected[left][1]).total_seconds() <= 90:
+                expanded.add(right)
+            if right in selected and (selected[right][1]-right.start).total_seconds() <= 90:
+                expanded.add(left)
+    chunks = []
+    for item in gmi:
+        if item in expanded:
+            if not chunks or not adjacent(chunks[-1][-1], item):
+                chunks.append([])
+            chunks[-1].append(item)
+    for chunk in chunks:
+        _, when = min(selected[f] for f in chunk if f in selected)
+        groups.append((chunk, when))
+
+    def priority(pair):
+        group, when = pair
+        delta = abs((when-ref).total_seconds())
+        return round(delta/60), group[0].folder == "SSMIS", delta
+
+    return [group for group, _ in sorted(groups, key=priority)]
+
+
+def download(item, cache):
+    path = cache / item.name
+    if path.is_file() and path.stat().st_size:
+        return path
+    resource = f"/1C/{item.folder}/{item.name}"
+    try:
+        response = pps_open("/data" + resource)
+    except HTTPError as error:
+        if error.code != 404:
+            raise
+        response = pps_open(resource)
+    with response:
+        output = NamedTemporaryFile(dir=cache, suffix=".part", delete=False)
+        part = Path(output.name)
+        try:
+            with output:
+                copyfileobj(response, output)
+                size = response.headers.get("Content-Length")
+                if not output.tell() or (size and output.tell() != int(size)):
+                    raise OSError("PPS 文件下载不完整。")
+            part.replace(path)
+        finally:
+            part.unlink(missing_ok=True)
+    return path
+
+
+def measured(scene, center, channel, lower, upper):
+    bounds = [np.datetime64(t.replace(tzinfo=None), "ms") for t in (lower, upper)]
+    best = None
+    for fields in scene.horns.values():
+        times = fields.get("scan_utc")
+        if times is None:
+            continue
+        lat, lon = fields["lat"], fields["lon"]
+        valid = (abs(lat) <= 90) & (lon >= -180) & (lon <= 360)
+        valid &= fields.get("valid", True)
+        valid &= ((times >= bounds[0]) & (times <= bounds[1]))[:, None]
+        for pol in needed_channels(channel):
+            valid &= np.isfinite(fields[pol])
+        rows, cols = np.nonzero(valid)
+        if rows.size:
+            km = distance(lat[rows, cols], lon[rows, cols], center)
+            i = np.argmin(km)
+            if best is None or km[i] < best[0]:
+                best = float(km[i]), times[rows[i]].astype(datetime).replace(tzinfo=UTC)
+    return best
+
+
+def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
+                   width_km=160.0, channel="PCT", cache=CACHE):
+    """Use 12 hours back for latest, or ±3 hours around an ISO UTC unless overridden."""
+    sensor = sensor_key(sensor)
+    if sensor not in ("auto", "ssmis", *SATELLITES):
+        raise ValueError("PPS NRT 仅支持 GMI、AMSR2、SSMIS 或 F16/F17/F18。")
+    if not (-90 <= center[0] <= 90 and -180 <= center[1] <= 180):
+        raise ValueError("请检查中心经纬度。")
+    ref, lower, upper = time_window(utc, window_hours)
+    files = find_granules(sensor, lower, upper)
+    if not files:
+        raise ValueError("所选时段没有 PPS 1C 文件。")
+    cache = Path(cache)
+    cache.mkdir(parents=True, exist_ok=True)
+    orbits = load_tles(cache)
+    attempts = candidates(files, orbits, center, ref, lower, upper)
+    last_error = None
+    for group in attempts:
+        try:
+            paths = [download(f, cache) for f in group]
+            scene = concat_scenes([read_scene(path, channel, group[0].platform) for path in paths])
+            hit = measured(scene, center, channel, lower, upper)
+            if not hit or hit[0] > max(75, width_km*0.45):
+                continue
+            if group[0].platform == "gmi" and len(group) == 1:
+                item = group[0]
+                extra = [f for f in files if
+                         (adjacent(f, item) and (hit[1]-item.start).total_seconds() <= 90)
+                         or (adjacent(item, f) and (item.end-hit[1]).total_seconds() <= 90)]
+                if extra:
+                    ordered = sorted([item, *extra], key=lambda f: f.start)
+                    paths = [download(f, cache) for f in ordered]
+                    scene = concat_scenes([read_scene(path, channel, "gmi") for path in paths])
+                    hit = measured(scene, center, channel, lower, upper)
+            km, when = hit
+            return Overpass(scene, paths, when.isoformat(timespec="milliseconds").replace("+00:00", "Z"), km)
+        except HTTPError as error:
+            if error.code != 404:
+                raise
+            last_error = error
+        except (OSError, HTTPException, ValueError, KeyError) as error:
+            last_error = error
+    detail = f" 最后一次读取失败：{last_error}" if last_error else ""
+    raise ValueError("时段内未找到有效亮温和扫描时间覆盖中心的过境，请扩大时间窗。" + detail)
+

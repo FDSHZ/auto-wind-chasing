@@ -1,10 +1,14 @@
 .DS_Store
 ._*
+.env
 __pycache__/
 *.py[cod]
 .venv/
 微波制图/.venv/
 微波制图/__pycache__/
+微波制图/缓存/
+微波制图/出图/测试/
+微波制图/summary.json
 自动德法/缓存/
 自动德法/__pycache__/
 .pytest_cache/

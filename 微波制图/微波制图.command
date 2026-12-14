@@ -44,6 +44,7 @@ fi
 
 input=''
 if (( ! run_demo )); then
+  printf '\n输入 1 选择全球活跃气旋，输入 3 手填经纬度，自动下载最近微波过境。\n'
   printf '\n89 / 91 GHz 微波制图\n\n回车运行单幅色块示例，输入 2 运行四联诊断示例。\n也可以把自己的 .nc、.h5、.h5.gz、.npz 或 NOAA CLASS .NS 文件从 Finder 拖到这里，再按回车。\n\n文件或选项：'
   IFS= read -r input || exit 0
   input=${${input##[[:space:]]#}%%[[:space:]]#}
@@ -55,7 +56,39 @@ fi
 
 mkdir -p -- "$root/出图"
 timestamp=$(/bin/date '+%Y%m%d_%H%M%S')
-if [[ -z "$input" ]]; then
+if [[ "$input" == 1 || "$input" == 3 ]]; then
+  args=(--nrt --sensor "$sensor")
+  if [[ "$input" == 1 ]]; then
+    printf '正在查询 JMA / JTWC…\n'
+    storms=$("$python" "$root/microwave_hd.py" --list-storms)
+    if ! selection=$("$python" -c '
+import json, sys
+data = json.loads(sys.argv[1])
+print(data["status"], file=sys.stderr)
+rows = data["storms"]
+if not rows:
+    sys.exit("请试用选项 3 手填经纬度。")
+for i, row in enumerate(rows, 1):
+    print(i, row["source"], row["id"], row["name"], row["utc"], *row["center"], file=sys.stderr)
+print("请选择序号并回车：", end="", file=sys.stderr, flush=True)
+choice = input().strip()
+if not choice.isdecimal() or not 1 <= int(choice) <= len(rows):
+    sys.exit("序号无效。")
+row = rows[int(choice)-1]
+print(*row["center"])
+print(row["id"], row["name"])
+' "$storms"); then
+      finish
+      exit 1
+    fi
+    coords=(${(f)selection})
+    args+=(--center ${=coords[1]} --storm-name "$coords[2]")
+  else
+    printf '纬度 经度 [UTC]，例如 -12.5 150.2 2026-01-26T02:44Z（省略时间取最新）：'
+    IFS=$' \t' read -r lat lon utc || exit 0
+    args+=(--center "$lat" "$lon" --utc "${utc:-latest}")
+  fi
+elif [[ -z "$input" ]]; then
   label='热带大西洋  /  2026-01-26 约 02:44 UTC'
   args=("$root/示例数据/AMSR2_海上对流_20260126T0244Z_89GHz.h5" --center -6.16 -21.80 --label "$label")
   if [[ "$layout" == native ]]; then
