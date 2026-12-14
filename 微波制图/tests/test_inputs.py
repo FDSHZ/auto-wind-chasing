@@ -98,6 +98,51 @@ class ReadSceneTests(unittest.TestCase):
                 np.testing.assert_array_equal(scene.horns[""]["V"], 260)
                 np.testing.assert_array_equal(scene.horns[""]["H"], 240)
 
+    def test_pps_v08_rt_nc(self):
+        for satellite, sensor, key, group, count, freq in (
+            ("GPM", "GMI", "gmi", "S1", 9, "89.0"),
+            ("F18", "SSMIS", "f18", "S4", 2, "91.665"),
+            ("WSFM1", "MWI", "mwi", "S6", 2, "89"),
+            ("GOSATGW", "AMSR3", "amsr3", "S6", 2, "89"),
+            ("GOSATGW", "AMSR3", "amsr3", "S7", 2, "89"),
+        ):
+            path = self.root / f"1C.{satellite}.{sensor}.V08A.RT-NC"
+            time = "2026-12-14T15:19:24.604Z"
+            with self.subTest(sensor=sensor), h5py.File(path, "w") as f:
+                f.attrs["FileHeader"] = np.bytes_(
+                    f"SatelliteName={satellite};\nInstrumentName={sensor};\nStartGranuleDateTime={time};")
+                g = f.create_group(group)
+                g["Latitude"], g["Longitude"] = LAT.astype("f4"), LON.astype("f4")
+                data = np.full((*LAT.shape, count), 200, dtype="f4")
+                data[..., -2:] = [260, 240]
+                data[1, 2, -1] = -9999.9
+                tb = g.create_dataset("Tc", data=data)
+                tb.attrs["_FillValue"] = np.array([-9999.9], dtype="f4")
+                label = f"{count-1}) {freq} GHz V-Pol\n and {count}) {freq} GHz H-Pol"
+                tb.attrs["LongName"] = np.bytes_(label)
+                if key != "mwi":
+                    tb.attrs["long_name"] = np.bytes_(label)
+                g["Quality"] = np.array([[0, -99, 1], [0, 0, 0]], dtype="i1")
+                g["Quality"].attrs["_FillValue"] = np.array([-99], dtype="i1")
+                clock = g.create_group("ScanTime")
+                clock.create_dataset("nscan" + group[1], (0,), dtype=">f4")
+                for name, value in (("Year", 2026), ("Month", 12), ("DayOfMonth", 14),
+                                    ("Hour", 15), ("Minute", 19), ("Second", 24), ("MilliSecond", 604)):
+                    dtype = "i2" if name in ("Year", "MilliSecond") else "i1"
+                    clock[name] = np.array([value, value], dtype=dtype)
+                clock["MilliSecond"][1] = -9999
+                clock["MilliSecond"].attrs["_FillValue"] = np.array([-9999], dtype="i2")
+            scene = read_scene(path, "PCT")
+            self.assertEqual((scene.instrument.key, scene.time_utc), (key, time))
+            horn = {"S6": "A", "S7": "B"}[group] if key == "amsr3" else ""
+            fields = scene.horns[horn]
+            np.testing.assert_array_equal(fields["V"], 260)
+            np.testing.assert_array_equal(fields["H"][0], 240)
+            self.assertTrue(np.isnan(fields["H"][1, 2]))
+            np.testing.assert_array_equal(fields["valid"], [[1, 0, 0], [1, 1, 1]])
+            self.assertEqual(fields["scan_utc"][0], np.datetime64(time[:-1]))
+            self.assertTrue(np.isnat(fields["scan_utc"][1]))
+
     def test_noaa_tc_primed_storm_center(self):
         path = self.root / "tc_primed.nc"
         with h5py.File(path, "w") as file:

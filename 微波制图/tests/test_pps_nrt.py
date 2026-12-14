@@ -75,13 +75,34 @@ class NRT(unittest.TestCase):
         with patch.object(p, "pps_open", side_effect=HTTPError("", 404, "", {}, None)):
             self.assertEqual(p.listing("GMI/*20260101*"), [])
 
+    def test_v08_names_and_folders(self):
+        for prefix in ("1C", "1C-R"):
+            for suffix in ("RT-NC", "NC", "NC4", "RT-H5", "HDF5", "H5"):
+                for gzip in ("", ".gz"):
+                    name = f"{prefix}.GPM.GMI.XCAL2016-C.20261214-S174630-E175128.V08A.{suffix}{gzip}"
+                    item = p.parse_granule(name)
+                    self.assertEqual((item.platform, item.orbit), ("gmi", ""))
+                    self.assertEqual(item.end - item.start, timedelta(seconds=298))
+        for tag, key, folder in (("GOSATGW.AMSR3", "amsr3", "AMSR3"),
+                                 ("WSFM1.MWI", "mwi", "WSFM")):
+            name = f"1C.{tag}.XCAL2026-V.20260101-S120000-E120959.V08A.RT-NC"
+            with patch.object(p, "listing", return_value=[name]) as listing:
+                files = p.find_granules(key, REF, REF + timedelta(hours=1))
+                listing.assert_called_once_with(folder + "/")
+            self.assertEqual(files[0].platform, key)
+            self.assertEqual(p.candidates(files, {}, (0, 0), REF, REF, files[0].end), [files])
+        self.assertIsNone(p.parse_granule(SECOND.replace("1C.", "1CR.")))
+        self.assertIsNone(p.parse_granule(SECOND + ".part"))
+
     def test_tle_cache_and_j2(self):
         with patch.object(p, "urlopen", side_effect=OSError):
             self.assertEqual(p.load_tles(self.cache), {})
-        with patch.object(p, "urlopen", return_value=io.BytesIO(TLE.encode())) as get:
+        with patch.object(p, "urlopen", side_effect=[
+                io.BytesIO(TLE.encode()), io.BytesIO(TLE.replace("39574", "59481").encode())]) as get:
             orbits = p.load_tles(self.cache)
+            self.assertEqual(set(orbits), {39574, 59481})
             self.assertEqual(p.load_tles(self.cache), orbits)
-            get.assert_called_once()
+            self.assertEqual(get.call_count, 2)
         orbit = orbits[39574]
         self.assertEqual(orbit.epoch, REF)
         item = p.parse_granule(SECOND)

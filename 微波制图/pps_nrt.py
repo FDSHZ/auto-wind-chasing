@@ -60,10 +60,16 @@ def listing(path):
         raise
 
 
-SATELLITES = {"gmi": 39574, "amsr2": 38337, "f16": 28054, "f17": 29522, "f18": 35951}
-TLE_URL = ("https://celestrak.org/NORAD/elements/gp.php?CATNR="
-           + ",".join(map(str, SATELLITES.values())) + "&FORMAT=TLE")
-HALF_WIDTH = {"GMI": 693, "AMSR2": 975, "SSMIS": 1104}
+SATELLITES = {"gmi": 39574, "amsr2": 38337, "f16": 28054, "f17": 29522, "f18": 35951,
+              "amsr3": 64694, "mwi": 59481}
+TLE_URL = "https://celestrak.org/NORAD/elements/gp.php?GROUP={}&FORMAT=TLE"
+HALF_WIDTH = {"GMI": 693, "AMSR2": 975, "SSMIS": 1104, "AMSR3": 975, "WSFM": 1000}
+
+
+def sensor_folder(platform):
+    if platform.startswith("f"):
+        return "SSMIS"
+    return "WSFM" if platform == "mwi" else platform.upper()
 
 
 @dataclass(frozen=True)
@@ -76,7 +82,7 @@ class Granule:
 
     @property
     def folder(self):
-        return "SSMIS" if self.platform.startswith("f") else self.platform.upper()
+        return sensor_folder(self.platform)
 
 
 @dataclass
@@ -89,16 +95,17 @@ class Overpass:
 
 def parse_granule(name):
     match = re.search(r"(\d{8})-S(\d{6})-E(\d{6})(?:\.(\d+)\.)?", name)
-    if not match or not re.fullmatch(r"1C[\w.-]+[.-]H(?:DF)?5(?:\.gz)?", name, re.I):
+    if not match or not re.fullmatch(
+            r"1C(?:-R)?\.[\w.-]+\.(?:RT-NC|NC4?|RT-H5|H(?:DF)?5)(?:\.gz)?", name, re.I):
         return None
-    platform = re.search(r"(?:DMSP-?F?|F)(1[678])|AMSR2|GMI", name.upper())
+    platform = re.search(r"\b(?:(?:DMSP-?F?|F)(1[678])|AMSR[23]|GMI|MWI|WSFM1?)\b", name.upper())
     if not platform:
         return None
     start, end = [datetime.strptime(match[1] + stamp, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
                   for stamp in (match[2], match[3])]
     if end < start:
         end += timedelta(days=1)
-    key = "f" + platform[1] if platform[1] else platform[0].lower()
+    key = "f" + platform[1] if platform[1] else sensor_key(platform[0])
     return Granule(name, key, start, end, match[4] or "")
 
 
@@ -115,8 +122,7 @@ def time_window(utc, hours):
 
 
 def find_granules(sensor, lower, upper):
-    folders = list(HALF_WIDTH) if sensor == "auto" else [
-        "SSMIS" if sensor.startswith("f") else sensor.upper()]
+    folders = list(HALF_WIDTH) if sensor == "auto" else [sensor_folder(sensor)]
     files = {}
     for folder in folders:
         for line in listing(folder + "/"):
@@ -168,15 +174,23 @@ def load_tles(cache):
             return previous
     except (OSError, UnicodeError):
         pass
-    try:
-        with urlopen(TLE_URL, timeout=12) as response:
-            body = response.read().decode("ascii")
-        current = parse_tles(body)
-        if current:
-            path.write_text(body, encoding="ascii")
-            return current
-    except (OSError, HTTPException, UnicodeError):
-        pass
+    # GPM and GOSAT-GW are in resource, DMSP and WSF-M1 in weather.
+    bodies = []
+    for group in ("resource", "weather"):
+        try:
+            with urlopen(TLE_URL.format(group), timeout=25) as response:
+                body = response.read().decode("ascii")
+            if parse_tles(body).keys() & set(SATELLITES.values()):
+                bodies.append(body)
+        except (OSError, HTTPException, UnicodeError):
+            continue
+    combined = "\n".join(bodies)
+    if len(bodies) == 2:
+        try:
+            path.write_text(combined, encoding="ascii")
+        except OSError:
+            pass
+    previous.update(parse_tles(combined))
     return previous
 
 
@@ -225,7 +239,7 @@ def candidates(files, orbits, center, ref, lower, upper):
     selected = {}
     for item in files:
         start, end = max(item.start, lower), min(item.end, upper)
-        orbit = orbits.get(SATELLITES[item.platform])
+        orbit = orbits.get(SATELLITES.get(item.platform))
         if orbit is None or abs(start-orbit.epoch) > timedelta(days=7):
             groups.append(([item], min(max(ref, start), end)))
             continue
@@ -267,6 +281,8 @@ def download(item, cache):
     if path.is_file() and path.stat().st_size:
         return path
     resource = f"/1C/{item.folder}/{item.name}"
+    if item.name.upper().startswith("1C-R."):
+        resource = f"/1CR/{item.name}"
     try:
         response = pps_open("/text" + resource)
     except HTTPError as error:
@@ -315,7 +331,7 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
     """Use 12 hours back for latest, or ±3 hours around an ISO UTC unless overridden."""
     sensor = sensor_key(sensor)
     if sensor not in ("auto", "ssmis", *SATELLITES):
-        raise ValueError("PPS NRT 仅支持 GMI、AMSR2、SSMIS 或 F16/F17/F18。")
+        raise ValueError("PPS NRT 仅支持 GMI、AMSR2、AMSR3、MWI、SSMIS 或 F16/F17/F18。")
     if not (-90 <= center[0] <= 90 and -180 <= center[1] <= 180):
         raise ValueError("请检查中心经纬度。")
     ref, lower, upper = time_window(utc, window_hours)

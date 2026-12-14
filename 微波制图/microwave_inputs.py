@@ -215,7 +215,7 @@ PPS_NUMBERED_CHANNELS = re.compile(
 
 
 def pps_band_labels(tb, band):
-    label = as_text(tb.attrs.get("long_name"))
+    label = as_text(tb.attrs.get("long_name")) or as_text(tb.attrs.get("LongName"))
     description = PPS_NUMBERED_CHANNELS.findall(label)
     match = {pol.upper(): int(i) - 1 for i, freq, pol in description
              if abs(float(freq) - band) < 0.75}
@@ -228,10 +228,15 @@ def scan_times(group):
     names = ("Year", "Month", "DayOfMonth", "Hour", "Minute", "Second")
     if clock is None or not set(names).issubset(clock):
         return None
-    columns = [clock[k][...].ravel() for k in names]
-    ms = clock["MilliSecond"][...].ravel() if "MilliSecond" in clock else np.zeros_like(columns[0])
+    # NetCDF dimension scales (nscan*) are not clock columns.
+    columns = [hdf_array(clock[k]).ravel() for k in names]
+    ms = hdf_array(clock["MilliSecond"]).ravel() if "MilliSecond" in clock else np.zeros_like(columns[0])
     result = np.full(group["Latitude"].shape[0], "NaT", dtype="datetime64[ms]")
-    for i, row in enumerate(zip(*columns, ms, strict=True)):
+    if any(col.size != result.size for col in (*columns, ms)):
+        raise ValueError("PPS ScanTime 行数与定位数组不符。")
+    rows = np.column_stack((*columns, ms))
+    for i in np.flatnonzero(np.isfinite(rows).all(axis=1)):
+        row = rows[i]
         year, month, day, hour, minute, second, millis = map(int, row)
         if 0 <= millis < 1000 and 0 <= second <= 60:
             try:
@@ -290,7 +295,7 @@ def read_pps(file, channel, instrument, time_utc):
                 raise ValueError(f"PPS {name}/Tc 的扫描或通道维度与产品规格不符。")
             fields[pol] = cleaned_tb(hdf_array(tb, np.s_[:, :, i]))
         if "Quality" in group and group["Quality"].shape == fields["lat"].shape:
-            fields["valid"] = group["Quality"][...] == 0
+            fields["valid"] = hdf_array(group["Quality"]) == 0
         horns[horn] = fields
     if not horns:
         raise ValueError(f"PPS 文件中找不到 {instrument.band(channel)} 所需的定标亮温通道。请选用 1C 产品。")
