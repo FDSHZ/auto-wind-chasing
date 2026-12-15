@@ -79,37 +79,102 @@ def rays(t, center, step, radius):
     return np.where(valid, a, np.nan), dr
 
 
+def components(mask):
+    """Four-connected components as horizontal runs (row, first, past last)."""
+    edges = np.diff(mask, axis=1, prepend=False, append=False)
+    rows, cols = np.nonzero(edges)
+    runs = list(zip(rows[::2].tolist(), cols[::2].tolist(), cols[1::2].tolist()))
+    parent = list(range(len(runs)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    j = 0
+    for i, (y, left, right) in enumerate(runs):
+        while j < i and (runs[j][0] < y-1 or
+                         (runs[j][0] == y-1 and runs[j][2] <= left)):
+            j += 1
+        k = j
+        while k < i and runs[k][0] == y-1 and runs[k][1] < right:
+            parent[root(k)] = root(i)
+            k += 1
+    groups = {}
+    for i, run in enumerate(runs):
+        groups.setdefault(root(i), []).append(run)
+    return groups.values()
+
+
 def find_eye(t, step, search=45, core=90):
     mid = np.array(t.shape)//2
     half = min(int(search/step), min(mid))
     y, x = mid-half
     window = t[y:y+2*half+1, x:x+2*half+1]
-    candidates = []
+    enclosed = None
+    last_cut = None
+    checked = set()
+    ray_offsets = None
     # Reject components open to the search perimeter, including warm ocean.
     # Group OW and WMG together so isolated hot pixels do not shift the eye.
     for threshold in (-30.5, 9, -41.5, -53.5, -63.5, -69.5):
         warm = np.isfinite(window) & (window >= threshold)
-        mask = Image.fromarray(warm.astype("uint8")).copy()
-        for i, j in zip(*np.nonzero(warm)):
-            if mask.getpixel((int(j), int(i))) != 1:
+        if not warm.any() or warm.all():
+            continue
+        regions = [runs for runs in components(warm)
+                   if not any(row in (0, 2*half) or a == 0 or b == 2*half+1 for row, a, b in runs)]
+        if not regions:
+            continue
+        cut = min(-53.5, threshold)
+        # A closed wall must separate its warm interior from the exterior.
+        # Test on the full field since the eyewall can lie beyond the search box.
+        if last_cut != cut:
+            enclosed = np.zeros_like(t, dtype=bool)
+            for region in components(~(t < cut)):
+                if any(row in (0, len(t)-1) or a == 0 or b == t.shape[1] for row, a, b in region):
+                    continue
+                for row, a, b in region:
+                    enclosed[row, a:b] = True
+            enclosed = enclosed[y:y+len(window), x:x+window.shape[1]]
+            last_cut = cut
+        candidates = []
+        for runs in regions:
+            if not enclosed[runs[0][0], runs[0][1]]:
                 continue
-            ImageDraw.floodfill(mask, (int(j), int(i)), 2)
-            rows, cols = np.nonzero(np.asarray(mask) == 2)
-            ImageDraw.floodfill(mask, (int(j), int(i)), 0)
-            if min(rows.min(), cols.min()) == 0 or max(rows.max(), cols.max()) == 2*half:
+            if len(runs) == 1:
+                row, a, b = runs[0]
+                candidates.append((window[row, a:b].max(), b-a, (y+row, x+(a+b-1)/2)))
                 continue
-            # Flood only the exterior, leaving the eye and enclosed holes.
-            disk = np.zeros((window.shape[0]+2, window.shape[1]+2), dtype="uint8")
-            disk[rows+1, cols+1] = 1
-            exterior = Image.fromarray(disk).copy()
-            ImageDraw.floodfill(exterior, (0, 0), 2)
-            dy, dx = np.nonzero(np.asarray(exterior)[1:-1, 1:-1] != 2)
-            center = (y+dy.mean(), x+dx.mean())
-            polar, _ = rays(t, center, step, core)
-            if closed_run(polar < min(-53.5, threshold)) is not None:
-                candidates.append((window[rows, cols].max(), len(dy), center))
-        if candidates:
-            return max(candidates)[2]
+            # Fill enclosed holes within the component's bounding box.
+            top, left = runs[0][0], min(a for _, a, _ in runs)
+            disk = np.zeros((runs[-1][0]-top+3, max(b for _, _, b in runs)-left+2), dtype="uint8")
+            for row, a, b in runs:
+                disk[row-top+1, a-left+1:b-left+1] = 1
+            for row, a, b in next(iter(components(disk == 0))):
+                disk[row, a:b] = 2
+            dy, dx = np.nonzero(disk[1:-1, 1:-1] != 2)
+            center = (y+top+dy.mean(), x+left+dx.mean())
+            peak = max(window[row, a:b].max() for row, a, b in runs)
+            candidates.append((peak, len(dy), center))
+        for _, _, center in sorted(candidates, reverse=True):
+            if (center, cut) in checked:
+                continue
+            checked.add((center, cut))
+            if all(c == int(c) and core/step <= c < n-core/step for c, n in zip(center, t.shape)):
+                if ray_offsets is None:
+                    r = (np.arange(int(2*core/step))+.5)/2
+                    ray_offsets = (np.rint(-SIN[:, None]*r).astype(int)*t.shape[1]
+                                   + np.rint(COS[:, None]*r).astype(int))
+                origin = int(center[0])*t.shape[1]+int(center[1])
+                cold = t.ravel()[origin+ray_offsets] < cut
+            else:
+                polar, _ = rays(t, center, step, core)
+                cold = polar < cut
+            if not (cold[:-1] & cold[1:]).any(axis=1).all():
+                continue
+            if closed_run(cold) is not None:
+                return center
     return None
 
 
@@ -128,6 +193,12 @@ def closed_run(mask, floor=None, *, with_inner=False):
     valid = (starts > 0) & (ends > starts)
     az, starts, ends, independent = (a[valid] for a in (az, starts, ends, independent))
     offsets = np.searchsorted(az, np.arange(361))
+    if len(az) == 360 and np.all(np.diff(offsets) == 1):
+        if np.any(starts >= np.roll(ends, 1)) or np.any(ends <= np.roll(starts, 1)):
+            return None
+        if with_inner:
+            return starts, ends, starts if independent.all() else None
+        return starts, ends
     # Start on the ray with fewest possible runs.
     pivot = np.argmin(np.diff(offsets))
     best = inner = None
@@ -223,14 +294,16 @@ def eye(t, step, center=None):
     e_level, number = eye_number(widths)
     if not boundaries or number is None:
         return None
-    y, x = np.indices(t.shape)
+    extent = int(max(inner.max() for inner in boundaries.values())/step)+2
+    box = tuple(slice(max(0, int(c)-extent), int(c)+extent+1) for c in center)
+    y, x = np.ogrid[box]
     x, y = x-center[1], center[0]-y
     az = np.rint(np.degrees(np.arctan2(y, x))).astype(int) % 360
     radius = np.hypot(x, y)*step
     best = None
     # Coldest first, so equal adjusted scores retain the colder ring.
     for ring, inner in boundaries.items():
-        inside = t[radius < inner[az]]
+        inside = t[box][radius < inner[az]]
         if not np.isfinite(inside).any():
             continue
         peak = float(np.nanmax(inside))
@@ -254,7 +327,7 @@ def eye(t, step, center=None):
 
 def embc(t, step):
     mid = np.array(t.shape)//2
-    y, x = np.indices(t.shape)
+    y, x = np.ogrid[:t.shape[0], :t.shape[1]]
     # Shortest distance to a non-member pixel's near edge. A straight
     # segment to the nearest such point is entirely in the CSC component.
     distance = np.hypot(np.maximum(abs(y-mid[0])-.5, 0),
@@ -268,8 +341,199 @@ def embc(t, step):
         depths[level] = depth
         if selected is None and depth >= minimum:
             selected, cf = level, value
+    # OW can include cool ocean. Require DG area in the same OW component
+    # near the CSC, even if a distant storm shares the cool background.
+    if selected == "OW":
+        local = distance <= 45
+        dg = (t <= -30.5) & local
+        valid = False
+        if dg.sum()*step**2 >= 350:
+            for runs in components((t < 9) & local):
+                if any(row == mid[0] and a <= mid[1] < b for row, a, b in runs):
+                    valid = sum(dg[row, a:b].sum() for row, a, b in runs)*step**2 >= 350
+                    break
+        if not valid:
+            selected = cf = None
     return dict(pattern="embc", depths_nmi=depths, level=selected, CF=cf,
                 prerequisite="需满足 12h 前 FT ≥ 3.5，未核验")
+
+def shear(t, step):
+    cy, cx = np.array(t.shape)//2
+    best = dict(pattern="shear", distance_nmi=None, CF=None)
+    nearest = float("inf")
+    for runs in components(t < -30.5):
+        area = sum(b-a for _, a, b in runs)*step**2
+        if area < 350:
+            continue
+        peak = min(t[y, a:b].min() for y, a, b in runs)
+        if peak > -41.5:
+            continue
+        # Each run is a rectangle with half-pixel margins.
+        y, a, b = np.asarray(runs).T
+        d = float(np.hypot(np.maximum(abs(y-cy)-.5, 0),
+                           np.maximum(np.maximum(a-cx, cx-b+1)-.5, 0)).min()*step)
+        if d == 0:
+            outside = np.ones(t.shape, bool)
+            for row, left, right in runs:
+                outside[row, left:right] = False
+            y, x = np.nonzero(outside)
+            d = -float(np.hypot(np.maximum(abs(y-cy)-.5, 0),
+                                np.maximum(abs(x-cx)-.5, 0)).min(initial=min(cx, cy)+.5)*step)
+        if d >= nearest or d > 90:
+            continue
+        nearest = d
+        if d < -20:
+            cf = 3.5
+        elif d <= 30:
+            cf = 3.
+        elif d <= 45:
+            cf = 2.5
+        elif d > 75 or peak > -48:
+            cf = 1.
+        else:
+            cf = 2. if area >= 3000 and peak <= -63.5 else 1.5
+        best.update(distance_nmi=d, CF=cf)
+    return best
+
+
+def longest_arc(mask):
+    """Longest circular run, measured in one-degree bins."""
+    if mask.all():
+        return 360
+    edges = np.flatnonzero(np.diff(np.tile(mask, 2), prepend=False, append=False))
+    return int((edges[1::2]-edges[::2]).max(initial=0))
+
+
+def auto_bf(t, step):
+    # One sample per nmi. Require a core, 8 nmi warm gap and 5 nmi rainband
+    # in that order on each ray. Adjacent sectors must share a radial window.
+    radius = np.arange(1, min(151, int(min(t.shape)//2*step)+1))
+    if len(radius) < 30:
+        return 0.
+    y, x = np.array(t.shape)//2
+    p = t[y-np.rint(SIN[:, None]*radius/step).astype(int),
+          x+np.rint(COS[:, None]*radius/step).astype(int)]
+
+    def sustained(mask, width):
+        last = np.maximum.accumulate(np.where(mask, -1, radius), axis=1)
+        return (radius-last >= width) & (radius >= width)
+
+    core = np.maximum.accumulate(sustained(p <= -30.5, 6) & (radius <= 80), axis=1)
+    gap = sustained(p > -35, 8) & core
+    if not gap.any():
+        return 0.
+    best = 0.
+    for warm, cold, minimum in ((gap, -41.5, 165), (gap & sustained(p > -25, 12), -53.5, 120)):
+        last = np.maximum.accumulate(np.where(warm, radius, -100), axis=1)
+        band = sustained(p <= cold, 5) & (radius-last <= 25)
+        for start in range(25, len(radius), 10):
+            arc = longest_arc(band[:, start:start+35].any(axis=1))
+            if arc >= minimum:
+                return 1.
+            if arc >= 90:
+                best = .5
+    return best
+
+
+def band_number(wraps):
+    for limit, number in ((1.33, 4.5), (1.03, 4.), (.78, 3.5), (.58, 3.),
+                          (.38, 2.5), (.30, 2.), (.25, 1.5), (.20, 1.)):
+        if wraps >= limit:
+            return number
+
+
+def curved_band(t, step, lat):
+    """Sweep spiral phase at the outer radius, then follow each track inward."""
+    best = dict(pattern="curved_band", wraps=0., cold_bonus=0., CF=None)
+    if not (t <= -41.5).any() or not (t > -30.5).any():
+        return best
+    # A compact, solid cloud filling most of its bounding box has no
+    # inner moat. Check both axes so that a U-shaped band remains eligible.
+    stride = max(1, round(2/step))
+    cloud = t[::stride, ::stride] <= -30.5
+    heights, widths = np.flatnonzero(cloud.any(axis=1)), np.flatnonzero(cloud.any(axis=0))
+    if len(heights) and len(widths):
+        height, width = np.ptp(heights)+1, np.ptp(widths)+1
+        if (min(height, width) >= .55*max(height, width) and cloud.sum() >= .70*height*width
+                and all(np.all(np.diff(cloud, axis=axis, prepend=False, append=False).sum(axis=axis) <= 2)
+                        for axis in (0, 1))):
+            return best
+    cy, cx = np.array(t.shape)//2
+    outer = min(180, min(cy, cx)*step+25)
+    theta = np.deg2rad(np.arange(0, 1080, 3))
+    radius = outer*np.exp(-np.tan(np.deg2rad(10))*theta)
+    theta = theta[radius >= 14]
+    radius = radius[:len(theta)]
+    if len(theta) < 24:
+        return best
+    angles = ANGLE[::6, None]+theta
+    cos, sin = np.cos(angles), np.sin(angles)
+    dx = np.rint(cos*radius/step).astype(int)
+    dy = np.rint(sin*radius/step).astype(int)
+    across_x, across_y = (np.rint(1.5*v/step).astype(int) for v in (cos, sin))
+    inner_x, inner_y = (np.rint(.6*v).astype(int) for v in (dx, dy))
+    outer_x, outer_y = (np.rint(1.35*v).astype(int) for v in (dx, dy))
+    score = 0
+    focus = (0, 0)
+
+    def search(offsets, sign):
+        nonlocal score, focus
+        for oy, ox in offsets:
+            if ox**2+oy**2 > 625:
+                continue
+            y0, x0 = cy+round(oy/step), cx+round(ox/step)
+            y, x = y0-sign*dy, x0+dx
+            # A narrow radial corridor tolerates sampling error without
+            # extending a band across an angular break.
+            p = field[y, x]
+            np.fmin(p, field[y-sign*across_y, x+across_x], out=p)
+            np.fmin(p, field[y+sign*across_y, x-across_x], out=p)
+            # Split tracks at gaps of more than four missing 3-degree bins.
+            phase, k = np.nonzero(p <= -30.5)
+            if not len(k):
+                continue
+            starts = np.flatnonzero(np.r_[True, (np.diff(phase) != 0) | (np.diff(k) > 5)])
+            ends = np.r_[starts[1:], len(k)]-1
+            lengths = k[ends]-k[starts]+1
+            qualified = (lengths >= 24) & (lengths > score) & (ends-starts+1 >= .8*lengths)
+            if not qualified.any():
+                continue
+            # Count warm flanks on the actual cold samples, excluding bridged gaps.
+            def flank(fx, fy):
+                yy, xx = y0-sign*fy[phase, k], x0+fx[phase, k]
+                return np.add.reduceat(field[yy, xx] > -30.5, starts)
+
+            qualified &= flank(inner_x, inner_y) >= .65*lengths
+            if not qualified.any():
+                continue
+            qualified &= flank(outer_x, outer_y) >= .45*lengths
+            qualified &= np.add.reduceat(p[phase, k] <= -41.5, starts) >= .2*lengths
+            if not qualified.any():
+                continue
+            idx = np.argmax(lengths*qualified)
+            a, b = starts[idx], ends[idx]
+            axis = p[phase[a], k[a]:k[b]+1]
+            score, focus = int(lengths[idx]), (oy, ox)
+            wraps = score/120
+            edges = np.flatnonzero(np.diff(axis <= -69.5, prepend=False, append=False))
+            cold = (edges[1::2]-edges[::2]).max(initial=0)
+            bonus = .5 if wraps >= .4 and cold >= .4*score else 0.
+            best.update(wraps=wraps, cold_bonus=bonus, CF=min(5., band_number(wraps)+bonus),
+                        focus_offset_nmi=[ox, -oy], rotation="CCW" if sign == 1 else "CW")
+
+    pad = int(np.ceil((1.35*outer+25)/step))-min(cy, cx)+2
+    pad = max(0, pad)
+    field = np.pad(t.astype(np.float32, copy=False), pad, constant_values=np.nan)
+    cy, cx = cy+pad, cx+pad
+    for sign in ((1, -1) if abs(lat) < 2 else (1 if lat >= 0 else -1,)):
+        search([(y, x) for y in (0, -16, 16) for x in (0, -16, 16)], sign)
+        fy, fx = focus
+        search([(fy+y, fx+x) for y, x in ((0, 7), (0, -7), (7, 0), (-7, 0))], sign)
+        if score and focus != (0, 0):
+            fy, fx = focus
+            search([(fy+y, fx+x) for y in (-4, 4) for x in (-4, 4)], sign)
+    return best
+
 
 def grid(center, radius, step):
     axis = np.arange(-round(radius/step), round(radius/step)+1)*step*NMI_KM
@@ -300,6 +564,8 @@ def storm_kind(report):
         return "眼型"
     if report["pattern"] == "embc" and report["CF"] is not None:
         return "嵌入中心型"
+    if report["CF"] is not None and report["pattern"] in ("curved_band", "shear"):
+        return "曲带型" if report["pattern"] == "curved_band" else "风切型"
     return "PT / MET"
 
 
@@ -369,6 +635,8 @@ def render(path, t, center, step, report):
         label(1084, y+16, bounds[i], 18, pale)
     draw.rounded_rectangle((35, 1028, 1245, 1136), 14, fill="#203d50")
     r = report
+    bf = (f"自动 BF {r['auto_bf']:.1f}（未计入）" if "auto_bf" in r
+          else "自动 BF 关闭或不适用")
     if "CI" in r:
         dt = "—" if r["DT"] is None else f"{r['DT']:.1f}"
         kind = storm_kind(r)
@@ -378,15 +646,25 @@ def render(path, t, center, step, report):
                  f"        趋势 {r['trend']}  /  {r['rate']}        CI  /  {r['ci_rule']}")
     elif r["pattern"] == "eye":
         line1 = (f"眼型    {r['E_level']} 最窄 {r['widths_nmi'][r['E_level']]:.1f} nmi"
-                 f"     E# {r['E']:.1f}     EA {r['EA']:+.1f}     CF {r['CF']:.1f}    （未计外带 BF）")
+                 f"     E# {r['E']:.1f}     EA {r['EA']:+.1f}     CF {r['CF']:.1f}    {bf}")
         line2 = (f"包围环 {r['ring']}     眼温 {r['eye_c']:+.1f} °C  /  {r['eye_level']}"
                  f"     眼径 {r['major_nmi']:.1f} × {r['minor_nmi']:.1f} nmi"
                  f"     轴比 {r['ratio']:.2f}     查表 EA {r['raw_EA']:+.1f}")
+    elif r["pattern"] in ("curved_band", "shear"):
+        dt = "—" if r["CF"] is None else f"{r['CF']:.1f}"
+        if r["pattern"] == "curved_band":
+            line1 = f"曲带型    主带 {r['wraps']:.2f} 圈    冷带修正 {r['cold_bonus']:+.1f}    DT {dt}"
+            line2 = "10° 对数螺线拟合" if r["CF"] else "未找到合格主带"
+        else:
+            d = r["distance_nmi"]
+            line1 = f"风切型    DT {dt}"
+            line2 = ("90 nmi 内未找到合格深对流" if d is None else
+                     f"中心在对流边缘{'内' if d < 0 else '外'} {abs(d):.1f} nmi")
     else:
         level = r["level"]
         line1 = "嵌入中心型    " + (f"{level}  {r['depths_nmi'][level]:.1f} nmi     CF {r['CF']:.1f}"
                                 if level else "未达到嵌入门槛")
-        line2 = r["prerequisite"] + "    未计外带 BF"
+        line2 = r["prerequisite"] + "    " + bf
     label(60, 1061, line1, 25, accent, True)
     label(60, 1105, line2, 21, pale)
     path.parent.mkdir(exist_ok=True, parents=True)
@@ -651,6 +929,39 @@ def local_time(utc):
     return None
 
 
+def classify(t, step, lat, pattern="auto", allow_embc=None, no_bf=False, detected_eye=None):
+    """Classify a centered field after eye search. None skips the history gate."""
+    def with_band(result):
+        if not no_bf and result["CF"] is not None and result["CF"] >= 4:
+            result["auto_bf"] = auto_bf(t, step)
+        return result
+
+    if detected_eye is not None and pattern in ("auto", "eye"):
+        return with_band(detected_eye)
+    if pattern == "shear":
+        return shear(t, step)
+    if pattern == "curved":
+        return curved_band(t, step, lat)
+    embedded = embc(t, step)
+    if pattern == "embc":
+        return with_band(embedded)
+    # A cropped field entirely inside deep cloud cannot resolve a 24 nmi edge.
+    if min(t.shape)*step < 48 and (t <= -41.5).all() and allow_embc is None:
+        return embedded
+    if embedded["CF"] is not None:
+        with_band(embedded)
+        if allow_embc is None:
+            return embedded
+    result = curved_band(t, step, lat)
+    if result["CF"] is None:
+        result = shear(t, step)
+    if embedded["CF"] is not None:
+        embedded.pop("prerequisite", None)
+        alternatives = dict(embc=embedded, fallback=result)
+        return dict(embedded if allow_embc else result, auto_patterns=alternatives)
+    return result
+
+
 def measure(args, parser, interactive=False):
     base = Path(__file__).resolve().parent
     center = args.center
@@ -659,7 +970,7 @@ def measure(args, parser, interactive=False):
     mw = getattr(args, "mw_fix", False)
     vis = getattr(args, "vis_fix", False)
     ascat = getattr(args, "ascat_fix", False)
-    check_eye = cascade or ascat or mw or vis or args.pattern != "embc"
+    check_eye = cascade or ascat or mw or vis or args.pattern in ("auto", "eye")
     auto = not args.no_auto_eye and check_eye and args.search > 0
     segments = []
     if args.local:
@@ -790,10 +1101,23 @@ def measure(args, parser, interactive=False):
         report = eye(t, step)
     if diagnostics and source == "initial_guess":
         print("辅助定心未采用，保留初猜中心，详见 JSON 中的 reason", file=sys.stderr)
-    if report is None:
-        if args.pattern == "eye":
-            parser.error("未找到合格闭合眼")
-        report = embc(t, step)
+    if report is None and args.pattern == "eye":
+        parser.error("未找到合格闭合眼")
+    allowed = None
+    if (report is None and args.pattern == "auto" and (args.storm or getattr(args, "history_file", None))
+            and getattr(args, "seed", None) is None and not getattr(args, "ccc", False)):
+        allowed = False
+        if utc != "LOCAL" and not getattr(args, "init", False):
+            now = rules.instant(utc)
+            history = sorted((r for r in (fix_history(args) if rows is None else rows)
+                              if rules.instant(r["utc"]) < now), key=lambda r: rules.instant(r["utc"]))
+            start = max((i for i, row in enumerate(history) if row.get("inputs", {}).get("init")), default=0)
+            allowed = rules.embc_allowed(history[start:], now)
+    report = classify(t, step, center[0], args.pattern, allowed, getattr(args, "no_bf", False), report)
+    if not args.storm:
+        report.pop("auto_patterns", None)
+        if allowed and report["pattern"] == "embc":
+            report["prerequisite"] = "已通过 12h 历史核验"
     report.update(diagnostics, center_source=source)
     stamp = utc.replace(":", "").replace(" ", "_").replace("-", "")
     folder = base / ("出图" if interactive or args.storm else "出图/测试")
@@ -802,7 +1126,7 @@ def measure(args, parser, interactive=False):
     prefix = f"{args.storm}_" if args.storm else ""
     path = args.output or folder / f"{prefix}{stamp}_B{band:02}_BD.png"
     report.update(utc=utc, band=band, input_center=args.center, center=center,
-                  min_c=float(np.nanmin(t)), note="未计外带 BF", png=str(path),
+                  min_c=float(np.nanmin(t)), png=str(path),
                   segments=[str(p) for p in paths])
     return report, t
 
@@ -813,6 +1137,10 @@ def frame_inputs(report):
     inputs = dict(utc=report["utc"], center=list(map(float, report["center"])),
                   pattern=report["pattern"], CF=report["CF"],
                   center_source=report.get("center_source", "initial_guess"))
+    if "auto_bf" in report:
+        inputs["auto_bf"] = report["auto_bf"]
+    if "auto_patterns" in report:
+        inputs["auto_patterns"] = report.pop("auto_patterns")
     if "ascat_fix" in report:
         inputs["ascat_fix"] = report["ascat_fix"]
     if "mw_fix" in report:
@@ -874,7 +1202,8 @@ def catchup(args, parser, current):
             target = slot + timedelta(minutes=minutes)
             options = argparse.Namespace(utc=target.isoformat(), center=guess, storm=args.storm,
                                          band=args.band, cache=args.cache, local=None, output=None,
-                                         pattern="auto", no_auto_eye=False, search=45, auto_fix=False)
+                                         pattern="auto", no_auto_eye=False, search=45, auto_fix=False,
+                                         history_file=args.history_file, no_bf=getattr(args, "no_bf", False))
             try:
                 frame, field = measure(options, parser)
                 break
@@ -959,6 +1288,7 @@ def main():
     parser.add_argument("--trend", choices=["D", "S", "W"])
     parser.add_argument("--rate", choices=rules.RATES)
     parser.add_argument("--bf", type=float, choices=[.5, 1.])
+    parser.add_argument("--no-bf", action="store_true", help="关闭自动外带测量")
     parser.add_argument("--pt", type=rules.grade)
     parser.add_argument("--manual-dt", type=rules.grade)
     parser.add_argument("--ci-rule", choices=["beven", "1984"], default="beven")
@@ -969,7 +1299,7 @@ def main():
     parser.add_argument("--local", "--files", type=Path, nargs="+")
     parser.add_argument("--cache", type=Path, default=base / "缓存")
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--pattern", choices=["auto", "eye", "embc"], default="auto")
+    parser.add_argument("--pattern", choices=["auto", "eye", "embc", "curved", "shear"], default="auto")
     parser.add_argument("--no-auto-eye", action="store_true")
     parser.add_argument("--search", type=float, default=45, help="搜眼半宽 nmi")
 
@@ -1042,9 +1372,14 @@ def main():
             frame.update(row, storm=args.storm)
             render(Path(frame["png"]), field, frame["center"], .5, frame)
 
-        report.update(rules.record(args.storm, inputs, seed=args.seed, dry_run=args.dry_run,
-                                   history_file=args.history_file, backfills=fills,
-                                   on_backfill=draw_fill), storm=args.storm)
+        row = rules.record(args.storm, inputs, seed=args.seed, dry_run=args.dry_run,
+                           history_file=args.history_file, backfills=fills, on_backfill=draw_fill)
+        if "auto_patterns" in inputs and report["pattern"] != row["pattern"]:
+            for candidate in inputs["auto_patterns"].values():
+                for field in candidate:
+                    report.pop(field, None)
+            report.update(inputs["auto_patterns"]["embc" if row["pattern"] == "embc" else "fallback"])
+        report.update(row, storm=args.storm)
         if args.catchup:
             report["backfilled"] = [rules.stamp(item["utc"]) for item in fills]
     path = Path(report["png"])

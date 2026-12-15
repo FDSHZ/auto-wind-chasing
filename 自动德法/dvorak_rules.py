@@ -139,6 +139,15 @@ def intensity(history, now, ft, rule):
     return min(last, ft + (.5 if old and old["FT"] - ft == .5 else 1))
 
 
+def embc_allowed(history, now, triggers=None):
+    prior = reference(history, now, 12)
+    if prior is None and history and 12*HOUR < now-instant(history[-1]["utc"]) < 24*HOUR:
+        prior = history[-1]
+        if triggers is not None and prior["FT"] >= 3.5:
+            triggers.append("EMBC 参考最近前序记录")
+    return prior is not None and prior["FT"] >= 3.5
+
+
 def analyze(history, data):
     now = instant(data["utc"])
     if data.get("init"):
@@ -164,18 +173,22 @@ def analyze(history, data):
     cf = data.get("CF")
     dt = data.get("manual_dt")
     if data.get("pattern") == "embc" and dt is None and not ccc:
-        prior = reference(history, now, 12)
-        if (prior is None and prev and 12 * HOUR < now - instant(prev["utc"]) < 24 * HOUR
-                and prev["FT"] >= 3.5):
-            prior = prev
-            triggers.append("EMBC 参考最近前序记录")
-        if prior is None or prior["FT"] < 3.5:
+        if not embc_allowed(history, now, triggers):
             cf = None
             triggers.append("EMBC 未启用：12h 前 FT 未达 3.5")
     bf = data.get("bf") or 0.
     if bf not in (0., .5, 1.):
         raise ValueError("BF 仅支持 0.5 或 1.0")
-    if bf and (ccc or cf is None or cf < 4 or cf >= met):
+    if data.get("pattern") in ("curved_band", "shear"):
+        if bf:
+            triggers.append("曲带型和风切型不计外带 BF，已忽略人工 BF")
+        bf = 0.
+    elif (data.get("bf") is None and data.get("pattern") in ("eye", "embc")
+          and not ccc and dt is None and cf is not None and 4 <= cf < met
+          and data.get("auto_bf", 0) > 0):
+        bf = min(data["auto_bf"], met-cf)
+        triggers.append(f"自动外带 BF +{bf:.1f}")
+    elif bf and (ccc or cf is None or cf < 4 or cf >= met):
         triggers.append("BF 未计入，须非 CCC 且 4.0 ≤ CF < MET")
         bf = 0.
     elif bf and cf + bf > met:
@@ -303,7 +316,15 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
             start = len(result)
         replay = instant(utc) >= instant(earliest)
         if replay and not row.get("seeded") and "inputs" in row:
-            row = analyze(result[start:], row["inputs"])
+            inputs = row["inputs"]
+            # Backfills and edits can change the 12 h reference after measurement.
+            if "auto_patterns" in inputs:
+                choice = "embc" if embc_allowed(result[start:], instant(utc)) else "fallback"
+                inputs = inputs.copy()
+                inputs.pop("auto_bf", None)
+                selected = inputs["auto_patterns"][choice]
+                inputs.update({k: selected[k] for k in ("pattern", "CF", "auto_bf") if k in selected})
+            row = analyze(result[start:], inputs)
             if row["inputs"].get("backfilled"):
                 row["backfilled"] = True
                 row["triggers"].append("自动回补帧")

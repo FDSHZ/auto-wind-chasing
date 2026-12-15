@@ -1,0 +1,153 @@
+import json
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+import sys
+from time import perf_counter
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dvorak_dt as dt
+import dvorak_rules as rules
+
+
+Y, X = np.mgrid[150:-150.5:-.5, -150:150.5:.5]
+R = np.hypot(X, Y)
+AZ = np.degrees(np.arctan2(Y, X)) % 360
+UTC = "2026-06-02T00:00Z"
+
+
+def spiral(wraps, sign=1, temp=-55., gap=0):
+    angle = ((AZ-310)*sign) % 360
+    radius = 115*np.exp(-np.tan(np.radians(10))*np.radians(angle))
+    band = (angle < wraps*360) & (abs(R-radius) <= 6)
+    if gap:
+        band &= abs(angle-160) > gap/2
+    return np.where(band, temp, 18.)
+
+
+def rainband(degrees, temp=-48., gap=20):
+    outer = (R >= 40+gap) & (R < 52+gap) & ((AZ+40) % 360 < degrees)
+    return np.select([R < 40, outer], [-45., temp], 18.)
+
+
+class Patterns(unittest.TestCase):
+    def test_spirals_and_runtime(self):
+        for lat in (15, -15):
+            for wraps, temp, cf in ((.45, -55, 2.5), (.65, -55, 3.), (.90, -72, 4.)):
+                with self.subTest(lat=lat, wraps=wraps):
+                    t = spiral(wraps, np.sign(lat), temp)
+                    start = perf_counter()
+                    self.assertIsNone(dt.find_eye(t, .5))
+                    result = dt.classify(t, .5, lat)
+                    elapsed = perf_counter()-start
+                    self.assertEqual((result["pattern"], result["CF"]), ("curved_band", cf))
+                    self.assertAlmostEqual(result["wraps"], wraps, delta=.06)
+                    self.assertEqual(result["cold_bonus"], .5 if temp == -72 else 0.)
+                    self.assertLess(elapsed, .05)
+
+    def test_equator_and_warm_break(self):
+        self.assertEqual(dt.curved_band(spiral(.9, -1), .5, 1)["rotation"], "CW")
+        self.assertLess(dt.curved_band(spiral(.9, gap=30), .5, 15)["wraps"], .58)
+        self.assertGreater(dt.curved_band(spiral(.9, gap=8), .5, 15)["wraps"], .78)
+
+    def test_offset_multiple_turns(self):
+        r = np.hypot(X-12, Y+12)
+        angle = np.arctan2(Y+12, X-12) % (2*np.pi)
+        mask = np.zeros_like(r, dtype=bool)
+        for theta in (angle, angle+2*np.pi):
+            radius = 115*np.exp(-np.tan(np.radians(10))*theta)
+            mask |= (theta < 1.42*2*np.pi) & (abs(r-radius) < 5)
+        result = dt.curved_band(np.where(mask, -72., 18.), .5, 20)
+        self.assertEqual(result["CF"], 5.)
+        self.assertLessEqual(np.hypot(*result["focus_offset_nmi"]), 25)
+
+    def test_eye_and_outer_band(self):
+        t = rainband(180)
+        t[R < 40] = -65.
+        t[R < 10] = 15.
+        start = perf_counter()
+        center = dt.find_eye(t, .5)
+        self.assertIsNotNone(center)
+        result = dt.classify(t, .5, 15, detected_eye=dt.eye(t, .5, center))
+        self.assertLess(perf_counter()-start, .05)
+        self.assertEqual((result["pattern"], result["auto_bf"]), ("eye", 1.))
+
+    def test_signed_shear_and_solid_mass(self):
+        for d, cf in ((55, 1.5), (36, 2.5), (10, 3.), (-25, 3.5)):
+            field = np.where(np.hypot(X-45-d, Y) <= 45, -57., 20.)
+            result = dt.classify(field, .5, 12, allow_embc=False)
+            self.assertEqual((result["pattern"], result["CF"]), ("shear", cf))
+            self.assertAlmostEqual(result["distance_nmi"], d, delta=.3)
+        for distance, temp, cf in ((55, -70, 2.), (80, -70, 1.), (95, -70, None), (35, -38, None)):
+            t = np.where(np.hypot(X-36-distance, Y) <= 36, temp, 18.)
+            t[R < 6] = -80
+            self.assertEqual(dt.shear(t, .5)["CF"], cf)
+
+    def test_no_ocean_embedding(self):
+        field = np.full_like(R, 4.)
+        self.assertIsNone(dt.embc(field, .5)["CF"])
+        field[(R > 28) & (R < 30)] = 15
+        field[(R >= 30) & (R < 42)] = -65
+        self.assertIsNone(dt.embc(field, .5)["CF"])
+
+    def test_outer_band_and_runtime(self):
+        for degrees, temp, gap, bf in ((75, -55, 20, 0.), (110, -48, 20, .5),
+                                       (130, -58, 20, 1.), (180, -48, 20, 1.), (200, -60, 3, 0.)):
+            t = rainband(degrees, temp, gap)
+            start = perf_counter()
+            self.assertIsNone(dt.find_eye(t, .5))
+            result = dt.classify(t, .5, 15)
+            self.assertLess(perf_counter()-start, .05)
+            self.assertEqual(result["auto_bf"], bf)
+
+
+class Integration(unittest.TestCase):
+    def run_frame(self, t, prior, *extra):
+        history = [dict(utc="2026-06-01T00:00Z", FT=5.), dict(utc="2026-06-01T12:00Z", FT=prior)]
+        argv = ["dt", "--local", "fixture", "--storm", "D1", "--dry-run", "--utc", UTC,
+                "--center", "15", "130", *extra]
+        with (patch.object(sys, "argv", argv), patch.object(dt.hsd, "sample", return_value=t),
+              patch.object(dt.hsd, "read_hsd", return_value=({"band_num": 13}, None)),
+              patch.object(rules, "load_history", return_value=(None, history)),
+              patch.object(dt, "grid", return_value=(None, None)), patch.object(dt, "render"),
+              redirect_stdout(StringIO()) as out):
+            dt.main()
+            return json.loads(out.getvalue())
+
+    def test_history_and_explicit_embc(self):
+        t = np.where(R < 50, -65., 18.)
+        auto = self.run_frame(t, 3.)
+        self.assertEqual((auto["pattern"], auto["DT"]), ("shear", 3.5))
+        self.assertNotIn("EMBC 未启用：12h 前 FT 未达 3.5", auto["triggers"])
+        explicit = self.run_frame(t, 3., "--pattern", "embc")
+        self.assertIsNone(explicit["DT"])
+        self.assertIn("EMBC 未启用：12h 前 FT 未达 3.5", explicit["triggers"])
+        self.assertEqual(self.run_frame(t, 3.5)["pattern"], "embc")
+
+    def test_cli_overrides(self):
+        t = rainband(180)
+        for flags, bf in (([], 1.), (["--bf", ".5"], .5), (["--no-bf"], 0.),
+                          (["--no-bf", "--bf", ".5"], .5)):
+            report = self.run_frame(t, 4., *flags)
+            self.assertEqual(report["BF"], bf)
+            self.assertEqual(report["DT"], 4.+bf)
+            self.assertEqual("auto_bf" in report["inputs"], "--no-bf" not in flags)
+        for pattern in ("curved", "shear"):
+            result = self.run_frame(spiral(.9, temp=-72), 4., "--pattern", pattern, "--bf", "1")
+            self.assertEqual(result["BF"], 0.)
+            self.assertTrue(any("忽略人工 BF" in msg for msg in result["triggers"]))
+
+    def test_auto_cap_and_silence(self):
+        for met, expected in ((4., 0.), (4.5, .5), (5., 1.)):
+            history = [dict(utc="2026-06-01T00:00Z", FT=met)]
+            data = dict(utc=UTC, pattern="eye", CF=4., auto_bf=1.)
+            result = rules.analyze(history, data)
+            self.assertEqual((result["BF"], result["DT"]), (expected, met))
+            messages = [s for s in result["triggers"] if "BF" in s]
+            self.assertEqual(messages, [f"自动外带 BF +{expected:.1f}"] if expected else [])
+            for pattern in ("curved_band", "shear"):
+                self.assertEqual(rules.analyze(history, dict(data, pattern=pattern))["BF"], 0.)
