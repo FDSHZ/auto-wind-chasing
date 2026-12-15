@@ -1,0 +1,166 @@
+import gzip
+from contextlib import redirect_stderr
+import io
+from pathlib import Path
+import struct
+import sys
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+import zipfile
+
+import h5py
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import ascat_nrt as a
+import dvorak_dt as dt
+
+
+def fixture(version, records):
+    def words(*values):
+        return struct.pack(">"+"I"*len(values), *values)
+
+    def name(text):
+        return words(len(text))+text.encode()+b"\0"*(-len(text) % 4)
+
+    def header(base):
+        dims = words(10, 1)+name("row")+words(0 if records else 2)
+        start = b"CDF"+bytes([version])+words(2 if records else 0)+dims+words(0, 0, 11, 2)
+        attrs = (words(12, 3)+name("scale_factor")+words(5, 1)+struct.pack(">f", .5)
+                 +name("add_offset")+words(4, 1, 1)+name("_FillValue")+words(4, 1, 999))
+        def variable(key, meta, offset):
+            return (name(key)+words(1, 0)+meta+words(4, 4 if records else 8)
+                    +struct.pack(">I" if version == 1 else ">Q", base+offset))
+        return (start+variable("wind_speed", attrs, 0)
+                +variable("wvc_quality_flag", words(0, 0), 4 if records else 8))
+
+    payload = words(10, 512, 999, 131072) if records else words(10, 999, 512, 131072)
+    return header(len(header(0)))+payload
+
+
+class NetCDF(unittest.TestCase):
+    def test_classic_and_records(self):
+        for version in (1, 2):
+            for records in (True, False):
+                buf = io.BytesIO()
+                with zipfile.ZipFile(buf, "w") as archive:
+                    archive.writestr("orbit.nc.gz", gzip.compress(fixture(version, records)))
+                fields = a.read_nc(buf.getvalue())
+                np.testing.assert_allclose(fields["wind_speed"][0], [6, np.nan])
+                flags = fields["wvc_quality_flag"][0]
+                self.assertEqual(flags.dtype.kind, "i")
+                np.testing.assert_array_equal(flags, [512, 131072])
+
+    def test_hdf(self):
+        buf = io.BytesIO()
+        with h5py.File(buf, "w") as h:
+            dataset = h.create_dataset("wind_speed", data=[10, 11])
+            dataset.attrs.update(scale_factor=.1, missing_value=11)
+        np.testing.assert_allclose(a.read_nc(buf.getvalue())["wind_speed"][0], [1, np.nan])
+
+    def test_flags(self):
+        flags = np.array([0, 512, 512, 16384, 32768, 65536, 131072, -1])
+        attrs = dict(flag_masks=flags[2:-1], _FillValue=-1,
+                     flag_meanings="rain_detected over_ice over_land variational_qc_fails knmi_qc_fails")
+        reject, rain, _ = a.quality(flags, attrs, np.array([10, 10, 25, 10, 10, 10, 10, 10]))
+        self.assertEqual(reject.tolist(), [False, False]+[True]*6)
+        self.assertEqual(rain[:3].tolist(), [False, True, True])
+
+    def test_direction_and_hemisphere(self):
+        angle = np.arange(0, 360, 5)
+        for sign in (-1, 1):
+            direction = 90-angle-sign*107
+            x, y = 50*np.cos(np.radians(angle)), 50*np.sin(np.radians(angle))
+            for name, offset in (("to", 0), ("from", 180)):
+                u, v = a.wind_components(10., direction+offset, dict(standard_name=f"wind_{name}_direction"))
+                fit = a.solve_center(x, y, u, v, lat=15*sign)
+                self.assertEqual(fit.confidence, "high")
+                self.assertLess(np.hypot(*fit.center), 2)
+        self.assertLess(a.wind_components(10, 90, {"long_name": "wind from"})[0], 0)
+
+    def test_barbs(self):
+        for north in (True, False):
+            draw = Mock()
+            a.barb(draw, 0, 0, 0, -65*1852/3600, north, "white")
+            self.assertEqual(draw.line.call_args_list[0].args[0][1], (0., -21.))
+            self.assertEqual(draw.line.call_count, 3)
+            self.assertEqual(draw.polygon.call_args.args[0][1][0] > 0, north)
+
+
+class Retrieval(unittest.TestCase):
+    def setUp(self):
+        self.now = dt.rules.instant("2024-09-06T00:00Z")
+        self.args = SimpleNamespace(storm="test", history_file=None, center=[15, 140],
+                                    search=50, ascat_hours=5.)
+
+    def test_dateline(self):
+        for lon in (179.9, -179.9):
+            boxes = a.boxes((12, lon))
+            self.assertEqual(len(boxes), 2)
+            self.assertEqual((boxes[0][2], boxes[1][0]), (180, -180))
+            item = dict(id="same", properties=dict(date=self.now.isoformat()))
+            with patch.object(a, "query", return_value=[item]) as query:
+                self.assertEqual(len(a.candidates(self.now, (12, lon), 5)), 1)
+                self.assertEqual(query.call_count, 2)
+
+    def test_invalid_cli(self):
+        for extra in (["--local", "path"], ["--local", "path", "--utc", "2024-09-06"],
+                      ["--band", "7"], ["--ascat-hours", "nan"], ["--ascat-hours", "0"]):
+            argv = ["dt", "--ascat-fix", "--center", "15", "140", *extra]
+            with patch.object(sys, "argv", argv), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                dt.main()
+
+    def test_actual_overpass_order(self):
+        hour = dt.rules.HOUR
+        first = (self.now, self.now-hour, self.now+hour)
+        second = tuple(t+hour/2 for t in first)
+        scenes = [dict(when=self.now+gap*hour, strong=False, summary=dict(confidence="high"))
+                  for gap in (.6, .1)]
+        with patch.object(a, "credentials", return_value=(Mock(), Mock())), patch.object(
+                a, "authorize"), patch.object(a, "candidates", return_value=[("metopb", first), ("metopc", second)]), patch.object(
+                a, "download"), patch.object(a, "read_nc"), patch.object(a, "analyze", side_effect=scenes):
+            scene, reason = a.retrieve(self.now, self.args.center)
+            self.assertIsNone(reason)
+            self.assertEqual(scene["summary"]["platform"], "Metop-C")
+
+    def test_missing_and_auth_error(self):
+        with patch.object(a, "credentials", return_value=("", "")), patch.object(a, "authorize") as auth:
+            self.assertEqual(a.retrieve(self.now, self.args.center), (None, "missing_credentials"))
+            auth.assert_not_called()
+        with patch.object(a, "credentials", return_value=(Mock(), Mock())), patch.object(
+                a, "authorize", side_effect=ValueError()):
+            self.assertEqual(a.retrieve(self.now, self.args.center), (None, "network_or_data_error"))
+
+    def test_gap_and_intensity(self):
+        n = 36
+        theta = np.arange(n)*10
+        def fields(lat):
+            return {"lat": (lat+.4*np.sin(np.radians(theta)), {}),
+                    "lon": (140+.4*np.cos(np.radians(theta)), {}),
+                    "wind_speed": (np.full(n, 30.), {}),
+                    "wind_dir": ((90-theta-107) % 360, {}),
+                    "wvc_quality_flag": (np.where(theta < 100, 65536, 0), {})}
+        times = (self.now,)*3
+        with patch.object(a, "credentials", return_value=(Mock(), Mock())), patch.object(
+                a, "authorize"), patch.object(a, "candidates", return_value=[("metopb", times), ("metopc", times)]), patch.object(
+                a, "download") as get, patch.object(a, "read_nc", side_effect=[fields(30), fields(15)]):
+            scene, reason = a.retrieve(self.now, self.args.center)
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(scene["summary"]["platform"], "Metop-C")
+            self.assertEqual(reason, "storm_too_strong")
+
+    def test_history_and_advection(self):
+        rows = [dict(utc="2024-09-05T18:00Z", FT=4., center=[15, 130])]
+        summary = dict(overpass_utc="2024-09-05T23:00Z", raw_center=[15, 140], confidence="high")
+        with patch.object(dt.rules, "load_history", return_value=(None, rows)), patch.object(
+                a, "retrieve", return_value=({"summary": summary}, None)) as get:
+            result = dt.ascat_fix(self.args, self.now.isoformat())
+            self.assertEqual(result, dict(used=False, reason="storm_too_strong"))
+            get.assert_not_called()
+            rows.append(dict(utc="2024-09-05T19:00Z", FT=3.5, center=[15, 130]))
+            result = dt.ascat_fix(self.args, self.now.isoformat())
+            self.assertEqual(result["motion"], "capped")
+            self.assertEqual(result["speed_kmh"], 65)
+            self.assertGreater(result["advected_center"][1], 140)
+            self.assertAlmostEqual(get.call_args.args[3], 50*dt.NMI_KM)

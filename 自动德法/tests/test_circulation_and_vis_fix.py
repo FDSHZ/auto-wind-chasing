@@ -51,6 +51,20 @@ class Circulation(unittest.TestCase):
         x, y = np.mgrid[10:120:5, -100:100:10]
         self.assertEqual(solve_center(x, y, -10, 1, lat=12).confidence, "low")
 
+    def test_wide_swath(self):
+        x, y = np.mgrid[-400:401:12, -400:401:12]
+        angle = np.arctan2(y+18, x-30)+np.radians(107)
+        local = np.hypot(x-30, y+18) < 135
+        result = solve_center(x, y, np.where(local, 10*np.cos(angle), -9),
+                              np.where(local, 10*np.sin(angle), 1), lat=18)
+        self.assertLess(np.linalg.norm(np.subtract(result.center, [30, -18])), 5)
+        self.assertEqual(result.confidence, "high")
+        self.assertLess(result.n_vectors, x.size//4)
+
+    def test_empty_local_support(self):
+        x = np.repeat([-190., 190.], 7)
+        self.assertEqual(solve_center(x, 100, 0, np.sign(x), lat=20).confidence, "low")
+
     def test_mask(self):
         ir = np.full((15, 15), 10.)
         ir[7, 7] = -36
@@ -99,6 +113,25 @@ class Waterfall(unittest.TestCase):
         with patch.object(dt, "microwave_fix", return_value=dict(used=True, advected_center=[15, 141])):
             self.assertEqual(self.measure()["vis_fix"], dict(used=False, reason="microwave_fix"))
         self.frames.assert_not_called()
+
+    def test_ascat_priority(self):
+        self.args.ascat_fix = self.args.mw_fix = True
+        with patch.object(dt, "ascat_fix", return_value=dict(used=True, advected_center=[15, 141])) as fix, patch.object(
+                dt, "microwave_fix") as mw:
+            report = self.measure()
+            self.assertEqual(report["center"], [15, 141])
+            self.assertTrue(dt.frame_inputs(report)["ascat_fix"]["used"])
+            self.assertEqual(self.find.call_args.args[2], 15)
+            self.assertEqual(report["vis_fix"]["reason"], "ascat_fix")
+            mw.assert_not_called()
+            self.find.return_value = (30, 30)
+            with patch.object(dt, "eye", return_value=dict(pattern="eye", CF=5.)):
+                self.assertEqual(self.measure()["ascat_fix"]["reason"], "infrared_eye")
+            fix.assert_called_once()
+            self.find.return_value = None
+            fix.return_value = dict(used=False, reason="low_confidence")
+            mw.return_value = dict(used=True, advected_center=[15, 142])
+            self.assertEqual(self.measure()["center"], [15, 142])
 
     def test_supplement_failure(self):
         self.args.cache = None

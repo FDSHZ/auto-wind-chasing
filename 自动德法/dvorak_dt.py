@@ -8,12 +8,14 @@ import json
 import shlex
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 import struct
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 import hsd_inputs as hsd
+import ascat_nrt
 import dvorak_rules as rules
 from circulation_center import solve_center
 
@@ -404,7 +406,7 @@ def advect_fix(fix, now, rows):
         result["motion"] = "no_history"
         return result
     hours = (when-rules.instant(anchor["utc"]))/rules.HOUR
-    # Express the backward displacement in the tangent plane at the microwave fix.
+    # Express the backward displacement in the tangent plane at the satellite fix.
     x, y = local_xy(*anchor["center"], *raw)
     speed = np.hypot(x, y)/hours
     factor = -dt/hours * (65/speed if speed > 65 else 1.)
@@ -567,6 +569,32 @@ def vis_fallback(reason):
     return dict(used=False, reason=reason)
 
 
+def wind_search(args):
+    return max(75., args.search*NMI_KM)
+
+
+def ascat_fix(args, utc):
+    now = rules.instant(utc)
+    rows = []
+    if args.storm or args.history_file:
+        _, rows = rules.load_history(args.storm or "single", args.history_file)
+    recent = max((r for r in rows if now-24*rules.HOUR <= rules.instant(r["utc"]) < now),
+                 key=lambda r: rules.instant(r["utc"]), default=None)
+    if recent and float(recent["FT"]) > 3.5:
+        return dict(used=False, reason="storm_too_strong")
+    scene, reason = ascat_nrt.retrieve(now, args.center, args.ascat_hours, wind_search(args),
+                                       guard=recent is None)
+    if reason:
+        return dict(scene["summary"] if scene else {}, used=False, reason=reason)
+    summary = scene["summary"]
+    fix = SimpleNamespace(sensor="ASCAT", ring_detected=False, center=summary["raw_center"],
+                          overpass_utc=summary["overpass_utc"], confidence=summary["confidence"])
+    result = advect_fix(fix, now, rows)
+    result.pop("ring_detected")
+    result.update(summary)
+    return result
+
+
 def vis_fix(args, utc, frames):
     zenith = solar_zenith(utc, *args.center)
     day = zenith <= 80
@@ -575,7 +603,7 @@ def vis_fix(args, utc, frames):
     except (ValueError, OSError, HTTPException, EOFError, struct.error):
         return vis_fallback("unavailable")
     vectors = cloud_vectors(images, day)
-    fit = solve_center(*vectors, lat=args.center[0])
+    fit = solve_center(*vectors, lat=args.center[0], search_km=wind_search(args))
     if fit.confidence == "low":
         return vis_fallback("insufficient_vectors" if fit.n_vectors < 8 else "low_confidence")
     target = xy_to_latlon(*fit.center, *args.center)
@@ -591,7 +619,8 @@ def measure(args, parser, interactive=False):
     step, radius = .5, 150
     mw = getattr(args, "mw_fix", False)
     vis = getattr(args, "vis_fix", False)
-    check_eye = mw or vis or args.pattern != "embc"
+    ascat = getattr(args, "ascat_fix", False)
+    check_eye = ascat or mw or vis or args.pattern != "embc"
     auto = not args.no_auto_eye and check_eye and args.search > 0
     segments = []
     if args.local:
@@ -616,7 +645,9 @@ def measure(args, parser, interactive=False):
     if len(bands) != 1:
         parser.error("不能混合通道")
     band = bands.pop()
-    if args.local and vis:
+    if ascat and band != 13:
+        parser.error("--ascat-fix 仅支持 B13")
+    if args.local and (vis or ascat):
         time = rules.instant(utc)
         segments = [m["segment_num"] for m, _ in frames]
     if band < 7 or (vis and band != 13):
@@ -640,7 +671,7 @@ def measure(args, parser, interactive=False):
         return None, origin, field
 
     def sample_target(target):
-        if not args.local or vis:
+        if not args.local or vis or ascat:
             required = hsd.required_segments(*grid(target, radius+15, 1))
             for seg in required:
                 if seg not in segments:
@@ -653,14 +684,26 @@ def measure(args, parser, interactive=False):
             raise ValueError("缺少中心亮温")
         return field
 
-    report = info = None
+    report = info = scatter = None
     if check_eye:
         if auto:
             report, center, t = try_eye(t, center, args.search)
         else:
             report = eye(t, step)
+    if ascat:
+        scatter = dict(used=False, reason="infrared_eye") if report else ascat_fix(args, utc)
+        if scatter["used"]:
+            target = scatter["advected_center"]
+            try:
+                field = sample_target(target)
+                report, center, t = try_eye(field, target, 15, circular=True)
+            except (ValueError, OSError, HTTPException, EOFError, struct.error):
+                scatter.update(used=False, reason="infrared_unavailable")
     if mw:
-        info = dict(used=False, reason="infrared_eye") if report else microwave_fix(args, utc)
+        if scatter and scatter["used"]:
+            info = dict(used=False, reason="ascat_fix")
+        else:
+            info = dict(used=False, reason="infrared_eye") if report else microwave_fix(args, utc)
         if info["used"]:
             target = info["advected_center"]
             try:
@@ -670,7 +713,9 @@ def measure(args, parser, interactive=False):
             else:
                 report, center, t = try_eye(field, target, 15, circular=True)
     if vis:
-        if info and info["used"]:
+        if scatter and scatter["used"]:
+            wind = dict(used=False, reason="ascat_fix")
+        elif info and info["used"]:
             wind = dict(used=False, reason="microwave_fix")
         elif report:
             wind = dict(used=False, reason="infrared_eye")
@@ -687,6 +732,8 @@ def measure(args, parser, interactive=False):
         if args.pattern == "eye":
             parser.error("未找到合格闭合眼")
         report = embc(t, step)
+    if ascat:
+        report["ascat_fix"] = scatter
     if mw:
         report["mw_fix"] = info
     if vis:
@@ -708,6 +755,8 @@ def frame_inputs(report):
     report.pop("prerequisite", None)
     inputs = dict(utc=report["utc"], center=list(map(float, report["center"])),
                   pattern=report["pattern"], CF=report["CF"])
+    if "ascat_fix" in report:
+        inputs["ascat_fix"] = report["ascat_fix"]
     if "mw_fix" in report:
         inputs["mw_fix"] = report["mw_fix"]
     if "vis_fix" in report:
@@ -821,7 +870,7 @@ def interactive_args(entry):
             anchor = last_fix(rows, now)
             if anchor and now - rules.instant(anchor["utc"]) > 7.5 * rules.HOUR:
                 prompt = "检测到距上次定位已超 6h，可选规则参数（加 --catchup 自动补齐中间整点，如 --catchup --trend D）："
-        args.extend(shlex.split(input(prompt[:-1] + "，可加 --mw-fix 或 --vis-fix 辅助定心：")))
+        args.extend(shlex.split(input(prompt[:-1] + "，可加 --ascat-fix、--mw-fix 或 --vis-fix 辅助定心：")))
     return args
 
 
@@ -835,6 +884,8 @@ def main():
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--storm")
     parser.add_argument("--catchup", action="store_true", help="自动回补缺失的 UTC 整 6 小时帧")
+    parser.add_argument("--ascat-fix", action="store_true", help="无闭合红外眼时尝试 ASCAT 海面风定心")
+    parser.add_argument("--ascat-hours", type=float, default=5., help="ASCAT 前后搜索小时数")
     parser.add_argument("--mw-fix", action="store_true", help="无闭合红外眼时尝试微波定心")
     parser.add_argument("--vis-fix", action="store_true", help="尝试昼夜三帧低云导风定心")
     parser.add_argument("--mw-hours", type=float, default=6., help="微波过境前后搜索小时数")
@@ -858,6 +909,16 @@ def main():
     parser.add_argument("--search", type=float, default=45, help="搜眼半宽 nmi")
     def parse_args(options=None):
         args = parser.parse_args(options)
+        if args.ascat_fix:
+            if args.band != 13 or not 0 < args.ascat_hours < float("inf"):
+                parser.error("--ascat-fix 需 B13 和正数 --ascat-hours")
+            if args.local:
+                try:
+                    rules.instant(args.utc)
+                    if len(args.utc) < 16 or args.utc[10] not in "T ":
+                        raise ValueError
+                except ValueError:
+                    parser.error("--local 与 --ascat-fix 同用须指定 ISO --utc 日期和时间")
         if args.vis_fix:
             if args.band != 13:
                 parser.error("--vis-fix 仅支持 B13")

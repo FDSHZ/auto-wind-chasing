@@ -25,20 +25,20 @@ def solve_center(x_km, y_km, u_ms, v_ms, weight=1., *, lat, guess_center=(0., 0.
     good = (np.isfinite(x) & np.isfinite(y) & np.isfinite(speed)
             & np.isfinite(w) & (w > 0) & (speed > 0))
     x, y, u, v, w, speed = (a[good] for a in (x, y, u, v, w, speed))
-    n = len(x)
     gx, gy = guess_center
+    nearby = np.hypot(x-gx, y-gy) < search_km+200
+    x, y, u, v, w, speed = (a[nearby] for a in (x, y, u, v, w, speed))
+    n = len(x)
     if n < 8:
         return CenterResult((gx, gy), 0., 0., "low", n, 0)
 
     w = np.minimum(w, 3*np.median(w))
-    w /= w.sum()
     u, v = u/speed, v/speed
     angle = np.deg2rad(inflow_deg)
     c, s = np.cos(angle)*(1 if lat >= 0 else -1), np.sin(angle)
     # Inverse rotation makes the expected-direction dot product radial.
     a, b = c*v-s*u, -c*u-s*v
-    diversity = 1-np.hypot(w@u, w@v)
-    strong = np.clip(speed/np.median(speed), 0, 2)*w
+    strong = np.clip(speed/np.median(speed), 0, 2)
 
     def search(cx, cy, span, steps):
         axis = np.linspace(-span, span, 2*steps+1)
@@ -47,21 +47,29 @@ def solve_center(x_km, y_km, u_ms, v_ms, weight=1., *, lat, guess_center=(0., 0.
         px, py = px[inside], py[inside]
         dx, dy = x-px[:, None], y-py[:, None]
         r2 = dx*dx+dy*dy
+        local = w*np.maximum(0., 1-r2/40000.)**3
+        counts = (local > 0).sum(axis=1)
+        local /= np.maximum(local.sum(axis=1, keepdims=True), np.finfo(float).tiny)
         inv = 1/np.sqrt(np.maximum(r2, 1.))
         alignment = (dx*a+dy*b)*inv
         # Require aligned support with meaningful weight in three quadrants.
-        support = w*(alignment > .6)
+        support = local*(alignment > .6)
         east, north = dx >= 0, dy >= 0
         quadrants = sum(((support*((east == i) & (north == j))).sum(axis=1) >= .045)
                         for i in (0, 1) for j in (0, 1))
         # Penalize a one-sided distribution of aligned winds and fast core winds.
         imbalance = np.hypot((support*u).sum(axis=1), (support*v).sum(axis=1))
-        score = (alignment*w).sum(axis=1) - .08*imbalance - .15*((r2 < 144)*strong).sum(axis=1)
-        k = np.argmax(score - (quadrants < 3))
-        return float(px[k]), float(py[k]), float(score[k]), int(quadrants[k])
+        score = ((alignment*local).sum(axis=1) - .08*imbalance
+                 - .15*((r2 < 144)*strong*local).sum(axis=1))
+        rank = np.where(counts >= 8, score - (quadrants < 3), -np.inf)
+        if not np.isfinite(rank).any():
+            return gx, gy, 0., 0, int((np.hypot(x-gx, y-gy) < 200).sum()), 0.
+        k = np.argmax(rank)
+        diversity = 1-np.hypot(local[k]@u, local[k]@v)
+        return float(px[k]), float(py[k]), float(score[k]), int(quadrants[k]), int(counts[k]), diversity
 
     coarse = search(gx, gy, search_km, 6)
-    cx, cy, score, q = search(*coarse[:2], search_km/6, 6)
+    cx, cy, score, q, n, diversity = search(*coarse[:2], search_km/6, 6)
     shift = float(np.hypot(cx-gx, cy-gy))
     confidence = "low"
     if q >= 3 and diversity >= .18 and score >= .53 and shift < .98*search_km:
