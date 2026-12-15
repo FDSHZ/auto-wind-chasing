@@ -2,15 +2,18 @@
 from datetime import datetime, timedelta, timezone
 import json
 import math
+import os
 from pathlib import Path
 import re
 import tempfile
 
 WIND = [25, 25, 30, 35, 45, 55, 65, 77, 90, 102, 115, 127, 140, 155, 170]
 JMA = [22, 29, 36, 43, 50, 57, 64, 71, 78, 85, 93, 100, 107, 115, 122]
+KOBA_MSLP = [1005, 1002, 998, 993, 987, 981, 973, 965, 956, 947, 937, 926, 914, 901, 888]
 RATES = {"slow": .5, "normal": 1., "rapid": 1.5}
 HOUR = timedelta(hours=1)
 RECORDS = Path(__file__).resolve().parent / "记录"
+GEOMETRY = ("wraps", "distance_nmi", "major_nmi", "minor_nmi", "level", "depths_nmi")
 
 
 def instant(value):
@@ -371,7 +374,117 @@ def analyze(history, data):
                 trend_source=trend_source, ccc_source=ccc_source,
                 CF=cf, BF=bf, DT=dt, dt_clear=clear, ccc=ccc, trend=trend, rate=rate,
                 MET=met, PT=pt, FT=ft, CI=ci, ci_rule=rule, wind_1min_kt=WIND[index],
-                wind_jma_10min_kt=JMA[index], triggers=triggers, inputs=data)
+                wind_jma_10min_kt=JMA[index], mslp_koba_hpa=KOBA_MSLP[index],
+                triggers=triggers, inputs=data)
+
+
+def _position(center):
+    if center is None:
+        return "N/A"
+    lat, lon = center
+    return f"{abs(lat):.2f}{'S' if lat < 0 else 'N'} {abs(lon):.2f}{'W' if lon < 0 else 'E'}"
+
+
+def _change(report, history):
+    now = instant(report["utc"])
+    prior = [r for r in history if not r.get("seeded") and instant(r["utc"]) < now]
+    if not prior or report.get("init"):
+        return "INIT"
+    base = prior[0]
+    hours = (now-instant(base["utc"]))/HOUR
+    if hours >= 24:
+        day = match(prior, now, 24)
+        if day:
+            base, hours = day, 24
+    delta = report["FT"]-base["FT"]
+    trend = "D" if delta > 0 else "W" if delta < 0 else "S"
+    return f"{trend}{delta:+.1f}/{hours:g}HRS"
+
+
+def format_bulletin(report, history=None):
+    r = {**report.get("inputs", {}), **report}
+    utc = r["utc"]
+    if utc != "LOCAL":
+        utc = instant(utc).strftime("%Y-%m-%d %H:%MZ")
+    center = r.get("center")
+    position = _position(center)
+    pattern = r.get("pattern") or "N/A"
+    tracking = "CI" in r and r.get("storm")
+    header = f"SATFIX {r['storm'] if tracking else 'SINGLE'} {utc}  {position}  "
+
+    def number(value):
+        return "N/A" if value is None else f"{value:.1f}"
+
+    cf = number(r.get("CF"))
+    dt = number(r.get("DT", r.get("CF")))
+    if tracking:
+        ci = r["CI"]
+        index = int(ci*2)-2
+        header += f"T{r['FT']:.1f}/{ci:.1f}/{_change(r, history or [])}"
+        triggers = "、".join(r.get("triggers", [])) or "无"
+        rules = (f"MET {number(r.get('MET'))}  {r.get('trend', '-')}/{r.get('rate', '-')}  "
+                 f"CI {r.get('ci_rule', '-')}  triggers {triggers}")
+        intensity = (f"CI {ci:.1f}  1-min {r.get('wind_1min_kt', WIND[index])} kt  "
+                     f"JMA 10-min {r.get('wind_jma_10min_kt', JMA[index])} kt  "
+                     f"Koba MSLP {r.get('mslp_koba_hpa', KOBA_MSLP[index])} hPa")
+    else:
+        header += f"RAW-DT {cf} ({pattern})"
+        rules, intensity = "单帧无历史规则", f"仅 RAW-DT {cf}"
+
+    source = r.get("center_source", "initial_guess")
+    fix = f"{position}  {source}"
+    for key in ("ascat_fix", "mw_fix", "vis_fix"):
+        sensor = r.get(key) or {}
+        if sensor.get("used"):
+            if sensor.get("dt_hours") is not None:
+                fix += f"  Δt {sensor['dt_hours']:+.2f} h"
+            fix += f"  confidence {sensor.get('confidence', 'N/A')}"
+    if center is not None and r.get("input_center") is not None:
+        a, b = map(math.radians, center)
+        c, d = map(math.radians, r["input_center"])
+        h = math.sin((a-c)/2)**2 + math.cos(a)*math.cos(c)*math.sin((b-d)/2)**2
+        offset = 2*6371.0088/1.852*math.asin(min(1., math.sqrt(h)))
+        fix += f"  较初猜偏移 {offset:.1f} nmi"
+
+    geometry = ""
+    if pattern == "curved_band":
+        geometry = f" {r['wraps']:.2f} 圈" if r.get("wraps") is not None else ""
+    elif pattern == "shear":
+        geometry = f" 距边缘 {number(r.get('distance_nmi'))} nmi"
+    elif pattern == "eye":
+        geometry = f" 眼径 {number(r.get('major_nmi'))} × {number(r.get('minor_nmi'))} nmi"
+    elif pattern == "embc":
+        level = r.get("level")
+        if level:
+            geometry = f" {level} 嵌入 {number(r.get('depths_nmi', {}).get(level))} nmi"
+    return "\n".join([header, f"FIX: {fix}",
+                      f"PATTERN: {pattern}{geometry} → CF {cf} / BF {number(r.get('BF'))} / DT {dt}",
+                      f"RULES: {rules}", f"INTENSITY: {intensity}"])
+
+
+def _timeline(storm, rows):
+    lines = [f"# {storm} 追踪记录", "", "| UTC | 中心 | 云型 | FT | CI | Koba (hPa) |",
+             "|---|---|---|---:|---:|---:|"]
+    blocks = []
+    for row in rows:
+        if row.get("seeded"):
+            continue
+        utc = instant(row["utc"]).strftime("%Y-%m-%d %H:%MZ")
+        lines.append(f"| {utc} | {_position(row.get('center'))} | {row.get('pattern') or '-'} "
+                     f"| {row['FT']:.1f} | {row['CI']:.1f} | {row['mslp_koba_hpa']} |")
+        blocks.extend(["", f"## {utc}", "", "```text", row["bulletin"], "```"])
+    return "\n".join(lines + blocks) + "\n"
+
+
+def _atomic_write(path, body):
+    f = tempfile.NamedTemporaryFile("w", dir=path.parent, encoding="utf-8",
+                                    newline="\n", delete=False)
+    try:
+        with f:
+            f.write(body)
+        os.replace(f.name, path)
+    finally:
+        Path(f.name).unlink(missing_ok=True)
 
 
 def load_history(storm, history_file=None, directory=None):
@@ -439,7 +552,9 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
                 inputs.pop("auto_bf", None)
                 inputs.pop("cold_start_ok", None)
                 selected = patterns[choice]
-                inputs.update({k: selected[k] for k in ("pattern", "CF", "auto_bf", "cold_start_ok")
+                for field in GEOMETRY:
+                    inputs.pop(field, None)
+                inputs.update({k: selected[k] for k in ("pattern", "CF", "auto_bf", "cold_start_ok", *GEOMETRY)
                                if k in selected})
                 if "structure" in inputs:
                     inputs["structure"] = pattern_features(inputs["structure"], selected)
@@ -454,6 +569,9 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
             current = row
             if cold_start:
                 current["triggers"].append("BDO 冷启动")
+        if not row.get("seeded"):
+            row["mslp_koba_hpa"] = KOBA_MSLP[int(row["CI"]*2)-2]
+            row["bulletin"] = format_bulletin(dict(row, storm=storm), result[start:])
         result.append(row)
     if not dry_run and not history_file:
         if on_backfill:
@@ -463,7 +581,7 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
         directory = path.parent
         directory.mkdir(parents=True, exist_ok=True)
         body = json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False)
-        with tempfile.NamedTemporaryFile("w", dir=directory, encoding="utf-8", delete=False) as f:
-            f.write(body + "\n")
-        Path(f.name).replace(path)
+        timeline = _timeline(storm, result)
+        _atomic_write(path, body + "\n")
+        _atomic_write(directory / f"{storm}_报文.md", timeline)
     return current

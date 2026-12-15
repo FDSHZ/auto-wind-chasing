@@ -285,7 +285,7 @@ def analyze(fields, center, search_km, fallback):
     summary = dict(overpass_utc=when.isoformat().replace("+00:00", "Z"), raw_center=target,
                    confidence=fit.confidence, score=fit.score, n_vectors=fit.n_vectors,
                    quadrants=fit.quadrants, max_wind_kt=float(speed[core].max()*3600/1852))
-    return dict(summary=summary, when=when, strong=bool(strong), qc=qc, fit=fit,
+    return dict(summary=summary, origin=center, when=when, strong=bool(strong), qc=qc, fit=fit,
                 core_count=int(core.sum()), vectors=(x[near], y[near], u, v, weights, lat[near]))
 
 

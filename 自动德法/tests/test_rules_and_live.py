@@ -23,6 +23,75 @@ def rows(*pairs):
     return [dict(utc=at(t), FT=f) for t, f in pairs]
 
 
+class Bulletin(unittest.TestCase):
+    def test_pressure_grades(self):
+        pressures = [1005, 1002, 998, 993, 987, 981, 973, 965, 956, 947, 937, 926, 914, 901, 888]
+        self.assertEqual(r.KOBA_MSLP, pressures)
+        for i, pressure in enumerate(pressures):
+            ci = 1+i/2
+            row = r.analyze([], dict(utc=at(0), CF=ci, pattern="eye"))
+            self.assertEqual((row["CI"], row["mslp_koba_hpa"]), (ci, pressure))
+
+    def test_single_cli(self):
+        frame = dict(utc=at(0), center=[-12, -130], pattern="shear", CF=None, png="test.png")
+        argv = ["dt", "--center", "-12", "-130", "--print-bulletin"]
+        with (patch.object(sys, "argv", argv), patch.object(dt, "measure", return_value=(frame, None)),
+              patch.object(dt, "render"), patch.object(sys, "stdout", StringIO()) as out,
+              patch.object(sys, "stderr", StringIO()) as err):
+            dt.main()
+        message = json.loads(out.getvalue())["bulletin"]
+        self.assertEqual(err.getvalue(), message+"\n")
+        self.assertEqual(message.splitlines()[0],
+                         "SATFIX SINGLE 2026-01-01 00:00Z  12.00S 130.00W  RAW-DT N/A (shear)")
+        self.assertIn("单帧无历史规则", message)
+        self.assertIn("RAW-DT 2.5", r.format_bulletin(dict(frame, CF=2.5)))
+
+    def test_measured_change(self):
+        frame = dict(utc=at(24), storm="X", center=[12, 130], input_center=[12, 129],
+                     center_source="mw_archer", mw_fix=dict(used=True, dt_hours=1, confidence="high"),
+                     FT=4., CI=4., pattern="curved_band", wraps=.9, CF=4., BF=0., DT=4.)
+        for history, code in [([], "INIT"), (rows((12, 3)), "D+1.0/12HRS"),
+                              (rows((0, 4.5), (12, 4)), "W-0.5/24HRS"),
+                              (rows((0, 4)), "S+0.0/24HRS")]:
+            lines = r.format_bulletin(frame, history).splitlines()
+            self.assertEqual(lines[0], "SATFIX X 2026-01-02 00:00Z  12.00N 130.00E  T4.0/4.0/"+code)
+            self.assertEqual([line.split()[0] for line in lines[1:]],
+                             ["FIX:", "PATTERN:", "RULES:", "INTENSITY:"])
+            self.assertIn("+1.00 h  confidence high", lines[1])
+            self.assertIn("0.90 圈", lines[2])
+            self.assertIn("1-min 65 kt  JMA 10-min 64 kt  Koba MSLP 973 hPa", lines[4])
+
+    def test_archive_replay(self):
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            archive = directory / "测试_报文.md"
+
+            def insert(hour, cf, init=False, **opts):
+                data = dict(utc=at(hour), center=[12, 130], pattern="shear", CF=cf, init=init)
+                return r.record("测试", data, directory=directory, **opts)
+
+            insert(0, 2, dry_run=True)
+            self.assertFalse(archive.exists())
+            first = insert(0, 2, seed=[2])
+            self.assertIn("/INIT", first["bulletin"])
+            self.assertNotIn("bulletin", first["inputs"])
+            insert(24, 3)
+            insert(12, 2.5)
+            before = archive.read_bytes()
+            text = before.decode("utf-8")
+            self.assertEqual(text.count("SATFIX 测试"), 3)
+            self.assertNotIn("2025-", text)
+            self.assertLess(text.index("12:00Z"), text.index("2026-01-02"))
+            self.assertIn("D+0.5/12HRS", text)
+            self.assertIn("D+1.0/24HRS", text)
+            insert(12, 2.5)
+            self.assertEqual(archive.read_bytes(), before)
+            insert(24, 2, history_file=directory / "测试.json")
+            self.assertEqual(archive.read_bytes(), before)
+            insert(12, 2, init=True)
+            self.assertEqual(archive.read_text(encoding="utf-8").count("/INIT"), 2)
+
+
 class Rules(unittest.TestCase):
     def test_eye_history(self):
         now = BASE + 24*r.HOUR

@@ -21,7 +21,7 @@ cleanup() {
     rm -f "$demo_file"
   fi
   if (( !demo )) && [[ -t 0 ]]; then
-    print "按回车结束…"
+    print -u2 "按回车结束…"
     IFS= read -r reply || true
   fi
   return "$result"
@@ -29,11 +29,11 @@ cleanup() {
 trap cleanup EXIT
 
 if (( !demo )); then
-  print "回车运行舒力基示例，1 查询活跃风暴，2 指定历史时次"
-  print "也可直接拖入同一时次的 .DAT 或 .DAT.bz2 文件"
+  print -u2 "回车运行舒力基示例，1 查询活跃风暴，2 指定历史时次"
+  print -u2 "也可直接拖入同一时次的 .DAT 或 .DAT.bz2 文件"
   IFS= read -r entry
   if [[ -n "$entry" ]]; then
-    "$python" "$root/dvorak_dt.py" "$fix" "${preview[@]}" --interactive "$entry"
+    "$python" "$root/dvorak_dt.py" "$fix" "${preview[@]}" --print-bulletin --interactive "$entry"
     exit 0
   fi
 fi
@@ -46,6 +46,6 @@ print -r -- '[
   {"utc":"2021-04-17T12:00Z","FT":7.0}
 ]' > "$demo_file"
 "$python" "$root/dvorak_dt.py" "$fix" "${preview[@]}" \
-  --storm demo --utc 2021-04-17T18:00 --center 12.7 128.3 --trend D \
+  --print-bulletin --storm demo --utc 2021-04-17T18:00 --center 12.7 128.3 --trend D \
   --history-file "$demo_file" --dry-run \
   --output "$root/出图/测试/demo_20210417_1800_B13_BD.png"

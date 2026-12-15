@@ -1,5 +1,6 @@
 """Single-frame BD diagnostics. Arrays have north at the top and odd side length."""
 import argparse
+from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from urllib.error import HTTPError
@@ -36,6 +37,8 @@ EA = {"OW": (0, -.5), "DG": (0, 0, -.5), "MG": (0, 0, -.5, -.5),
       "W": (1, .5, .5, 0, 0, -1, -1), "CMG": (1, .5, .5, 0, 0, -.5, -1)}
 ANGLE = np.deg2rad(np.arange(360))
 COS, SIN = np.cos(ANGLE), np.sin(ANGLE)
+SPIRAL_PITCH = np.tan(np.deg2rad(10))
+SPIRAL_STEP = np.deg2rad(3)
 
 
 def local_xy(lat, lon, center_lat, center_lon):
@@ -276,6 +279,7 @@ def eye(t, step, center=None):
     widths = {}
     lower_bounds = []
     boundaries = {}
+    chords = {}
     floor = None
     for level in EYE:
         cut = CUTS[LEVELS.index(level)]
@@ -288,6 +292,8 @@ def eye(t, step, center=None):
             floor = inner
             boundaries[level] = inner*dr
         width = end-start
+        i = int(width.argmin())
+        chords[level] = [i, float(start[i]*dr), float(end[i]*dr)]
         widths[level] = float(width.min()*dr)
         if np.all(end[width == width.min()] == polar.shape[1]):
             lower_bounds.append(level)
@@ -332,7 +338,22 @@ def eye(t, step, center=None):
                         major_nmi=major, minor_nmi=minor, ratio=minor/major,
                         cold_start_ok=number >= 5 and major <= 45 and not narrow,
                         EA=adjusted, CF=number+adjusted)
+    if best:
+        best["ruler"] = dict(inner_nmi=boundaries[best["ring"]][::5].tolist(),
+                             chord_deg_nmi=chords[e_level])
     return best
+
+
+def edge_offset(x, y, step):
+    """Nearest point on a pixel square, east/north from the fix."""
+    def near(v):
+        return float(np.sign(v)*max(0, abs(v)-.5)*step)
+    return dict(dx_nmi=near(x), dy_nmi=near(y))
+
+
+def field_edge(cy, cx, step):
+    """When no breach is visible, the cropped field sets a lower bound."""
+    return edge_offset(0, cy+1, step) if cy <= cx else edge_offset(cx+1, 0, step)
 
 
 def embc(t, step):
@@ -365,7 +386,15 @@ def embc(t, step):
                     break
         if not valid:
             selected = cf = None
-    return dict(pattern="embc", depths_nmi=depths, level=selected, CF=cf,
+    ruler = {}
+    if selected:
+        outside = ~(t < CUTS[LEVELS.index(selected)])
+        if depths[selected] == limit:
+            ruler = field_edge(*mid, step)
+        else:
+            row, col = np.unravel_index(np.argmax(outside & (distance == depths[selected])), t.shape)
+            ruler = edge_offset(col-mid[1], mid[0]-row, step)
+    return dict(pattern="embc", depths_nmi=depths, level=selected, CF=cf, ruler=ruler,
                 prerequisite="需满足 12h 前 FT ≥ 3.5，未核验")
 
 def shear(t, step):
@@ -381,19 +410,25 @@ def shear(t, step):
             continue
         # Each run is a rectangle with half-pixel margins.
         y, a, b = np.asarray(runs).T
-        d = float(np.hypot(np.maximum(abs(y-cy)-.5, 0),
-                           np.maximum(np.maximum(a-cx, cx-b+1)-.5, 0)).min()*step)
+        x = np.clip(cx, a, b-1)
+        distances = np.hypot(np.maximum(abs(y-cy)-.5, 0), np.maximum(abs(x-cx)-.5, 0))
+        d = float(distances.min()*step)
         if d == 0:
             outside = np.ones(t.shape, bool)
             for row, left, right in runs:
                 outside[row, left:right] = False
             y, x = np.nonzero(outside)
-            d = -float(np.hypot(np.maximum(abs(y-cy)-.5, 0),
-                                np.maximum(abs(x-cx)-.5, 0)).min(initial=min(cx, cy)+.5)*step)
+            distances = np.hypot(np.maximum(abs(y-cy)-.5, 0), np.maximum(abs(x-cx)-.5, 0))
+            d = -float(distances.min(initial=min(cx, cy)+.5)*step)
         if d <= 90:
-            clouds.append((d, area, peak))
-    main = max((area for _, area, peak in clouds if peak <= -53.5), default=0)
-    for d, area, peak in sorted(clouds, key=lambda cloud: cloud[0]):
+            if d == -(min(cx, cy)+.5)*step:
+                ruler = field_edge(cy, cx, step)
+            else:
+                i = distances.argmin()
+                ruler = edge_offset(x[i]-cx, cy-y[i], step)
+            clouds.append((d, area, peak, ruler))
+    main = max((area for _, area, peak, _ in clouds if peak <= -53.5), default=0)
+    for d, area, peak, ruler in sorted(clouds, key=lambda cloud: cloud[0]):
         if main >= 2500 and area < .2*main and peak > -53.5:
             continue
         if d < -20:
@@ -406,20 +441,28 @@ def shear(t, step):
             cf = 1.
         else:
             cf = 2. if area >= 3000 and peak <= -63.5 else 1.5
-        best.update(distance_nmi=d, CF=cf)
+        best.update(distance_nmi=d, CF=cf, ruler=ruler)
         break
     return best
 
 
-def longest_arc(mask):
+def longest_arc(mask, *, with_start=False):
     """Longest circular run, measured in one-degree bins."""
+    start, length = 0, 0
     if mask.all():
-        return 360
-    edges = np.flatnonzero(np.diff(np.tile(mask, 2), prepend=False, append=False))
-    return int((edges[1::2]-edges[::2]).max(initial=0))
+        length = 360
+    elif mask.any():
+        edges = np.flatnonzero(np.diff(np.tile(mask, 2), prepend=False, append=False))
+        lengths = edges[1::2]-edges[::2]
+        i = lengths.argmax()
+        start, length = int(edges[2*i]), int(lengths[i])
+    return (start, length) if with_start else length
 
 
-def auto_bf(t, step):
+def auto_bf(t, step, ruler=None):
+    """Return BF and optionally attach its winning window to the pattern ruler."""
+    if ruler is not None:
+        ruler.pop("bf", None)
     # One sample per nmi. Require a core, 8 nmi warm gap and 5 nmi rainband
     # in that order on each ray. Adjacent sectors must share a radial window.
     radius = np.arange(1, min(151, int(min(t.shape)//2*step)+1))
@@ -442,11 +485,19 @@ def auto_bf(t, step):
         last = np.maximum.accumulate(np.where(warm, radius, -100), axis=1)
         band = sustained(p <= cold, 5) & (radius-last <= 25)
         for start in range(25, len(radius), 10):
-            arc = longest_arc(band[:, start:start+35].any(axis=1))
-            if arc >= minimum:
-                return 1.
-            if arc >= 90:
-                best = .5
+            window = band[:, start:start+35]
+            angle, arc = longest_arc(window.any(axis=1), with_start=True)
+            if arc < 90:
+                continue
+            value = 1. if arc >= minimum else .5
+            if value > best and ruler is not None:
+                hits = window[np.arange(angle, angle+arc) % 360]
+                ruler["bf"] = dict(window_nmi=[start+1, start+window.shape[1]],
+                                   radius_nmi=float(np.median(start+1+hits.argmax(axis=1))),
+                                   start_deg=angle, end_deg=angle+arc)
+            best = value
+            if best == 1.:
+                return best
     return best
 
 
@@ -475,9 +526,8 @@ def curved_band(t, step, lat):
             return best
     cy, cx = np.array(t.shape)//2
     outer = min(180, min(cy, cx)*step+25)
-    pitch = np.tan(np.deg2rad(10))
-    theta = np.arange(0, np.log(outer/6)/pitch, np.deg2rad(3))
-    radius = outer*np.exp(-pitch*theta)
+    theta = np.arange(0, np.log(outer/6)/SPIRAL_PITCH, SPIRAL_STEP)
+    radius = outer*np.exp(-SPIRAL_PITCH*theta)
     if len(theta) < 24:
         return best
     angles = ANGLE[::6, None]+theta
@@ -489,6 +539,10 @@ def curved_band(t, step, lat):
     inner_x, inner_y = (np.rint(.6*v).astype(int) for v in (dx, dy))
     outer_scale = 1.35
     outer_x, outer_y = (np.rint(outer_scale*v).astype(int) for v in (dx, dy))
+    # All spiral phases share the same 120 radial profiles per focus.
+    distances = np.arange(0, outer+2, step)
+    ray_x, ray_y = (np.rint(v[::3, None]*distances/step).astype(int) for v in (COS, SIN))
+    unit = COS[::3] + 1j*SIN[::3]
     score = 0
     focus = (0, 0)
 
@@ -522,7 +576,7 @@ def curved_band(t, step, lat):
                 if fx2 is not None:
                     warm |= field[y0-sign*fy2[phase, k], x0+fx2[phase, k]] > -30.5
                 if axis is not None:
-                    warm |= (axis <= -53.5) & ((side >= axis + 3.) | np.isnan(side))
+                    warm |= (axis <= -53.5) & (side >= axis + 3.)
                 return np.add.reduceat(warm, starts)
 
             qualified &= flank(inner_x, inner_y, fx2=inner1_x, fy2=inner1_y) >= .65*lengths
@@ -539,9 +593,43 @@ def curved_band(t, step, lat):
             scores = lengths + .01*np.add.reduceat(weights, starts)
             # Measure the smallest covering arc about the fix, even across north.
             candidates = np.flatnonzero(qualified & (scores > score))
+            if not candidates.size:
+                continue
+            dg = field[y0-sign*ray_y, x0+ray_x] <= -30.5
+            first = np.where(dg.any(axis=1), distances[dg.argmax(axis=1)], np.nan)
             for idx in candidates[np.argsort(-scores[candidates])]:
                 segment = slice(starts[idx], ends[idx]+1)
                 points = phase[segment], k[segment]
+                bins = k[segment]
+                directions = (2*phase[segment]+bins) % 120
+                edge = first[directions]
+                # On overlapping turns, start the outer scan in the warm
+                # moat separating it from the same track one revolution in.
+                overlap = bins+120 <= bins[-1]
+                if overlap.any():
+                    start = np.rint(.45*radius[bins[overlap]]/step).astype(int)
+                    rays = dg[directions[overlap]]
+                    outer_dg = rays & (np.arange(distances.size) >= start[:, None])
+                    separated = ~rays[np.arange(len(start)), start] & outer_dg.any(axis=1)
+                    edge[overlap] = np.where(separated, distances[outer_dg.argmax(axis=1)], edge[overlap])
+                edge[edge > radius[bins]+2+step] = np.nan
+                if np.count_nonzero(radius[bins]-edge <= 32) < .75*len(bins):
+                    continue
+                third = len(edge)//3
+                middle = np.zeros(len(edge), dtype=bool)
+                middle[third:-third] = True
+                known = np.isfinite(edge)
+                if edge[known & ~middle].mean() - edge[known & middle].mean() > 18:
+                    continue
+                # A short convex bow can have less than 18 nmi of radial
+                # relief. Its three edge centroids turn against the spiral.
+                if lengths[idx] <= 60:
+                    arc = edge*unit[directions]
+                    left = np.nanmean(arc[:third])
+                    mid = np.nanmean(arc[third:-third])
+                    right = np.nanmean(arc[-third:])
+                    if ((mid-left).conjugate()*(right-mid)).imag <= 0:
+                        continue
                 u, v = x[points]-cx, y[points]-cy
                 valid = (u != 0) | (v != 0)
                 az = np.sort(np.degrees(np.arctan2(v[valid], u[valid])))
@@ -558,6 +646,13 @@ def curved_band(t, step, lat):
             bonus = .5 if wraps >= .4 and cold >= .4*len(axis) else 0.
             best.update(wraps=wraps, cold_bonus=bonus, CF=min(5., band_number(wraps)+bonus),
                         focus_offset_nmi=[ox, -oy], rotation="CCW" if sign == 1 else "CW")
+            ruler = dict(focus_offset_nmi=[float((x0-cx)*step), float((cy-y0)*step)],
+                         rotation=best["rotation"], phase_deg=int(phase[a])*6,
+                         outer_nmi=float(outer), start_idx=int(k[a]), end_idx=int(k[b]))
+            if bonus:
+                j = 2*(edges[1::2]-edges[::2]).argmax()
+                ruler.update(cold_start_idx=int(k[a]+edges[j]), cold_end_idx=int(k[a]+edges[j+1]-1))
+            best["ruler"] = ruler
 
     pad = int(np.ceil((outer_scale*outer+25)/step))-min(cy, cx)+2
     pad = max(0, pad)
@@ -607,9 +702,194 @@ def storm_kind(report):
     return "PT / MET"
 
 
+def cross(draw, x, y, guess=False):
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+        a, b = (0, 8) if guess else (9, 19)
+        line = (x+dx*a, y+dy*a, x+dx*b, y+dy*b)
+        draw.line(line, (5, 22, 34, 170), 4 if guess else 5)
+        draw.line(line, (180, 252, 255, 215) if guess else "#ff7042", 2 if guess else 3)
+
+
+def draw_ruler(draw, report, center, scale):
+    def point(x, y):
+        return 450+x*scale, 450-y*scale
+
+    def radial(deg, radius):
+        angle = np.radians(deg)
+        return point(radius*np.cos(angle), radius*np.sin(angle))
+
+    def stroke(points, color, width=2):
+        draw.line(points, (4, 21, 34, 160), width+2)
+        draw.line(points, color, width)
+
+    def tick(a, b, color):
+        x, y = a
+        dx, dy = np.subtract(b, a)
+        length = max(np.hypot(dx, dy), .001)
+        u, v = -6*dy/length, 6*dx/length
+        stroke([(x-u, y-v), (x+u, y+v)], color)
+
+    def measured(points, color):
+        stroke(points, color, 3)
+        tick(points[0], points[1], color)
+        tick(points[-1], points[-2], color)
+
+    x, y = np.asarray(local_xy(*report.get("input_center", center), *center))/NMI_KM
+    distance = np.hypot(x, y)
+    if np.isfinite(distance) and distance >= 2.-1e-10:
+        for d in np.arange(0, min(640, distance*scale), 9):
+            draw.line([point(x*f/distance/scale, y*f/distance/scale)
+                       for f in (d, min(d+5, distance*scale))], (175, 248, 255, 190))
+        cross(draw, *point(x, y), guess=True)
+
+    r = report.get("ruler", {})
+    mint, amber = (54, 255, 209, 220), (255, 193, 45, 230)
+    if "phase_deg" in r:
+        fx, fy = r["focus_offset_nmi"]
+        sign = 1 if r["rotation"] == "CCW" else -1
+        theta = SPIRAL_STEP*np.arange(r["start_idx"], r["end_idx"]+1)
+        radius = r["outer_nmi"]*np.exp(-SPIRAL_PITCH*theta)
+        angle = theta+np.deg2rad(r["phase_deg"])
+        arc = list(zip(*point(fx+radius*np.cos(angle), fy+sign*radius*np.sin(angle))))
+        measured(arc, mint)
+        if "cold_start_idx" in r:
+            stroke(arc[r["cold_start_idx"]-r["start_idx"]:r["cold_end_idx"]-r["start_idx"]+1], amber, 4)
+        u, v = point(fx, fy)
+        draw.ellipse((u-4, v-4, u+4, v+4), mint, "#112636")
+    elif "dx_nmi" in r:
+        measured([(450, 450), point(r["dx_nmi"], r["dy_nmi"])], amber)
+    elif "inner_nmi" in r:
+        wall = [radial(i*5, radius) for i, radius in enumerate(r["inner_nmi"])]
+        stroke(wall+wall[:1], mint, 1)
+        angle, a, b = r["chord_deg_nmi"]
+        measured([radial(angle, a), radial(angle, b)], amber)
+    if "bf" in r and report.get("BF", report.get("auto_bf", 0)) > 0:
+        bf = r["bf"]
+        for start in range(bf["start_deg"], bf["end_deg"], 6):
+            stroke([radial(i, bf["radius_nmi"]) for i in range(start, min(start+3, bf["end_deg"])+1)],
+                   (120, 216, 255, 195))
+
+
+PANEL_KEYS = {"ascat_llcc": "ascat_fix", "mw_archer": "mw_fix", "vis_cloud_motion": "vis_fix"}
+PCT_K = [100, 150, 180, 200, 220, 240, 260, 280, 300]
+PCT_RGB = [(255, 255, 255), (238, 88, 255), (208, 12, 58), (255, 98, 28), (255, 232, 65),
+           (34, 218, 144), (42, 183, 255), (43, 68, 166), (12, 20, 57)]
+
+
+def pct_image(values):
+    channels = [np.interp(values, PCT_K, c) for c in zip(*PCT_RGB)]
+    rgb = np.stack(channels, axis=-1)
+    rgb[~np.isfinite(values)] = (17, 38, 54)
+    return Image.fromarray(rgb.astype("uint8"))
+
+
+def draw_panel(image, label, report, panel):
+    source = report["center_source"]
+    info = report[PANEL_KEYS[source]]
+    vis = source == "vis_cloud_motion"
+    wind = source == "ascat_llcc"
+    side = 800
+    radius = len(panel["field"])*VIS_STEP/2 if vis else 220 if wind else 160
+
+    def pixel(x, y):
+        return 400+400*x/radius, 400-400*y/radius
+
+    def locate(center):
+        return pixel(*local_xy(*center, *panel["origin"]))
+
+    draw = ImageDraw.Draw(image)
+    draw.line((1260, 28, 1260, 1136), "#345265", 2)
+    if wind:
+        title = f"ASCAT   /   {info['platform']}    10 m 海面风"
+        tile = Image.new("RGB", (side, side), "#0a1a29")
+        colors = ["#94b8e3", "#42dcff", "#60efa7", "#ffdf61", "#ff904c", "#ff577b"]
+        for i, color in enumerate(colors):
+            label(1290+i*114, 941, f"≥ {10*i}", 19, color, True)
+        label(1980, 941, "kt", 19)
+        detail = f"最大风速 {info['max_wind_kt']:.1f} kt     × 剔除点     粉圈 降雨点"
+    elif vis:
+        day = info["mode"] == "day_b04"
+        title = "低云导风   /   " + ("昼间 B04 反照率" if day else "夜间 B07 − B13 温差")
+        field = panel["field"]
+        gray = field*255 if day else (field+8)*255/12
+        rgb = np.repeat(np.clip(gray, 0, 255)[..., None], 3, axis=2)
+        if not day:
+            mask = panel["mask"]
+            rgb[mask] = rgb[mask]*.35 + np.array([6, 31, 74])*.65
+        rgb[~np.isfinite(field)] = (17, 38, 54)
+        tile = Image.fromarray(rgb.astype("uint8")).resize((side, side))
+        label(1290, 941, "黑 → 白    " + ("0 – 100 %" if day else "−8 – +4 K    深蓝 遮蔽区"), 19)
+        detail = f"{info['mode']}      有效矢量 {info['n_vectors']}      箭长对应 10 分钟位移"
+    else:
+        title = f"{info['sensor']}   /   89/91 GHz PCT (K)"
+        tile = pct_image(panel["pct"]).resize((side, side), Image.Resampling.NEAREST)
+        image.paste(pct_image(np.linspace(100, 300, 761)[None, :]).resize((761, 14)), (1300, 912))
+        for k in PCT_K:
+            label(1284+(k-100)*3.8, 947, str(k), 16)
+        detail = "ring   " + ("检出" if info["ring_detected"] else "未检出")
+    label(1280, 44, title, 30, "#64e4cd", True, 810)
+    overlay = ImageDraw.Draw(tile, "RGBA")
+    for km in range(-200, 201, 50):
+        p, _ = pixel(km, 0)
+        if 0 < p < side:
+            overlay.line((p, 0, p, side), (113, 181, 212, 65))
+            overlay.line((0, p, side, p), (113, 181, 212, 65))
+            label(1280+p, 899, str(km), 14, "#bbced7")
+    if wind:
+        for x, y, u, v, weight, lat in zip(*panel["vectors"]):
+            px, py = pixel(x, y)
+            if not weight:
+                overlay.line((px-4, py-4, px+4, py+4), "#938aa5", 2)
+                overlay.line((px+4, py-4, px-4, py+4), "#938aa5", 2)
+                continue
+            if weight < 1:
+                overlay.ellipse((px-5, py-5, px+5, py+5), outline="#ff86ed", width=2)
+            color = colors[min(5, int(np.hypot(u, v)*.36/NMI_KM))]
+            ascat_nrt.barb(overlay, px, py, u, v, lat >= 0, color)
+    elif vis:
+        for x, y, u, v in zip(*panel["vectors"]):
+            a = pixel(x, y)
+            b = pixel(x+.6*u, y+.6*v)
+            dx, dy = np.subtract(b, a)*.35
+            for color, width in (("#092739", 4), ("#69ffda", 2)):
+                overlay.line([a, b], color, width)
+                overlay.line([(b[0]-dx-dy*.6, b[1]-dy+dx*.6), b,
+                              (b[0]-dx+dy*.6, b[1]-dy-dx*.6)], color, width)
+    def mark(center, guess=False):
+        x, y = locate(center)
+        extent = max(abs(x-400), abs(y-400))
+        if extent <= 400:
+            cross(overlay, x, y, guess)
+            return
+        # Long advection can carry the fix beyond the fixed observation window.
+        x, y = 400+(x-400)*340/extent, 400+(y-400)*340/extent
+        overlay.text((x, y), "初猜在图外" if guess else "中心在图外", font=font(16),
+                     anchor="mm", fill="#b4fcff" if guess else "#ff7042",
+                     stroke_width=2, stroke_fill="#112636")
+
+    mark(report["input_center"], guess=True)
+    if vis:
+        when = rules.instant(report["utc"])-timedelta(minutes=10)
+        timing = f"中间帧  {when:%Y-%m-%d %H:%M} UTC"
+        legend = "+ 初猜     橙色准星 拟合中心"
+    else:
+        x, y = locate(info["raw_center"])
+        overlay.ellipse((x-12, y-12, x+12, y+12), outline="#ffe463", width=3)
+        timing = f"过境  {display_time(info['overpass_utc'])}     Δt {info['dt_hours']:+.2f} h"
+        legend = "+ 初猜     O 过境中心     橙色准星 平流后中心"
+    mark(info.get("advected_center", info["raw_center"]))
+    image.paste(tile, (1280, 85))
+    label(1280, 988, f"±{radius:g} km     网格 50 km      {legend}", 19, "#bbced7", width=800)
+    draw.rounded_rectangle((1275, 1028, 2105, 1136), 14, fill="#203d50")
+    label(1295, 1061, timing, 22, "#64e4cd", True, 790)
+    label(1295, 1105, f"{detail}      score {info['score']:.3f} / {info['confidence']}", 20, width=790)
+
+
 def render(path, t, center, step, report):
     ink, pale, accent = "#112636", "#bbced7", "#64e4cd"
-    image = Image.new("RGB", (1280, 1150), ink)
+    panel = report.pop("_panel", None)
+    dual = panel and report["center_source"] in PANEL_KEYS
+    image = Image.new("RGB", (2140 if dual else 1280, 1150), ink)
     draw = ImageDraw.Draw(image)
 
     def label(x, y, text, size=22, color="white", bold=False, width=1180):
@@ -654,8 +934,8 @@ def render(path, t, center, step, report):
                 if 26 < u_bottom < side-26:
                     draw.line((60+u_bottom, 85+side, 60+u_bottom, 91+side), pale)
                     draw.text((60+u_bottom, 96+side), text, font=font(16), fill=pale, anchor="mt")
-    for dx, dy in [(1,0), (-1,0), (0,1), (0,-1)]:
-        overlay.line((450+dx*9, 450+dy*9, 450+dx*19, 450+dy*19), "#ff7042", 3)
+    draw_ruler(overlay, report, center, scale)
+    cross(overlay, 450, 450)
     end = 20+30*scale
     overlay.rectangle((10, 835, end+15, 892), (8, 25, 38, 210))
     overlay.text((20, 841), "30 nmi", font=font(17), fill="white")
@@ -682,6 +962,7 @@ def render(path, t, center, step, report):
                  f"FT {r['FT']:.1f}      CI {r['CI']:.1f}")
         trend = ("自动 " if r.get("trend_source") == "auto" else "") + r["trend"]
         line2 = (f"1min  {r['wind_1min_kt']} kt        JMA 10min  {r['wind_jma_10min_kt']} kt"
+                 f"        Koba {r['mslp_koba_hpa']} hPa"
                  f"        趋势 {trend}  /  {r['rate']}        CI  /  {r['ci_rule']}")
     elif r["pattern"] == "eye":
         line1 = (f"眼型    {r['E_level']} 最窄 {r['widths_nmi'][r['E_level']]:.1f} nmi"
@@ -706,6 +987,8 @@ def render(path, t, center, step, report):
         line2 = r["prerequisite"] + "    " + bf
     label(60, 1061, line1, 25, accent, True)
     label(60, 1105, line2, 21, pale)
+    if dual:
+        draw_panel(image, label, report, panel)
     path.parent.mkdir(exist_ok=True, parents=True)
     image.save(path)
 
@@ -792,7 +1075,7 @@ def advect_fix(fix, now, rows, motion=None):
     return result
 
 
-def microwave_fix(args, utc):
+def microwave_fix(args, utc, panel=None):
     now = rules.instant(utc)
     rows = fix_history(args)
     motion = estimate_motion(rows, now, args.center)
@@ -831,7 +1114,20 @@ def microwave_fix(args, utc):
         sys.path.remove(path)
     if fix.confidence == "low":
         return dict(used=False, reason="low_confidence")
-    return advect_fix(fix, now, rows, motion)
+    result = advect_fix(fix, now, rows, motion)
+    if hasattr(fix, "score"):
+        result["score"] = float(fix.score)
+    if panel is not None and hasattr(orbit.scene, "horns"):
+        # Same support mask and PCT smoothing as the fix. Grid rows increase northward.
+        try:
+            half = round(160/mw_center.STEP)
+            fields, _ = mw_center._fields(orbit.scene, fix.center, half)
+        except (AttributeError, KeyError, ValueError, IndexError):
+            # Missing optional display data must not discard an accepted fix.
+            return result
+        if fields is not None and np.isfinite(fields[0]).any():
+            panel.update(origin=fix.center, pct=fields[0, ::-1].astype("float32"))
+    return result
 
 
 VIS_STEP = 1.6  # km
@@ -951,7 +1247,7 @@ def cloud_vectors(images, day):
     return np.array([x, y, (u+a)/2, (v+b)/2, weight])[:, good]
 
 
-def cloud_frames(args, utc, frames, day):
+def cloud_frames(args, utc, frames, day, panel=None):
     # 108 samples on either side, including a half-window beyond the fit disk.
     coords = grid(args.center, 108*VIS_STEP/NMI_KM, VIS_STEP/NMI_KM)
     segments = hsd.required_segments(*coords)
@@ -975,10 +1271,14 @@ def cloud_frames(args, utc, frames, day):
         dt = rules.instant(utc)-timedelta(minutes=minutes)
         ir = read_band(dt, 13) if minutes else hsd.sample(frames, *coords)
         signal = read_band(dt, 4 if day else 7)
+        if minutes == 10 and panel is not None:
+            panel.update(origin=args.center, field=(signal if day else signal-ir).astype("float32"))
         if day:
             angle = solar_zenith(dt.isoformat(), *args.center)
             signal = signal / max(np.cos(np.radians(angle)), .15)
         images.append(low_cloud(signal, ir, day))
+        if minutes == 10 and panel is not None and not day:
+            panel["mask"] = ~np.isfinite(images[-1])
     return images
 
 
@@ -1003,7 +1303,7 @@ def prior_ft(args, now, rows):
     return None
 
 
-def ascat_fix(args, utc, rows=None):
+def ascat_fix(args, utc, rows=None, panel=None):
     now = rules.instant(utc)
     if rows is None:
         rows = fix_history(args)
@@ -1034,10 +1334,16 @@ def ascat_fix(args, utc, rows=None):
     result = advect_fix(fix, now, rows, motion)
     result.pop("ring_detected")
     result.update(summary)
+    if panel is not None and "vectors" in scene:
+        x, y, *_ = scene["vectors"]
+        keep = (abs(x) <= 220) & (abs(y) <= 220)
+        if keep.any():
+            panel.update(origin=scene.get("origin", args.center),
+                         vectors=tuple(v[keep] for v in scene["vectors"]))
     return result
 
 
-def vis_fix(args, utc, frames):
+def vis_fix(args, utc, frames, panel=None):
     now = rules.instant(utc)
     angles = [solar_zenith((now-timedelta(minutes=m)).isoformat(), *args.center)
               for m in (20, 10, 0)]
@@ -1046,7 +1352,7 @@ def vis_fix(args, utc, frames):
     if not day and min(angles) < 93:
         return dict(used=False, reason="twilight")
     try:
-        images = cloud_frames(args, utc, frames, day)
+        images = cloud_frames(args, utc, frames, day, panel)
     except (ValueError, OSError, HTTPException, EOFError, struct.error):
         return dict(used=False, reason="unavailable")
     vectors = cloud_vectors(images, day)
@@ -1054,6 +1360,10 @@ def vis_fix(args, utc, frames):
     if fit.confidence == "low":
         return dict(used=False, reason="insufficient_vectors" if fit.n_vectors < 8 else "low_confidence")
     target = xy_to_latlon(*fit.center, *args.center)
+    if panel:
+        x, y = vectors[:2]
+        keep = np.hypot(x-fit.center[0], y-fit.center[1]) < 200
+        panel["vectors"] = tuple(v[keep] for v in vectors[:4])
     return dict(used=True, mode="day_b04" if day else "night_b07_b13",
                 solar_zenith_deg=zenith, raw_center=list(map(float, target)),
                 confidence=fit.confidence, score=fit.score, shift_km=fit.shift_km,
@@ -1074,7 +1384,7 @@ def classify(t, step, lat, pattern="auto", allow_embc=None, no_bf=False, detecte
     """Classify a centered field after eye search. None skips the history gate."""
     def with_band(result):
         if not no_bf and result["CF"] is not None and result["CF"] >= 4:
-            result["auto_bf"] = auto_bf(t, step)
+            result["auto_bf"] = auto_bf(t, step, result.setdefault("ruler", {}))
         return result
 
     if detected_eye is not None and (pattern == "eye" or
@@ -1262,18 +1572,19 @@ def measure(args, parser, interactive=False):
         if skipped:
             diagnostics[key] = dict(used=False, reason=skipped)
             continue
+        panel = None if getattr(args, "no_panel", False) else {}
         if key == "ascat_fix":
-            info = ascat_fix(args, utc, rows)
+            info = ascat_fix(args, utc, rows, panel)
             sensor = "ascat_llcc"
         elif key == "mw_fix":
-            info = microwave_fix(args, utc)
+            info = microwave_fix(args, utc, panel)
             sensor = "mw_archer"
         else:
             sensor = "vis_cloud_motion"
             if time.minute % 10 or time.second or time.microsecond:
                 info = dict(used=False, reason="unaligned_time")
             else:
-                info = vis_fix(args, utc, frames)
+                info = vis_fix(args, utc, frames, panel)
         diagnostics[key] = info
         if not info["used"]:
             continue
@@ -1288,6 +1599,8 @@ def measure(args, parser, interactive=False):
             info.update(used=False, reason="infrared_unavailable")
             continue
         source = sensor
+        if panel:
+            diagnostics["_panel"] = panel
         skipped = "microwave_fix" if key == "mw_fix" else key
 
     if not allow_eye or (check_eye and not auto and source == "initial_guess"):
@@ -1331,14 +1644,26 @@ def frame_inputs(report):
     if "cold_start_ok" in report:
         inputs["cold_start_ok"] = report["cold_start_ok"]
     if "auto_patterns" in report:
-        inputs["auto_patterns"] = report.pop("auto_patterns")
-    if "ascat_fix" in report:
-        inputs["ascat_fix"] = report["ascat_fix"]
-    if "mw_fix" in report:
-        inputs["mw_fix"] = report["mw_fix"]
-    if "vis_fix" in report:
-        inputs["vis_fix"] = report["vis_fix"]
+        inputs["auto_patterns"] = {
+            name: {k: v for k, v in candidate.items() if k != "ruler"}
+            for name, candidate in report["auto_patterns"].items()}
+    for key in ("ascat_fix", "mw_fix", "vis_fix", "input_center", *rules.GEOMETRY):
+        if key in report:
+            inputs[key] = report[key]
     return inputs
+
+
+def apply_row(report, row, storm):
+    # Replay may select a different geometry, including on a backfill.
+    candidates = report.pop("auto_patterns", {})
+    if candidates and report["pattern"] != row["pattern"]:
+        for candidate in candidates.values():
+            for key in candidate:
+                report.pop(key, None)
+        report.update(next(c for c in candidates.values() if c["pattern"] == row["pattern"]))
+    report.update(row, storm=storm)
+    if "structure" in row["inputs"]:
+        report["structure"] = row["inputs"]["structure"]
 
 
 def last_fix(rows, now):
@@ -1467,7 +1792,9 @@ def main():
     parser.add_argument("--center", nargs=2, type=float)
     parser.add_argument("--list-storms", action="store_true")
     parser.add_argument("--interactive")
+    parser.add_argument("--print-bulletin", action="store_true", help="向 stderr 输出 SATFIX 报文")
     parser.add_argument("--preview", action="store_true")
+    parser.add_argument("--no-panel", action="store_true", help="关闭物理定心证据副图")
     parser.add_argument("--storm")
     parser.add_argument("--catchup", action="store_true", help="自动回补缺失的 UTC 整 6 小时帧")
     parser.add_argument("--auto-fix", action="store_true", help="B13 四级动态定心")
@@ -1536,7 +1863,8 @@ def main():
     interactive = args.interactive is not None
     preview = args.preview
     if interactive:
-        options = interactive_args(args.interactive)
+        with redirect_stdout(sys.stderr):
+            options = interactive_args(args.interactive)
         if options is None:
             return
         if args.no_auto_fix:
@@ -1545,6 +1873,8 @@ def main():
             options = [option for option in options if option != "--auto-fix"]
             options.extend(flag for flag in ("--ascat-fix", "--mw-fix", "--vis-fix")
                            if getattr(args, flag[2:].replace("-", "_")))
+        if args.no_panel:
+            options.append("--no-panel")
         args = parse_args(options)
     if not args.center:
         parser.error("请指定 --center 纬度 经度")
@@ -1558,6 +1888,7 @@ def main():
     report, t = measure(args, parser, interactive)
     if report is None:
         return
+    panel = report.pop("_panel", None)
     if args.storm:
         inputs = {k: vars(args)[k] for k in ("trend", "rate", "bf", "pt", "manual_dt",
                   "unclear_dt", "ccc", "no_ccc", "allow_ri", "init", "ci_rule")}
@@ -1566,24 +1897,26 @@ def main():
 
         def draw_fill(row):
             frame, field = images[row["utc"]]
-            frame.update(row, storm=args.storm)
+            apply_row(frame, row, args.storm)
             render(Path(frame["png"]), field, frame["center"], .5, frame)
 
         row = rules.record(args.storm, inputs, seed=args.seed, dry_run=args.dry_run,
                            history_file=args.history_file, backfills=fills, on_backfill=draw_fill)
-        if "auto_patterns" in inputs and report["pattern"] != row["pattern"]:
-            for candidate in inputs["auto_patterns"].values():
-                for field in candidate:
-                    report.pop(field, None)
-            report.update(next(candidate for candidate in inputs["auto_patterns"].values()
-                               if candidate["pattern"] == row["pattern"]))
-        report.update(row, storm=args.storm)
-        if "structure" in row["inputs"]:
-            report["structure"] = row["inputs"]["structure"]
+        apply_row(report, row, args.storm)
         if args.catchup:
             report["backfilled"] = [rules.stamp(item["utc"]) for item in fills]
+    else:
+        report["bulletin"] = rules.format_bulletin(report)
     path = Path(report["png"])
-    render(path, t, report["center"], .5, report)
+    if panel and not args.no_panel:
+        report["_panel"] = panel
+    del panel
+    try:
+        render(path, t, report["center"], .5, report)
+    finally:
+        report.pop("_panel", None)
+    if interactive or args.print_bulletin:
+        print(report["bulletin"], file=sys.stderr)
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     if preview:
         subprocess.run(["/usr/bin/open", str(path)], check=True)

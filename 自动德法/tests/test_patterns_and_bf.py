@@ -35,6 +35,19 @@ def rainband(degrees, temp=-48., gap=20):
 
 
 class Patterns(unittest.TestCase):
+    def test_convex_back_and_missing_outer_flank(self):
+        y, x = Y[::2, ::2], X[::2, ::2]
+        for width in (20, 60):
+            edge = 40 + .004*y*y
+            bow = np.where((x > edge) & (x < edge+width), -65., 18.)
+            self.assertEqual(dt.classify(bow, 1, 15)["pattern"], "shear")
+        cropped = np.where(x > 85, -65., 18.)
+        self.assertIsNone(dt.curved_band(cropped, 1, 15)["CF"])
+        clipped = spiral(.65, temp=-72)
+        angle = (AZ-310) % 360
+        clipped[R > 115*np.exp(-np.tan(np.radians(10))*np.radians(angle))+6] = np.nan
+        self.assertIsNone(dt.curved_band(clipped, .5, 15)["CF"])
+
     def test_spirals_and_runtime(self):
         for lat in (15, -15):
             for wraps, temp, cf in ((.45, -55, 2.5), (.65, -55, 3.), (.90, -72, 4.)):
