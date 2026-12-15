@@ -1,5 +1,6 @@
 """Single-frame BD diagnostics. Arrays have north at the top and odd side length."""
 import argparse
+from collections import namedtuple
 from contextlib import redirect_stdout
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
@@ -110,9 +111,14 @@ def components(mask):
     return groups.values()
 
 
-def find_eye(t, step, search=45, core=75):
+def find_eye(t, step, search=45, core=75, *, all_candidates=False):
+    candidates = _eye_candidates(t, step, search, core)
+    return candidates if all_candidates else next(candidates, None)
+
+
+def _eye_candidates(t, step, search, core):
     mid = np.array(t.shape)//2
-    half = min(int(search/step), min(mid))
+    half = min(int((search+42)/step), min(mid))
     y, x = mid-half
     window = t[y:y+2*half+1, x:x+2*half+1]
     enclosed = None
@@ -126,7 +132,7 @@ def find_eye(t, step, search=45, core=75):
         if not warm.any() or warm.all():
             continue
         regions = [runs for runs in components(warm)
-                   if not any(row in (0, 2*half) or a == 0 or b == 2*half+1 for row, a, b in runs)]
+                   if not any(row in (0, len(window)-1) or a == 0 or b == window.shape[1] for row, a, b in runs)]
         if not regions:
             continue
         # A closed wall must separate its warm interior from the exterior.
@@ -159,7 +165,7 @@ def find_eye(t, step, search=45, core=75):
             peak = max(window[row, a:b].max() for row, a, b in runs)
             candidates.append((peak, len(dy), center))
         for _, _, center in sorted(candidates, reverse=True):
-            if center in checked:
+            if center in checked or np.max(np.abs(center-mid)) > search/step:
                 continue
             checked.add(center)
             if all(c == int(c) and core/step <= c < n-core/step for c, n in zip(center, t.shape)):
@@ -175,8 +181,7 @@ def find_eye(t, step, search=45, core=75):
             if not (cold[:-1] & cold[1:]).any(axis=1).all():
                 continue
             if closed_run(cold) is not None:
-                return center
-    return None
+                yield center
 
 
 def closed_run(mask, floor=None, *, with_inner=False):
@@ -270,45 +275,98 @@ def eye_number(widths):
     return None, None
 
 
+_WallRun = namedtuple("_WallRun", "start width chord lower_bound major")
+
+
+def _wall_geometry(inner, *, max_major=80):
+    major, minor = diameters(inner)
+    if minor < 4 or (max_major is not None and major > max_major) or minor/major < .45:
+        return None
+    # Measure regularity about the centroid, independent of the search origin.
+    xs, ys = inner*COS, inner*SIN
+    rc = np.hypot(xs-xs.mean(), ys-ys.mean())
+    mean = rc.mean()
+    cv = rc.std()/mean
+    spec = np.abs(np.fft.rfft(rc))/len(rc)
+    lobe = np.sqrt(2*np.sum(spec[3:]**2))/mean
+    if cv > .42 or (lobe > .20 and lobe > .85*cv):
+        return None
+    return major, minor, cv
+
+
 def eye(t, step, center=None, *, require_warm=False):
     if center is None:
         center = np.array(t.shape)//2
     polar, dr = rays(t, center, step, min(t.shape)*step/2)
-    widths = {}
-    lower_bounds = []
+    runs = {}
     boundaries = {}
-    chords = {}
     floor = None
     for level in EYE:
         cut = CUTS[LEVELS.index(level)]
         run = closed_run(polar < cut, floor, with_inner=True)
-        widths[level] = 0.
         if run is None:
             continue
         start, end, inner = run
         if inner is not None:
             floor = inner
-            boundaries[level] = inner*dr
+            boundaries[level] = inner
+        runs[level] = start, end
+    if not boundaries:
+        return None
+
+    # A small OW patch inside a failed convective wall cannot replace it.
+    convective = any(level != "OW" and (end-start).min()*dr >= EYE[level][0]
+                     for level, (start, end) in runs.items())
+    providers = {}
+    for level, (start, end) in runs.items():
+        shape = _wall_geometry(start*dr, max_major=None)
+        if shape is None:
+            continue
         width = end-start
         i = int(width.argmin())
-        chords[level] = [i, float(start[i]*dr), float(end[i]*dr)]
-        widths[level] = float(width.min()*dr)
-        if np.all(end[width == width.min()] == polar.shape[1]):
-            lower_bounds.append(level)
-    e_level, number = eye_number(widths)
-    if not boundaries or number is None:
+        chord = [i, float(start[i]*dr), float(end[i]*dr)]
+        lower = np.all(end[width == width[i]] == polar.shape[1])
+        providers[level] = _WallRun(start, float(width[i]*dr), chord, lower, shape[0])
+    if not providers:
         return None
-    extent = int(max(inner.max() for inner in boundaries.values())/step)+2
+
+    # Index all continuous 4 nmi warm gaps once for every wall/run pairing.
+    gap = int(np.ceil(4/dr))
+    warm = np.cumsum(polar > -30.5, axis=1, dtype=int)
+    warm = np.pad(warm, ((0, 0), (1, 0)))
+    # At each radial endpoint, store the latest start of a complete gap.
+    first = np.arange(warm.shape[1]-gap)
+    latest = np.full_like(warm, -1)
+    latest[:, gap:] = np.where(warm[:, gap:] - warm[:, :-gap] == gap, first, -1)
+    np.maximum.accumulate(latest, axis=1, out=latest)
+    bearings = np.arange(len(polar))
+    extent = int(max(inner.max() for inner in boundaries.values())*dr/step)+2
     box = tuple(slice(max(0, int(c)-extent), int(c)+extent+1) for c in center)
     y, x = np.ogrid[box]
     x, y = x-center[1], center[0]-y
     az = np.rint(np.degrees(np.arctan2(y, x))).astype(int) % 360
     radius = np.hypot(x, y)*step
     best = None
-    # Coldest first, so equal adjusted scores retain the colder ring.
-    for ring, inner in boundaries.items():
-        if ring == "OW" and e_level != "OW":
+    # Coldest first, so ties retain the colder ring.
+    for ring, boundary in boundaries.items():
+        inner = boundary*dr
+        shape = _wall_geometry(inner)
+        if shape is None:
             continue
+        major, minor, cv = shape
+        widths = dict.fromkeys(EYE, 0.)
+        for level, provider in providers.items():
+            if np.count_nonzero(latest[bearings, provider.start] >= boundary) >= 36:
+                continue
+            widths[level] = provider.width
+        e_level, number = eye_number(widths)
+        if number is None or (major > 56 and (number < 5 or minor/major < .60 or cv > .30)):
+            continue
+        # OW includes warm cavities in its thickness. Do not fall back to
+        # that thickness when the enclosing convective wall was rejected.
+        if (ring == "OW" and e_level != "OW") or (e_level == "OW" and convective):
+            continue
+        lower_bounds = [level for level in providers if widths[level] and providers[level].lower_bound]
         inside = t[box][radius < inner[az]]
         if not np.isfinite(inside).any():
             continue
@@ -319,9 +377,6 @@ def eye(t, step, center=None, *, require_warm=False):
         if 8-column >= len(EA[ring]):
             continue
         raw = EA[ring][8-column]
-        major, minor = diameters(inner)
-        if minor < 4:
-            continue
         if peak < -30.5:
             # A cloud-filled eye needs a substantial cold annulus on every bearing.
             outside = np.arange(polar.shape[1])*dr >= inner[:, None]
@@ -330,24 +385,11 @@ def eye(t, step, center=None, *, require_warm=False):
             near, far = np.percentile(edge, [10, 90])
             if minor < 8 or (edge-inner).min() < 15 or near < .5*far:
                 continue
-        # Measure wall regularity around the ring centroid so slightly off-center real eyes pass.
-        xs, ys = inner*COS, inner*SIN
-        rc = np.hypot(xs-xs.mean(), ys-ys.mean())
-        mean = rc.mean()
-        cv = rc.std()/mean
-        spec = np.abs(np.fft.rfft(rc))/len(rc)
-        lobe = np.sqrt(2*np.sum(spec[3:]**2))/mean
-        strong_wall = (ring in ("LG", "B", "W", "CMG") and number >= 5
-                       and minor/major >= .60 and cv <= .30)
-        if major > (80 if strong_wall else 56):
-            continue
-        if minor/major < .45 or cv > .42 or (lobe > .20 and lobe > .85*cv):
-            continue
         narrow = minor/major < 2/3
         adjusted = min(0, raw) if major > 45 or narrow else raw
         if narrow and number > 4.5 and adjusted >= 0:
             adjusted -= .5
-        if best is None or adjusted > best["EA"]:
+        if best is None or (number+adjusted, adjusted) > (best["CF"], best["EA"]):
             best = dict(pattern="eye", E_level=e_level, E=number, widths_nmi=widths,
                         width_lower_bounds=lower_bounds,
                         ring=ring, eye_c=peak, eye_level=LEVELS[column], raw_EA=raw,
@@ -355,8 +397,8 @@ def eye(t, step, center=None, *, require_warm=False):
                         cold_start_ok=number >= 5 and major <= 45 and not narrow,
                         EA=adjusted, CF=number+adjusted)
     if best:
-        best["ruler"] = dict(inner_nmi=boundaries[best["ring"]][::5].tolist(),
-                             chord_deg_nmi=chords[e_level])
+        best["ruler"] = dict(inner_nmi=(boundaries[best["ring"]][::5]*dr).tolist(),
+                             chord_deg_nmi=providers[best["E_level"]].chord)
     return best
 
 
@@ -1503,8 +1545,10 @@ def measure(args, parser, interactive=False):
         parser.error("--mw-fix 仅支持 B13")
 
     def try_eye(field, origin, search, circular=False):
-        point = find_eye(field, step, search)
-        if point is not None:
+        points = find_eye(field, step, search, all_candidates=True)
+        if isinstance(points, tuple):
+            points = (points,)
+        for point in points or ():
             dy, dx = (point-np.array(field.shape)//2)*step*NMI_KM
             if not circular or np.hypot(dx, dy) <= search*NMI_KM:
                 candidate = xy_to_latlon(dx, -dy, *origin)

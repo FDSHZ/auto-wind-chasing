@@ -1,6 +1,8 @@
+import argparse
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -100,6 +102,41 @@ class TestDT(unittest.TestCase):
         np.testing.assert_allclose(d.find_eye(t, .5), (148, 182), atol=.1)
         t[147:150, 182:] = 30
         self.assertIsNone(d.find_eye(t, .5))
+
+    def test_offset_stadium_and_candidate_retry(self):
+        def field(offset):
+            t = np.where(np.hypot(X+offset-28, Y) < 30, 12., -72.)
+            t[(X+offset == -36) & (abs(Y) < 2)] = 20.
+            return t
+
+        stadium = np.where(np.hypot(X-28, Y) < 30, 12., -72.)
+        np.testing.assert_allclose(d.find_eye(stadium, .5), (160, 216))
+        self.assertIsNone(d.find_eye(stadium, .5, search=27))
+        np.testing.assert_allclose(d.find_eye(field(0), .5), (160, 88))
+        args = argparse.Namespace(center=[15., 140.], local=["B13"], utc="latest",
+                                  pattern="eye", no_auto_eye=False, search=45,
+                                  storm=None, output=None, no_bf=True)
+        with patch.object(d.hsd, "read_hsd", return_value=({"band_num": 13}, None)), \
+             patch.object(d, "grid", return_value=(None, None)), \
+             patch.object(d.hsd, "sample", side_effect=[field(0), field(-36), field(28)]):
+            report, _ = d.measure(args, argparse.ArgumentParser())
+        self.assertEqual(report["center_source"], "ir_eye")
+        np.testing.assert_allclose(report["center"], d.xy_to_latlon(28*d.NMI_KM, 0, *args.center))
+        self.assertAlmostEqual(report["major_nmi"], 60, delta=1)
+
+    def test_split_warm_cavity(self):
+        # A thin DG strip closes the eastern pocket. The broad LG belt
+        # starts 45 nmi to the west and surrounds a highly elongated cavity.
+        cavity = ((X+17)/28)**2 + (Y/12)**2 < 1
+        t = np.where(cavity, 0., -58.)
+        t[cavity & (abs(X+9) < 1.5)] = -36.
+        self.assertIsNone(d.eye(t, .5))
+
+        # A valid elliptical LG wall cannot supply E to a detached thin DG ring.
+        t = np.select([R < 6, R < 8, (X/22)**2+(Y/12)**2 < 1], [15., -36., 0.], -58.)
+        result = d.eye(t, .5)
+        self.assertEqual((result["ring"], result["E_level"]), ("LG", "LG"))
+        self.assertAlmostEqual(result["ruler"]["chord_deg_nmi"][1], 22, delta=1)
 
     def test_branches_and_gaps(self):
         mask = np.zeros((360, 40), bool)
