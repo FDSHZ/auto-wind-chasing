@@ -44,6 +44,11 @@ def expand_seed(values):
     return values
 
 
+def seed_history(now, expanded):
+    return [dict(utc=stamp((now - hours * HOUR).isoformat()), FT=ft, seeded=True)
+            for hours, ft in zip((24, 18, 12, 6), expanded)]
+
+
 def validate_seed(storm, init, seed):
     if seed is None:
         return None
@@ -247,6 +252,24 @@ def analyze(history, data):
             features = row.get("inputs", {}).get("structure") or row.get("structure")
             if features and not row.get("seeded"):
                 frames.append(((now-instant(row["utc"]))/HOUR, features, row))
+    pattern_triggers = []
+    ccc = bool(data.get("ccc"))
+    ccc_source = "manual" if ccc or data.get("no_ccc") else None
+    if ccc_source is None and current and auto_ccc(current, frames):
+        ccc = True
+        ccc_source = "auto"
+        pattern_triggers.append("自动识别 CCC")
+    cf = data.get("CF")
+    dt = data.get("manual_dt")
+    if data.get("pattern") == "embc" and dt is None and not ccc:
+        if not embc_allowed(history, now, pattern_triggers):
+            cf = None
+            pattern_triggers.append("EMBC 未启用：12h 前 FT 未达 3.5")
+        if current:
+            # Keep the measured CF for replay, but compare only the effective CF.
+            current = pattern_features(current, dict(data, CF=cf))
+            data = dict(data, structure=current)
+
     trend = data.get("trend")
     trend_source = "manual"
     if trend is None:
@@ -268,18 +291,7 @@ def analyze(history, data):
         met = prev["FT"]
         triggers.append("缺少 24h 记录，MET 暂取前次 FT")
 
-    ccc = bool(data.get("ccc"))
-    ccc_source = "manual" if ccc or data.get("no_ccc") else None
-    if ccc_source is None and current and auto_ccc(current, frames):
-        ccc = True
-        ccc_source = "auto"
-        triggers.append("自动识别 CCC")
-    cf = data.get("CF")
-    dt = data.get("manual_dt")
-    if data.get("pattern") == "embc" and dt is None and not ccc:
-        if not embc_allowed(history, now, triggers):
-            cf = None
-            triggers.append("EMBC 未启用：12h 前 FT 未达 3.5")
+    triggers.extend(pattern_triggers)
     bf = data.get("bf") or 0.
     if bf not in (0., .5, 1.):
         raise ValueError("BF 仅支持 0.5 或 1.0")
@@ -512,9 +524,7 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
     if cold_start:
         seed = bdo_seed(data)
     if seed is not None:
-        now = instant(key)
-        rows = [dict(utc=stamp((now - hours * HOUR).isoformat()), FT=ft, seeded=True)
-                for hours, ft in zip((24, 18, 12, 6), seed)]
+        rows = seed_history(instant(key), seed)
     for row in rows:
         row["FT"] = grade(row["FT"])
         if "CI" in row:

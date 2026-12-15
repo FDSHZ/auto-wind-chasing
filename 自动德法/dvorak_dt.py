@@ -307,6 +307,8 @@ def eye(t, step, center=None, *, require_warm=False):
     best = None
     # Coldest first, so equal adjusted scores retain the colder ring.
     for ring, inner in boundaries.items():
+        if ring == "OW" and e_level != "OW":
+            continue
         inside = t[box][radius < inner[az]]
         if not np.isfinite(inside).any():
             continue
@@ -335,7 +337,11 @@ def eye(t, step, center=None, *, require_warm=False):
         cv = rc.std()/mean
         spec = np.abs(np.fft.rfft(rc))/len(rc)
         lobe = np.sqrt(2*np.sum(spec[3:]**2))/mean
-        if major > 56 or minor/major < .45 or cv > .42 or (lobe > .20 and lobe > .85*cv):
+        strong_wall = (ring in ("LG", "B", "W", "CMG") and number >= 5
+                       and minor/major >= .60 and cv <= .30)
+        if major > (80 if strong_wall else 56):
+            continue
+        if minor/major < .45 or cv > .42 or (lobe > .20 and lobe > .85*cv):
             continue
         narrow = minor/major < 2/3
         adjusted = min(0, raw) if major > 45 or narrow else raw
@@ -1525,17 +1531,22 @@ def measure(args, parser, interactive=False):
     rows = None
     allowed = None
     allow_eye = True
+    seed = getattr(args, "seed", None)
     if (args.pattern == "auto" and (args.storm or getattr(args, "history_file", None))
-            and getattr(args, "seed", None) is None):
+            and seed != []):
         allowed = False
         if utc != "LOCAL" and not getattr(args, "init", False):
             now = rules.instant(utc)
-            rows = fix_history(args)
-            history = sorted((r for r in rows if "FT" in r and rules.instant(r["utc"]) < now),
-                             key=lambda r: rules.instant(r["utc"]))
-            start = max((i for i, row in enumerate(history) if row.get("inputs", {}).get("init")), default=0)
-            allow_eye = rules.eye_allowed(history[start:], now)
-            allowed = rules.embc_allowed(history[start:], now)
+            if seed:
+                history = rules.seed_history(now, rules.expand_seed(seed))
+            else:
+                rows = fix_history(args)
+                history = sorted((r for r in rows if "FT" in r and rules.instant(r["utc"]) < now),
+                                 key=lambda r: rules.instant(r["utc"]))
+                start = max((i for i, row in enumerate(history) if row.get("inputs", {}).get("init")), default=0)
+                history = history[start:]
+            allow_eye = rules.eye_allowed(history, now)
+            allowed = rules.embc_allowed(history, now)
         if getattr(args, "ccc", False):
             allowed = None
 

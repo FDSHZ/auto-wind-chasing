@@ -51,11 +51,22 @@ class TestDT(unittest.TestCase):
 
     def test_eye_geometry_and_start(self):
         gap = np.where(R < 15 + 5*np.cos(5*np.arctan2(Y, X)), 15., -72.)
-        for field in (gap, ellipse(30, 30), ellipse(20, 7)):
+        for field in (gap, ellipse(30, 30, wall=-45), ellipse(43, 43), ellipse(20, 7),
+                      ellipse(33, 18, wall=-72, outer=70)):
             self.assertIsNone(d.eye(field, .5))
         for field in (ellipse(24, 24), ellipse(18, 9), ellipse(10, 10, wall=-45)):
             self.assertFalse(d.eye(field, .5)["cold_start_ok"])
         self.assertTrue(d.eye(ellipse(10, 10, wall=-55), .5)["cold_start_ok"])
+
+    def test_stadium_eye_and_inner_low_cloud(self):
+        result = d.eye(ellipse(33, 31, wall=-72, outer=70), .5)
+        self.assertEqual((result["E_level"], result["ring"], result["EA"]), ("W", "W", 0))
+        self.assertGreater(result["major_nmi"], 56)
+        self.assertFalse(result["cold_start_ok"])
+        # The small warm patch closes at OW, but the W wall is over 80 nmi across.
+        field = ellipse(43, 43, temp=0, wall=-72, outer=78)
+        field[R < 10] = 15
+        self.assertIsNone(d.eye(field, .5))
 
     def test_cool_sea_and_ow_cover(self):
         sea = np.where(np.hypot(X-65, Y) < 35, -65., 5.)

@@ -316,6 +316,28 @@ class Catchup(unittest.TestCase):
             dt.main()
             return json.loads(out.getvalue())
 
+    def test_numeric_seed_fallback_and_next_trend(self):
+        self.mock(dt, "curved_band").return_value = dict(pattern="curved_band", CF=3.)
+        first = self.run_cli("--seed", "2.5", "3.0", "--no-bf", hour=0)
+        pool = first["inputs"]["auto_patterns"]
+        self.assertEqual(pool["embc"]["CF"], 4.5)
+        self.assertEqual(pool["fallback"]["CF"], 3.)
+        self.assertEqual((first["pattern"], first["CF"]), ("curved_band", 3.))
+        self.assertEqual(first["structure"]["raw_dt"], 3.)
+        second = self.run_cli("--no-bf", hour=6)
+        self.assertIn("自动趋势 S", second["triggers"])
+
+    def test_rejected_explicit_embc_and_next_trend(self):
+        self.mock(dt, "curved_band").return_value = dict(pattern="curved_band", CF=3.)
+        first = self.run_cli("--pattern", "embc", "--seed", "2.5", "3.0", "--no-bf", hour=0)
+        self.assertIsNone(first["CF"])
+        self.assertEqual(first["inputs"]["CF"], 4.5)
+        self.assertIsNone(first["inputs"]["structure"]["raw_dt"])
+        second = self.run_cli("--no-bf", hour=6)
+        self.assertIn("自动趋势 S", second["triggers"])
+        replay = r.analyze(rows((-12, 4)), first["inputs"])
+        self.assertEqual(replay["inputs"]["structure"]["raw_dt"], 4.5)
+
     def test_dateline_and_windows(self):
         lat, lon = dt.interpolate_center([10, 179], [10, -179], .5)
         self.assertGreater(lat, 10)
