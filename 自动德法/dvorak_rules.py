@@ -148,6 +148,82 @@ def embc_allowed(history, now, triggers=None):
     return prior is not None and prior["FT"] >= 3.5
 
 
+def pattern_features(features, selected):
+    cf = selected["CF"]
+    raw = None if cf is None else float(cf + selected.get("auto_bf", 0.))
+    return dict(features, pattern=selected["pattern"], raw_dt=raw,
+                has_eye=selected["pattern"] == "eye")
+
+
+def trend_baseline(frames):
+    # Frames are ordered from oldest to newest. Never substitute constrained FT.
+    for age, features, _ in frames:
+        if age == 24:
+            return features
+    for (a, left, _), (b, right, _) in zip(frames, frames[1:]):
+        if a > 24 > b and a-b <= 24:
+            f = (a-24)/(a-b)
+            return {k: left[k]*(1-f) + right[k]*f
+                    for k in ("raw_dt", "core_p10_c", "mg_frac", "symmetry")
+                    if left.get(k) is not None and right.get(k) is not None}
+    return next((s for age, s, _ in frames if 5.5 <= age <= 25.5), None)
+
+
+def auto_trend(current, frames):
+    base = trend_baseline(frames)
+    if not base:
+        return None
+
+    def change(old, key):
+        if current.get(key) is None or old.get(key) is None:
+            return 0.
+        return current[key] - old[key]
+
+    def clip(value):
+        return max(-1., min(1., value))
+
+    # Cap each supporting signal so a cold pulse alone cannot change trend.
+    net = change(base, "raw_dt")
+    score = (net - .35*clip(change(base, "core_p10_c")/10)
+             + .35*clip(change(base, "mg_frac")/.3)
+             + .2*clip(change(base, "symmetry")/.3))
+    # Require independent confirmation of a recent reversal.
+    for age, old, _ in reversed(frames):
+        if not 5.5 <= age <= 12.5:
+            continue
+        delta = change(old, "raw_dt")
+        eye_change = int(current.get("has_eye", current.get("pattern") == "eye")) - int(
+            old.get("has_eye", old.get("pattern") == "eye"))
+        cooling = -change(old, "core_p10_c")
+        if abs(delta) >= .75 and (delta*eye_change > 0 or
+                                  cooling*math.copysign(1, delta) >= 6):
+            # A reversal that only undoes an earlier move is a pause on
+            # the daily scale. Avoid extrapolating it for a full day.
+            if net*delta <= 0:
+                return "S"
+            return "D" if delta > 0 else "W"
+    return "D" if score >= .65 else "W" if score <= -.65 else "S"
+
+
+def auto_ccc(current, frames):
+    radius = current.get("cdo_radius_nmi", 0)
+    if (current.get("pattern") == "eye" or current.get("has_eye")
+            or current.get("auto_bf") != 0 or current.get("wraps", 0) >= .5
+            or radius < 65 or current.get("cdo_ratio", 0) < .8
+            or current.get("symmetry", 0) < .85 or current.get("mg_frac", 0) < .95
+            or current.get("cdo_flatness") is None or current["cdo_flatness"] > 5):
+        return False
+    for age, old, row in reversed(frames):
+        if 3 <= age <= 18:
+            prior = old.get("cdo_radius_nmi")
+            distinct = (old.get("has_eye") or old.get("pattern") == "eye"
+                        or old.get("wraps", 0) >= .5 or old.get("auto_bf", 0) > 0)
+            buried = distinct and (prior is None or radius >= prior+10)
+            expanded = prior is not None and radius >= max(prior+25, prior*1.5)
+            return bool(row.get("ccc") or buried or expanded)
+    return False
+
+
 def analyze(history, data):
     now = instant(data["utc"])
     if data.get("init"):
@@ -157,7 +233,23 @@ def analyze(history, data):
     old = reference(history, now, 24, triggers)
     age = (now - instant(history[0]["utc"])) / HOUR if history else 0
     first_day = not prev or (age <= 24 and history[0]["FT"] <= 1.5)
-    trend = data.get("trend") or ("D" if first_day else "S")
+    current = data.get("structure")
+    frames = []
+    if current:
+        for row in history:
+            features = row.get("inputs", {}).get("structure") or row.get("structure")
+            if features and not row.get("seeded"):
+                frames.append(((now-instant(row["utc"]))/HOUR, features, row))
+    trend = data.get("trend")
+    trend_source = "manual"
+    if trend is None:
+        trend = auto_trend(current, frames)
+        if trend:
+            trend_source = "auto"
+            triggers.append("自动趋势 " + trend)
+        else:
+            trend_source = "default"
+            trend = "D" if first_day else "S"
     rate = data.get("rate") or rate_for(history, trend)
     if not prev:
         met = 1.
@@ -170,6 +262,11 @@ def analyze(history, data):
         triggers.append("缺少 24h 记录，MET 暂取前次 FT")
 
     ccc = bool(data.get("ccc"))
+    ccc_source = "manual" if ccc or data.get("no_ccc") else None
+    if ccc_source is None and current and auto_ccc(current, frames):
+        ccc = True
+        ccc_source = "auto"
+        triggers.append("自动识别 CCC")
     cf = data.get("CF")
     dt = data.get("manual_dt")
     if data.get("pattern") == "embc" and dt is None and not ccc:
@@ -262,6 +359,7 @@ def analyze(history, data):
     ci = intensity(history, now, ft, rule)
     index = int(ci*2)-2
     return dict(utc=stamp(data["utc"]), center=data.get("center"), pattern=data.get("pattern"),
+                trend_source=trend_source, ccc_source=ccc_source,
                 CF=cf, BF=bf, DT=dt, dt_clear=clear, ccc=ccc, trend=trend, rate=rate,
                 MET=met, PT=pt, FT=ft, CI=ci, ci_rule=rule, wind_1min_kt=WIND[index],
                 wind_jma_10min_kt=JMA[index], triggers=triggers, inputs=data)
@@ -324,6 +422,8 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
                 inputs.pop("auto_bf", None)
                 selected = inputs["auto_patterns"][choice]
                 inputs.update({k: selected[k] for k in ("pattern", "CF", "auto_bf") if k in selected})
+                if "structure" in inputs:
+                    inputs["structure"] = pattern_features(inputs["structure"], selected)
             row = analyze(result[start:], inputs)
             if row["inputs"].get("backfilled"):
                 row["backfilled"] = True

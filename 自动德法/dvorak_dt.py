@@ -472,7 +472,8 @@ def curved_band(t, step, lat):
     dy = np.rint(sin*radius/step).astype(int)
     across_x, across_y = (np.rint(1.5*v/step).astype(int) for v in (cos, sin))
     inner_x, inner_y = (np.rint(.6*v).astype(int) for v in (dx, dy))
-    outer_x, outer_y = (np.rint(1.35*v).astype(int) for v in (dx, dy))
+    outer_scale = 1.35
+    outer_x, outer_y = (np.rint(outer_scale*v).astype(int) for v in (dx, dy))
     score = 0
     focus = (0, 0)
 
@@ -495,33 +496,44 @@ def curved_band(t, step, lat):
             starts = np.flatnonzero(np.r_[True, (np.diff(phase) != 0) | (np.diff(k) > 5)])
             ends = np.r_[starts[1:], len(k)]-1
             lengths = k[ends]-k[starts]+1
-            qualified = (lengths >= 24) & (lengths > score) & (ends-starts+1 >= .8*lengths)
+            qualified = (lengths >= 24) & (lengths*1.24 > score) & (ends-starts+1 >= .8*lengths)
             if not qualified.any():
                 continue
             # Count warm flanks on the actual cold samples, excluding bridged gaps.
-            def flank(fx, fy):
+            def flank(fx, fy, axis=None):
                 yy, xx = y0-sign*fy[phase, k], x0+fx[phase, k]
-                return np.add.reduceat(field[yy, xx] > -30.5, starts)
+                side = field[yy, xx]
+                warm = side > -30.5
+                if axis is not None:
+                    warm |= (axis <= -53.5) & (side >= axis+6)
+                return np.add.reduceat(warm, starts)
 
             qualified &= flank(inner_x, inner_y) >= .65*lengths
             if not qualified.any():
                 continue
-            qualified &= flank(outer_x, outer_y) >= .45*lengths
-            qualified &= np.add.reduceat(p[phase, k] <= -41.5, starts) >= .2*lengths
+            samples = p[phase, k]
+            qualified &= flank(outer_x, outer_y, samples) >= .45*lengths
+            qualified &= np.add.reduceat(samples <= -41.5, starts) >= .2*lengths
             if not qualified.any():
                 continue
-            idx = np.argmax(lengths*qualified)
+            # Favor B/W ridges over slightly longer paths through the anvil.
+            depth = np.searchsorted([41.5, 53.5, 63.5, 69.5], -samples, side="right")
+            weights = np.take([0, 3, 6, 15, 24], depth)
+            scores = lengths + .01*np.add.reduceat(weights, starts)
+            idx = np.argmax(scores*qualified)
+            if scores[idx] <= score:
+                continue
             a, b = starts[idx], ends[idx]
             axis = p[phase[a], k[a]:k[b]+1]
-            score, focus = int(lengths[idx]), (oy, ox)
-            wraps = score/120
+            score, focus = scores[idx], (oy, ox)
+            wraps = len(axis)/120
             edges = np.flatnonzero(np.diff(axis <= -69.5, prepend=False, append=False))
             cold = (edges[1::2]-edges[::2]).max(initial=0)
-            bonus = .5 if wraps >= .4 and cold >= .4*score else 0.
+            bonus = .5 if wraps >= .4 and cold >= .4*len(axis) else 0.
             best.update(wraps=wraps, cold_bonus=bonus, CF=min(5., band_number(wraps)+bonus),
                         focus_offset_nmi=[ox, -oy], rotation="CCW" if sign == 1 else "CW")
 
-    pad = int(np.ceil((1.35*outer+25)/step))-min(cy, cx)+2
+    pad = int(np.ceil((outer_scale*outer+25)/step))-min(cy, cx)+2
     pad = max(0, pad)
     field = np.pad(t.astype(np.float32, copy=False), pad, constant_values=np.nan)
     cy, cx = cy+pad, cx+pad
@@ -642,8 +654,9 @@ def render(path, t, center, step, report):
         kind = storm_kind(r)
         line1 = (f"{kind}      DT {dt}      MET {r['MET']:.1f}      "
                  f"FT {r['FT']:.1f}      CI {r['CI']:.1f}")
+        trend = ("自动 " if r.get("trend_source") == "auto" else "") + r["trend"]
         line2 = (f"1min  {r['wind_1min_kt']} kt        JMA 10min  {r['wind_jma_10min_kt']} kt"
-                 f"        趋势 {r['trend']}  /  {r['rate']}        CI  /  {r['ci_rule']}")
+                 f"        趋势 {trend}  /  {r['rate']}        CI  /  {r['ci_rule']}")
     elif r["pattern"] == "eye":
         line1 = (f"眼型    {r['E_level']} 最窄 {r['widths_nmi'][r['E_level']]:.1f} nmi"
                  f"     E# {r['E']:.1f}     EA {r['EA']:+.1f}     CF {r['CF']:.1f}    {bf}")
@@ -962,6 +975,30 @@ def classify(t, step, lat, pattern="auto", allow_embc=None, no_bf=False, detecte
     return result
 
 
+def structure(t, step, report):
+    """Area statistics in the core and contiguous LG extent along 360 rays."""
+    center = np.array(t.shape)//2
+    y, x = np.ogrid[:t.shape[0], :t.shape[1]]
+    core = t[(y-center[0])**2 + (x-center[1])**2 <= (60/step)**2]
+    core = core[np.isfinite(core)]
+    profiles, dr = rays(t, center, step, 150)
+    radius = np.logical_and.accumulate(profiles <= -53.5, axis=1).sum(axis=1)*dr
+    low, high = np.percentile(radius, [10, 90])
+    sectors = (profiles[:, :int(60/dr)] <= -41.5).reshape(12, -1).mean(axis=1)
+    features = dict(core_p10_c=float(np.percentile(core, 10)) if core.size else None,
+                    dg_frac=float(np.mean(core <= -30.5)) if core.size else 0.,
+                    mg_frac=float(np.mean(core <= -41.5)) if core.size else 0.,
+                    symmetry=float(1 - np.ptp(sectors)),
+                    cdo_radius_nmi=float(np.sqrt(np.mean(radius**2))),
+                    cdo_ratio=float(low/high) if high else 0.,
+                    cdo_flatness=float(np.std(core)) if core.size else None)
+    alternatives = report.get("auto_patterns", {})
+    embedded = alternatives.get("embc", report)
+    band = alternatives.get("fallback", report)
+    features.update(auto_bf=embedded.get("auto_bf", 0.), wraps=band.get("wraps", 0.))
+    return rules.pattern_features(features, report)
+
+
 def measure(args, parser, interactive=False):
     base = Path(__file__).resolve().parent
     center = args.center
@@ -1114,6 +1151,8 @@ def measure(args, parser, interactive=False):
             start = max((i for i, row in enumerate(history) if row.get("inputs", {}).get("init")), default=0)
             allowed = rules.embc_allowed(history[start:], now)
     report = classify(t, step, center[0], args.pattern, allowed, getattr(args, "no_bf", False), report)
+    if band == 13:
+        report["structure"] = structure(t, step, report)
     if not args.storm:
         report.pop("auto_patterns", None)
         if allowed and report["pattern"] == "embc":
@@ -1137,6 +1176,8 @@ def frame_inputs(report):
     inputs = dict(utc=report["utc"], center=list(map(float, report["center"])),
                   pattern=report["pattern"], CF=report["CF"],
                   center_source=report.get("center_source", "initial_guess"))
+    if "structure" in report:
+        inputs["structure"] = report["structure"]
     if "auto_bf" in report:
         inputs["auto_bf"] = report["auto_bf"]
     if "auto_patterns" in report:
@@ -1213,7 +1254,10 @@ def catchup(args, parser, current):
         else:
             print(f"警告：{slot.isoformat()} 及临近时次缺帧，跳过回补", file=sys.stderr)
             continue
-        fills.append(dict(frame_inputs(frame), trend=args.trend or anchor.get("trend"),
+        trend = args.trend
+        if trend is None and not anchor.get("inputs", {}).get("structure"):
+            trend = anchor.get("trend")
+        fills.append(dict(frame_inputs(frame), trend=trend,
                           ci_rule=args.ci_rule, rate=None))
         if not args.dry_run and not args.history_file:
             images[rules.stamp(frame["utc"])] = frame, field
@@ -1260,7 +1304,7 @@ def interactive_args(entry):
             anchor = last_fix(rows, now)
             if anchor and now - rules.instant(anchor["utc"]) > 7.5 * rules.HOUR:
                 prompt = "检测到距上次定位已超 6h，可选规则参数（加 --catchup 自动补齐中间整点，如 --catchup --trend D）："
-        args.extend(shlex.split(input(prompt[:-1] + "，默认自动定心，可加 --no-auto-fix 或指定 --ascat-fix、--mw-fix、--vis-fix：")))
+        args.extend(shlex.split(input(prompt[:-1] + "，趋势和 CCC 自动判断，可用 --trend、--ccc 或 --no-ccc 覆写，默认自动定心，可加 --no-auto-fix 或指定 --ascat-fix、--mw-fix、--vis-fix：")))
     if not any(flag in args for flag in ("--no-auto-fix", "--ascat-fix", "--mw-fix", "--vis-fix")):
         args.append("--auto-fix")
     return args
@@ -1293,7 +1337,10 @@ def main():
     parser.add_argument("--manual-dt", type=rules.grade)
     parser.add_argument("--ci-rule", choices=["beven", "1984"], default="beven")
     parser.add_argument("--history-file", type=Path)
-    for name in ("ccc", "unclear-dt", "allow-ri", "init", "dry-run"):
+    ccc = parser.add_mutually_exclusive_group()
+    ccc.add_argument("--ccc", action="store_true", help="强制进入 CCC")
+    ccc.add_argument("--no-ccc", action="store_true", help="禁止本帧自动进入 CCC")
+    for name in ("unclear-dt", "allow-ri", "init", "dry-run"):
         parser.add_argument("--" + name, action="store_true")
     parser.add_argument("--band", type=int, choices=range(7, 17), default=13)
     parser.add_argument("--local", "--files", type=Path, nargs="+")
@@ -1363,7 +1410,7 @@ def main():
         return
     if args.storm:
         inputs = {k: vars(args)[k] for k in ("trend", "rate", "bf", "pt", "manual_dt",
-                  "unclear_dt", "ccc", "allow_ri", "init", "ci_rule")}
+                  "unclear_dt", "ccc", "no_ccc", "allow_ri", "init", "ci_rule")}
         inputs.update(frame_inputs(report))
         fills, images = catchup(args, parser, report) if args.catchup else ([], {})
 
@@ -1380,6 +1427,8 @@ def main():
                     report.pop(field, None)
             report.update(inputs["auto_patterns"]["embc" if row["pattern"] == "embc" else "fallback"])
         report.update(row, storm=args.storm)
+        if "structure" in row["inputs"]:
+            report["structure"] = row["inputs"]["structure"]
         if args.catchup:
             report["backfilled"] = [rules.stamp(item["utc"]) for item in fills]
     path = Path(report["png"])

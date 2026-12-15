@@ -1,0 +1,138 @@
+from datetime import datetime, timedelta
+from io import StringIO
+import json
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dvorak_dt as dt
+import dvorak_rules as rules
+
+
+def at(hour):
+    return (datetime(2024, 9, 13) + timedelta(hours=hour)).isoformat() + "Z"
+
+
+def frame(hour, raw, temp, pattern="shear", **features):
+    return dict(utc=at(hour), center=[15, 120], pattern=pattern, CF=raw,
+                structure=dict(pattern=pattern, raw_dt=raw, core_p10_c=temp, **features))
+
+
+def row(data):
+    return dict(utc=data["utc"], FT=data["CF"], inputs=data)
+
+
+class Structure(unittest.TestCase):
+    def test_wide_anvil_and_shear(self):
+        y, x = np.mgrid[180:-180.5:-.5, -180:180.5:.5]
+        angle = (np.arctan2(y, x)-np.radians(310)) % (2*np.pi)
+        axis = 105*np.exp(-np.tan(np.radians(10))*angle)
+        r = np.hypot(x, y)
+        anvil = (angle < 1.5*np.pi) & (r >= axis-6) & (r < 1.65*axis)
+        t = np.where(anvil, np.where(abs(r-axis) <= 6, -73., -55.), 15.)
+        band = dt.classify(t, .5, 15)
+        self.assertEqual((band["pattern"], band["cold_bonus"]), ("curved_band", .5))
+        self.assertAlmostEqual(band["wraps"], .75, delta=.05)
+        shield = np.where(x > 18 + .002*y*y, np.maximum(-75., -42.-x/2), 15.)
+        self.assertEqual(dt.classify(shield, .5, 15)["pattern"], "shear")
+
+    def test_trends_and_lag(self):
+        history = [row(frame(0, 4, -55))]
+        for hour, raw, temp in [(6, 5, -65), (12, 6, -72)]:
+            result = rules.analyze(history, frame(hour, raw, temp, "eye"))
+            self.assertEqual((result["trend"], result["trend_source"]), ("D", "auto"))
+            self.assertIn("自动趋势 D", result["triggers"])
+            history.append(result)
+        pause = rules.analyze(history, frame(18, 4, -50))
+        self.assertEqual(pause["trend"], "S")
+        collapse = rules.analyze(history[1:], frame(18, 4, -50))
+        self.assertEqual(collapse["trend"], "W")
+        self.assertGreater(collapse["CI"], collapse["FT"])
+        steady = rules.analyze(history[:1], frame(24, 4, -65))
+        self.assertIn("自动趋势 S", steady["triggers"])
+
+    def test_reversals_and_interpolation(self):
+        for early, peak, now in [(4, 6, 4.5), (6, 4, 5.5)]:
+            history = [row(frame(0, early, -60)), row(frame(12, peak, -12*peak))]
+            self.assertEqual(rules.analyze(history, frame(24, now, -60))["trend"], "S")
+        history = [row(frame(0, 3, -60)), row(frame(12, 5, -60))]
+        self.assertEqual(rules.analyze(history, frame(30, 4, -60))["trend"], "S")
+
+    def test_no_ft_comparison(self):
+        for ft, expected in [(1, "D"), (4.5, "S")]:
+            history = [dict(utc=at(0), FT=ft)]
+            result = rules.analyze(history, frame(6, 6, -75))
+            self.assertEqual((result["trend"], result["trend_source"]), (expected, "default"))
+        history = [row(frame(0, 6, -75))]
+        self.assertEqual(rules.analyze(history, dict(utc=at(6), CF=3))["trend_source"], "default")
+
+    def test_measured_catchup(self):
+        anchor = dict(row(frame(0, 4, -55)), center=[15, 120], trend="W")
+        args = SimpleNamespace(storm="X", history_file=None, trend=None, band=13,
+                               cache=None, ci_rule="beven", dry_run=True)
+        with (patch.object(rules, "load_history", return_value=(None, [anchor])),
+              patch.object(dt, "measure", return_value=(frame(6, 5, -65), None))):
+            fills, _ = dt.catchup(args, None, frame(12, 6, -72))
+        self.assertIsNone(fills[0]["trend"])
+        self.assertEqual(rules.analyze([anchor], fills[0])["trend"], "D")
+
+
+class CloudCover(unittest.TestCase):
+    def setUp(self):
+        y, x = np.mgrid[-150:151, -150:151]
+        field = np.where(np.hypot(x, y) <= 88, -69., 10.)
+        self.disk = dt.classify(field, 1, 15, allow_embc=True)
+        self.disk.update(utc=at(6), center=[15, 120], png="mock.png",
+                         structure=dt.structure(field, 1, self.disk))
+        self.eye = row(frame(0, 6, -72, "eye", cdo_radius_nmi=0))
+
+    def test_entry_hold_and_exit(self):
+        data = dt.frame_inputs(self.disk)
+        json.dumps(data["structure"], allow_nan=False)
+        self.assertTrue(all(np.isscalar(v) for v in data["structure"].values()))
+        self.assertFalse(rules.analyze([], data)["ccc"])
+        self.assertFalse(rules.analyze([self.eye], dict(data, utc=at(19)))["ccc"])
+        history = [self.eye]
+        for hour in (6, 12):
+            cover = rules.analyze(history, dict(data, utc=at(hour)))
+            self.assertEqual((cover["ccc_source"], cover["FT"], cover["DT"]), ("auto", 6, None))
+            self.assertIn("自动识别 CCC", cover["triggers"])
+            history.append(cover)
+        recovered = rules.analyze(history, frame(18, 6, -72, "eye"))
+        self.assertFalse(recovered["ccc"])
+        self.assertIsNone(recovered["ccc_source"])
+        for changes in (dict(wraps=.65), dict(auto_bf=.5), dict(cdo_flatness=9),
+                        dict(cdo_ratio=.6), dict(symmetry=.6)):
+            current = dict(data, utc=at(18), structure=dict(data["structure"], **changes))
+            self.assertFalse(rules.analyze(history, current)["ccc"])
+
+    def test_growth_required_for_featureless_history(self):
+        data = dt.frame_inputs(self.disk)
+        self.assertFalse(rules.analyze([row(dict(data, utc=at(0)))], data)["ccc"])
+        prior = row(frame(0, 4, -65, "curved_band", wraps=.75, cdo_radius_nmi=85))
+        self.assertFalse(rules.analyze([prior], data)["ccc"])
+        prior["inputs"]["structure"]["cdo_radius_nmi"] = 70
+        self.assertTrue(rules.analyze([prior], data)["ccc"])
+        prior = row(frame(0, 4, -60, cdo_radius_nmi=35))
+        self.assertTrue(rules.analyze([prior], data)["ccc"])
+        self.assertTrue(rules.analyze([], dict(data, ccc=True))["ccc"])
+
+    def test_cli_veto_and_manual_trend(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"rows.json"
+            path.write_text(json.dumps([self.eye]), encoding="utf-8")
+            argv = ["dt", "--storm", "X", "--center", "15", "120", "--history-file",
+                    str(path), "--no-ccc", "--trend", "D"]
+            with (patch.object(sys, "argv", argv), patch.object(dt, "render"),
+                  patch.object(dt, "measure", return_value=(self.disk, None)),
+                  patch.object(sys, "stdout", StringIO()) as stdout):
+                dt.main()
+            out = json.loads(stdout.getvalue())
+            self.assertEqual((out["ccc"], out["ccc_source"]), (False, "manual"))
+            self.assertEqual((out["trend"], out["trend_source"]), ("D", "manual"))
