@@ -43,6 +43,25 @@ class Microwave(unittest.TestCase):
         self.assertEqual(report["mw_fix"], dict(used=False, reason="infrared_eye"))
         self.pps.fetch_overpass.assert_not_called()
 
+    def test_early_eye_does_not_skip_auxiliary_fix(self):
+        self.find.return_value = (30, 30)
+        self.args.storm = "test"
+        history = [dict(utc="2026-01-02T06:00Z", FT=1.5)]
+        with patch.object(dt, "fix_history", return_value=history):
+            report = self.run_frame()
+        self.find.assert_not_called()
+        self.assertTrue(report["mw_fix"]["used"])
+        self.assertEqual(report["center_source"], "mw_archer")
+        self.assertEqual(report["pattern"], "shear")
+        self.assertIn("eye", report["auto_patterns"])
+
+    def test_motion_only_without_eligible_anchor(self):
+        now = dt.rules.instant(self.args.utc)
+        for hour, expected in [(9, 141.), (8, 141.2)]:
+            rows = [dict(utc=f"2026-01-02T{hour:02}:00Z", center=[0, 140.8])]
+            info = dt.advect_fix(self.fix, now, rows, motion=(0., 0.))
+            self.assertAlmostEqual(info["advected_center"][1], expected)
+
     def test_no_history(self):
         report = self.run_frame()
         self.assertEqual(report["center"], [0., 141.])
@@ -62,7 +81,8 @@ class Microwave(unittest.TestCase):
             report = self.run_frame()
             info = report["mw_fix"]
             self.assertEqual(info["anchor_utc"], rows[-1]["utc"])
-            self.assertAlmostEqual(report["center"][1], 140.5)
+            self.assertEqual(info["motion"], "capped")
+            self.assertAlmostEqual(report["center"][1], 141 + np.degrees(130/dt.EARTH_KM))
             self.assertEqual(info["dt_hours"], 2.)
             inputs = dict(dt.frame_inputs(report), trend="D")
             dt.rules.record("test", inputs, directory=Path(folder))

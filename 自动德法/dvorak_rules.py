@@ -122,21 +122,24 @@ def intensity(history, now, ft, rule):
         return ft
     if ft > prev["FT"]:
         return last
-    # Trace the current non-increasing stretch to its first actual drop.
-    start = None
-    following = ft
-    next_time = now
+    # A rebound below the CI plateau does not restart the hold.
+    first_drop = now
     for row in reversed(history):
-        if following > row["FT"]:
+        if row["FT"] >= last:
             break
-        if following < row["FT"]:
-            start = next_time
-        next_time = instant(row["utc"])
-        following = row["FT"]
-    if start is None or now - start <= 12*HOUR:
+        first_drop = instant(row["utc"])
+    if now - first_drop <= 12*HOUR:
         return last
     old = match(history, now, 24)
     return min(last, ft + (.5 if old and old["FT"] - ft == .5 else 1))
+
+
+def eye_allowed(history, now):
+    prior = [row for row in history if instant(row["utc"]) < now]
+    if not any(not row.get("seeded") for row in prior):
+        return True
+    old = reference(prior, now, 24)
+    return (old is not None and old["FT"] >= 2) or any(row["FT"] >= 2.5 for row in prior)
 
 
 def embc_allowed(history, now, triggers=None):
@@ -220,7 +223,8 @@ def auto_ccc(current, frames):
                         or old.get("wraps", 0) >= .5 or old.get("auto_bf", 0) > 0)
             buried = distinct and (prior is None or radius >= prior+10)
             expanded = prior is not None and radius >= max(prior+25, prior*1.5)
-            return bool(row.get("ccc") or buried or expanded)
+            if row.get("ccc") or buried or expanded:
+                return True
     return False
 
 
@@ -316,14 +320,15 @@ def analyze(history, data):
         else:
             ft, source = met, "MET"
         triggers.append("初选 " + source)
-        if not prev and clear and data.get("pattern") == "eye" and not data.get("init"):
+        if (not prev and clear and data.get("pattern") == "eye" and not data.get("init")
+                and data.get("cold_start_ok", True)):
             met = ft = dt
             triggers.append("BDO 冷启动")
         elif not prev:
             ft = min(ft, 1.5)
             triggers.append("首评 FT ≤ 1.5")
         else:
-            limits = [("MET ±1.0", met-1, met+1)]
+            limits = []
             windows = {6: 1., 12: 1.5, 18: 2., 24: 2.5}
             for hours, width in windows.items():
                 ref = match(history, now, hours)
@@ -343,8 +348,9 @@ def analyze(history, data):
                 limits.append((f"{gap:.1f}h ±{width:.2f}", ref["FT"]-width, ref["FT"]+width))
             if age <= 24 and history[0]["FT"] == 1:
                 limits.append(("首日 T1.0 上限", 1., 2.5))
-            low = max(x[1] for x in limits)
-            high = min(x[2] for x in limits)
+            low = max((x[1] for x in limits), default=1.)
+            high = min((x[2] for x in limits), default=8.)
+            limits.append(("MET ±1.0", met-1, met+1))
             ri = data.get("allow_ri")
             for label, lo, hi in limits:
                 if not lo <= ft <= hi:
@@ -354,6 +360,9 @@ def analyze(history, data):
                 high_step = math.floor(high * 2 + 1e-9) / 2
                 if low_step > high_step:
                     raise ValueError("规则 8 交集为空，请复核历史与趋势")
+                if high_step < met-1 or low_step > met+1:
+                    triggers.append("规则 8 速率约束优先于 MET ±1.0")
+                ft = max(met-1, min(ft, met+1))
                 ft = max(low_step, min(ft, high_step))
     rule = data.get("ci_rule", "beven")
     ci = intensity(history, now, ft, rule)
@@ -382,9 +391,8 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
     has_other = any(not row.get("seeded") and stamp(row["utc"]) != key for row in rows)
     if seed is not None and has_other:
         raise ValueError("已有其他时次的真实记录，不能使用 --seed")
-    if data.get("init") and not has_other:
-        rows = [row for row in rows if not row.get("seeded")]
     auto_eye = (seed is None and not has_other and data.get("pattern") == "eye"
+                and data.get("cold_start_ok", True)
                 and not (data.get("init") or data.get("ccc") or data.get("unclear_dt"))
                 and (data.get("manual_dt") is not None or data.get("CF") is not None))
     cold_start = seed == [] or auto_eye
@@ -411,17 +419,28 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
             break
         row = keyed[utc]
         if row.get("inputs", {}).get("init"):
+            if all(prev.get("seeded") for prev in result[start:]):
+                del result[start:]
             start = len(result)
         replay = instant(utc) >= instant(earliest)
         if replay and not row.get("seeded") and "inputs" in row:
             inputs = row["inputs"]
-            # Backfills and edits can change the 12 h reference after measurement.
+            # Backfills and edits can change both history gates after measurement.
             if "auto_patterns" in inputs:
-                choice = "embc" if embc_allowed(result[start:], instant(utc)) else "fallback"
+                patterns = inputs["auto_patterns"]
+                history = result[start:]
+                if "eye" in patterns and eye_allowed(history, instant(utc)):
+                    choice = "eye"
+                elif "embc" in patterns and embc_allowed(history, instant(utc)):
+                    choice = "embc"
+                else:
+                    choice = "fallback"
                 inputs = inputs.copy()
                 inputs.pop("auto_bf", None)
-                selected = inputs["auto_patterns"][choice]
-                inputs.update({k: selected[k] for k in ("pattern", "CF", "auto_bf") if k in selected})
+                inputs.pop("cold_start_ok", None)
+                selected = patterns[choice]
+                inputs.update({k: selected[k] for k in ("pattern", "CF", "auto_bf", "cold_start_ok")
+                               if k in selected})
                 if "structure" in inputs:
                     inputs["structure"] = pattern_features(inputs["structure"], selected)
             row = analyze(result[start:], inputs)

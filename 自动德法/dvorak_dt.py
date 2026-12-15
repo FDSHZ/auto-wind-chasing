@@ -107,7 +107,7 @@ def components(mask):
     return groups.values()
 
 
-def find_eye(t, step, search=45, core=90):
+def find_eye(t, step, search=45, core=75):
     mid = np.array(t.shape)//2
     half = min(int(search/step), min(mid))
     y, x = mid-half
@@ -312,6 +312,15 @@ def eye(t, step, center=None):
             continue
         raw = EA[ring][8-column]
         major, minor = diameters(inner)
+        # Measure wall regularity around the ring centroid so slightly off-center real eyes pass.
+        xs, ys = inner*COS, inner*SIN
+        rc = np.hypot(xs-xs.mean(), ys-ys.mean())
+        mean = rc.mean()
+        cv = rc.std()/mean
+        spec = np.abs(np.fft.rfft(rc))/len(rc)
+        lobe = np.sqrt(2*np.sum(spec[3:]**2))/mean
+        if major > 56 or minor/major < .45 or cv > .42 or (lobe > .20 and lobe > .85*cv):
+            continue
         narrow = minor/major < 2/3
         adjusted = min(0, raw) if major > 45 or narrow else raw
         if narrow and number > 4.5 and adjusted >= 0:
@@ -321,6 +330,7 @@ def eye(t, step, center=None):
                         width_lower_bounds=lower_bounds,
                         ring=ring, eye_c=peak, eye_level=LEVELS[column], raw_EA=raw,
                         major_nmi=major, minor_nmi=minor, ratio=minor/major,
+                        cold_start_ok=number >= 5 and major <= 45 and not narrow,
                         EA=adjusted, CF=number+adjusted)
     return best
 
@@ -347,7 +357,8 @@ def embc(t, step):
         local = distance <= 45
         dg = (t <= -30.5) & local
         valid = False
-        if dg.sum()*step**2 >= 350:
+        if (t[tuple(mid)] <= -20 and np.mean(t[distance <= 6] <= -20) >= .9
+                and dg[distance <= 24].mean() >= .6 and dg.sum()*step**2 >= 350):
             for runs in components((t < 9) & local):
                 if any(row == mid[0] and a <= mid[1] < b for row, a, b in runs):
                     valid = sum(dg[row, a:b].sum() for row, a, b in runs)*step**2 >= 350
@@ -360,7 +371,7 @@ def embc(t, step):
 def shear(t, step):
     cy, cx = np.array(t.shape)//2
     best = dict(pattern="shear", distance_nmi=None, CF=None)
-    nearest = float("inf")
+    clouds = []
     for runs in components(t < -30.5):
         area = sum(b-a for _, a, b in runs)*step**2
         if area < 350:
@@ -379,9 +390,12 @@ def shear(t, step):
             y, x = np.nonzero(outside)
             d = -float(np.hypot(np.maximum(abs(y-cy)-.5, 0),
                                 np.maximum(abs(x-cx)-.5, 0)).min(initial=min(cx, cy)+.5)*step)
-        if d >= nearest or d > 90:
+        if d <= 90:
+            clouds.append((d, area, peak))
+    main = max((area for _, area, peak in clouds if peak <= -53.5), default=0)
+    for d, area, peak in sorted(clouds, key=lambda cloud: cloud[0]):
+        if main >= 2500 and area < .2*main and peak > -53.5:
             continue
-        nearest = d
         if d < -20:
             cf = 3.5
         elif d <= 30:
@@ -393,6 +407,7 @@ def shear(t, step):
         else:
             cf = 2. if area >= 3000 and peak <= -63.5 else 1.5
         best.update(distance_nmi=d, CF=cf)
+        break
     return best
 
 
@@ -460,10 +475,9 @@ def curved_band(t, step, lat):
             return best
     cy, cx = np.array(t.shape)//2
     outer = min(180, min(cy, cx)*step+25)
-    theta = np.deg2rad(np.arange(0, 1080, 3))
-    radius = outer*np.exp(-np.tan(np.deg2rad(10))*theta)
-    theta = theta[radius >= 14]
-    radius = radius[:len(theta)]
+    pitch = np.tan(np.deg2rad(10))
+    theta = np.arange(0, np.log(outer/6)/pitch, np.deg2rad(3))
+    radius = outer*np.exp(-pitch*theta)
     if len(theta) < 24:
         return best
     angles = ANGLE[::6, None]+theta
@@ -471,6 +485,7 @@ def curved_band(t, step, lat):
     dx = np.rint(cos*radius/step).astype(int)
     dy = np.rint(sin*radius/step).astype(int)
     across_x, across_y = (np.rint(1.5*v/step).astype(int) for v in (cos, sin))
+    inner1_x, inner1_y = (np.rint(.45*v).astype(int) for v in (dx, dy))
     inner_x, inner_y = (np.rint(.6*v).astype(int) for v in (dx, dy))
     outer_scale = 1.35
     outer_x, outer_y = (np.rint(outer_scale*v).astype(int) for v in (dx, dy))
@@ -500,15 +515,17 @@ def curved_band(t, step, lat):
             if not qualified.any():
                 continue
             # Count warm flanks on the actual cold samples, excluding bridged gaps.
-            def flank(fx, fy, axis=None):
+            def flank(fx, fy, axis=None, fx2=None, fy2=None):
                 yy, xx = y0-sign*fy[phase, k], x0+fx[phase, k]
                 side = field[yy, xx]
                 warm = side > -30.5
+                if fx2 is not None:
+                    warm |= field[y0-sign*fy2[phase, k], x0+fx2[phase, k]] > -30.5
                 if axis is not None:
-                    warm |= (axis <= -53.5) & (side >= axis+6)
+                    warm |= (axis <= -53.5) & ((side >= axis + 3.) | np.isnan(side))
                 return np.add.reduceat(warm, starts)
 
-            qualified &= flank(inner_x, inner_y) >= .65*lengths
+            qualified &= flank(inner_x, inner_y, fx2=inner1_x, fy2=inner1_y) >= .65*lengths
             if not qualified.any():
                 continue
             samples = p[phase, k]
@@ -520,8 +537,17 @@ def curved_band(t, step, lat):
             depth = np.searchsorted([41.5, 53.5, 63.5, 69.5], -samples, side="right")
             weights = np.take([0, 3, 6, 15, 24], depth)
             scores = lengths + .01*np.add.reduceat(weights, starts)
-            idx = np.argmax(scores*qualified)
-            if scores[idx] <= score:
+            # Measure the smallest covering arc about the fix, even across north.
+            candidates = np.flatnonzero(qualified & (scores > score))
+            for idx in candidates[np.argsort(-scores[candidates])]:
+                segment = slice(starts[idx], ends[idx]+1)
+                points = phase[segment], k[segment]
+                u, v = x[points]-cx, y[points]-cy
+                valid = (u != 0) | (v != 0)
+                az = np.sort(np.degrees(np.arctan2(v[valid], u[valid])))
+                if az.size and 360 - np.diff(az, append=az[0]+360).max() >= 65:
+                    break
+            else:
                 continue
             a, b = starts[idx], ends[idx]
             axis = p[phase[a], k[a]:k[b]+1]
@@ -742,18 +768,18 @@ def advect_fix(fix, now, rows, motion=None):
                   raw_center=raw, advected_center=raw, dt_hours=dt,
                   ring_detected=fix.ring_detected, confidence=fix.confidence,
                   speed_kmh=0., anchor_utc=None)
-    if motion is not None:
-        latest = last_fix(measured_rows(rows), now)
-        speed = min(float(np.hypot(*motion)), 65.)
-        result.update(anchor_utc=latest["utc"], speed_kmh=speed,
-                      motion="capped" if speed >= 65 else "history",
-                      advected_center=pass_center(raw, motion, dt))
-        return result
     eligible = [r for r in measured_rows(rows)
                 if 1.5 <= abs(when-rules.instant(r["utc"]))/rules.HOUR <= 36]
     anchor = last_fix(eligible, now)
     if anchor is None:
         result["motion"] = "no_history"
+        if motion is not None:
+            latest = last_fix(measured_rows(rows), now)
+            speed = float(np.hypot(*motion))
+            velocity = np.asarray(motion)*65/speed if speed > 65 else motion
+            result.update(anchor_utc=latest["utc"] if latest else None, speed_kmh=min(speed, 65.),
+                          motion="capped" if speed >= 65 else "history",
+                          advected_center=pass_center(raw, velocity, dt))
         return result
     hours = (when-rules.instant(anchor["utc"]))/rules.HOUR
     # Express the backward displacement in the tangent plane at the satellite fix.
@@ -1043,14 +1069,16 @@ def local_time(utc):
     return None
 
 
-def classify(t, step, lat, pattern="auto", allow_embc=None, no_bf=False, detected_eye=None):
+def classify(t, step, lat, pattern="auto", allow_embc=None, no_bf=False, detected_eye=None,
+             allow_eye=True):
     """Classify a centered field after eye search. None skips the history gate."""
     def with_band(result):
         if not no_bf and result["CF"] is not None and result["CF"] >= 4:
             result["auto_bf"] = auto_bf(t, step)
         return result
 
-    if detected_eye is not None and pattern in ("auto", "eye"):
+    if detected_eye is not None and (pattern == "eye" or
+                                     (pattern == "auto" and allow_eye and allow_embc is None)):
         return with_band(detected_eye)
     if pattern == "shear":
         return shear(t, step)
@@ -1062,17 +1090,25 @@ def classify(t, step, lat, pattern="auto", allow_embc=None, no_bf=False, detecte
     # A cropped field entirely inside deep cloud cannot resolve a 24 nmi edge.
     if min(t.shape)*step < 48 and (t <= -41.5).all() and allow_embc is None:
         return embedded
+    alternatives = {}
+    if detected_eye is not None and pattern == "auto":
+        alternatives["eye"] = with_band(detected_eye)
     if embedded["CF"] is not None:
         with_band(embedded)
         if allow_embc is None:
             return embedded
+        embedded.pop("prerequisite", None)
+        alternatives["embc"] = embedded
     result = curved_band(t, step, lat)
     if result["CF"] is None:
         result = shear(t, step)
-    if embedded["CF"] is not None:
-        embedded.pop("prerequisite", None)
-        alternatives = dict(embc=embedded, fallback=result)
-        return dict(embedded if allow_embc else result, auto_patterns=alternatives)
+    if alternatives:
+        alternatives["fallback"] = result
+        if allow_eye and "eye" in alternatives:
+            result = alternatives["eye"]
+        elif allow_embc and "embc" in alternatives:
+            result = embedded
+        return dict(result, auto_patterns=alternatives)
     return result
 
 
@@ -1179,10 +1215,27 @@ def measure(args, parser, interactive=False):
             raise ValueError("缺少中心亮温")
         return field
 
+    rows = None
+    allowed = None
+    allow_eye = True
+    if (args.pattern == "auto" and (args.storm or getattr(args, "history_file", None))
+            and getattr(args, "seed", None) is None):
+        allowed = False
+        if utc != "LOCAL" and not getattr(args, "init", False):
+            now = rules.instant(utc)
+            rows = fix_history(args)
+            history = sorted((r for r in rows if "FT" in r and rules.instant(r["utc"]) < now),
+                             key=lambda r: rules.instant(r["utc"]))
+            start = max((i for i, row in enumerate(history) if row.get("inputs", {}).get("init")), default=0)
+            allow_eye = rules.eye_allowed(history[start:], now)
+            allowed = rules.embc_allowed(history[start:], now)
+        if getattr(args, "ccc", False):
+            allowed = None
+
     report = None
     source = "initial_guess"
     skipped = None
-    if auto:
+    if auto and allow_eye:
         report, center, t = try_eye(t, center, args.search)
         if report:
             source, skipped = "ir_eye", "infrared_eye"
@@ -1193,9 +1246,9 @@ def measure(args, parser, interactive=False):
         order.append("ascat_fix")
     if mw:
         order.append("mw_fix")
-    rows = None
     if cascade and ascat and not report:
-        rows = fix_history(args)
+        if rows is None:
+            rows = fix_history(args)
         ft = prior_ft(args, time, rows)
         if ft is not None and ft > 3.5:
             diagnostics["ascat_fix"] = dict(used=False, reason="storm_too_strong")
@@ -1227,31 +1280,25 @@ def measure(args, parser, interactive=False):
         target = info["raw_center" if key == "vis_fix" else "advected_center"]
         try:
             field = sample_target(target)
-            report, center, t = try_eye(field, target, 15, circular=True)
+            if allow_eye:
+                report, center, t = try_eye(field, target, 15, circular=True)
+            else:
+                center, t = target, field
         except (ValueError, OSError, HTTPException, EOFError, struct.error):
             info.update(used=False, reason="infrared_unavailable")
             continue
         source = sensor
         skipped = "microwave_fix" if key == "mw_fix" else key
 
-    if check_eye and not auto and source == "initial_guess":
+    if not allow_eye or (check_eye and not auto and source == "initial_guess"):
         # Classify the supplied center without attributing a relocation to IR.
         report = eye(t, step)
     if diagnostics and source == "initial_guess":
         print("辅助定心未采用，保留初猜中心，详见 JSON 中的 reason", file=sys.stderr)
     if report is None and args.pattern == "eye":
         parser.error("未找到合格闭合眼")
-    allowed = None
-    if (report is None and args.pattern == "auto" and (args.storm or getattr(args, "history_file", None))
-            and getattr(args, "seed", None) is None and not getattr(args, "ccc", False)):
-        allowed = False
-        if utc != "LOCAL" and not getattr(args, "init", False):
-            now = rules.instant(utc)
-            history = sorted((r for r in (fix_history(args) if rows is None else rows)
-                              if rules.instant(r["utc"]) < now), key=lambda r: rules.instant(r["utc"]))
-            start = max((i for i, row in enumerate(history) if row.get("inputs", {}).get("init")), default=0)
-            allowed = rules.embc_allowed(history[start:], now)
-    report = classify(t, step, center[0], args.pattern, allowed, getattr(args, "no_bf", False), report)
+    report = classify(t, step, center[0], args.pattern, allowed, getattr(args, "no_bf", False),
+                      report, allow_eye)
     if band == 13:
         report["structure"] = structure(t, step, report)
     if not args.storm:
@@ -1281,6 +1328,8 @@ def frame_inputs(report):
         inputs["structure"] = report["structure"]
     if "auto_bf" in report:
         inputs["auto_bf"] = report["auto_bf"]
+    if "cold_start_ok" in report:
+        inputs["cold_start_ok"] = report["cold_start_ok"]
     if "auto_patterns" in report:
         inputs["auto_patterns"] = report.pop("auto_patterns")
     if "ascat_fix" in report:
@@ -1395,7 +1444,7 @@ def interactive_args(entry):
         args.extend(["--storm", storm])
         prompt = "可选规则参数（如 --trend D --rate rapid）："
         if not (rules.RECORDS / f"{storm}.json").exists():
-            prompt = "首次建档规则参数（初生扰动或已成眼台风直接回车；未成眼成熟系统输 --seed，也可指定 --seed 4.5 5.0）："
+            prompt = "首次建档规则参数（初生扰动直接回车，清晰成眼台风自动冷启动，其余半途起报输 --seed，也可指定 --seed 4.5 5.0）："
         elif entry in ("1", "2"):
             now = datetime.now(timezone.utc) if utc == "latest" else rules.instant(utc)
             try:
@@ -1526,7 +1575,8 @@ def main():
             for candidate in inputs["auto_patterns"].values():
                 for field in candidate:
                     report.pop(field, None)
-            report.update(inputs["auto_patterns"]["embc" if row["pattern"] == "embc" else "fallback"])
+            report.update(next(candidate for candidate in inputs["auto_patterns"].values()
+                               if candidate["pattern"] == row["pattern"]))
         report.update(row, storm=args.storm)
         if "structure" in row["inputs"]:
             report["structure"] = row["inputs"]["structure"]

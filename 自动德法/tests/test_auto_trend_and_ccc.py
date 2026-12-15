@@ -29,6 +29,33 @@ def row(data):
 
 
 class Structure(unittest.TestCase):
+    def test_flat_anvil_and_small_spiral(self):
+        y, x = np.mgrid[150:-150.5:-.5, -150:150.5:.5]
+        angle = np.arctan2(y, x) % (2*np.pi)
+        r = np.hypot(x, y)
+        for size, width, extent, scale, minimum in [(105, 6, 4.7, 1.65, .70),
+                                                    (12, 1.5, 2.3, 1.12, .30)]:
+            axis = size*np.exp(-np.tan(np.radians(10))*angle)
+            mask = (angle < extent) & (r >= axis-width) & (r < axis*scale)
+            result = dt.curved_band(np.where(mask, -58., 15.), .5, 15)
+            self.assertGreaterEqual(result["wraps"], minimum)
+
+    def test_shifted_focus_does_not_widen_one_sided_arc(self):
+        y, x = np.mgrid[100:-100.5:-.5, -100:100.5:.5]
+        angle = (np.arctan2(y, x-16)+.7) % (2*np.pi)
+        axis = 20*np.exp(-np.tan(np.radians(10))*angle)
+        mask = (angle < 1.4) & (abs(np.hypot(x-16, y)-axis) < 2)
+        self.assertIsNone(dt.curved_band(np.where(mask, -60., 15.), .5, 15)["CF"])
+
+    def test_ccc_across_transition(self):
+        current = dict(pattern="embc", cdo_radius_nmi=80, cdo_ratio=.9, symmetry=.95,
+                       mg_frac=.99, cdo_flatness=3, auto_bf=0)
+        transition = (3, dict(cdo_radius_nmi=78), {})
+        for old, previous in [({"has_eye": True}, {}), ({"cdo_radius_nmi": 40}, {}),
+                              ({}, {"ccc": True})]:
+            self.assertTrue(rules.auto_ccc(current, [(6, old, previous), transition]))
+            self.assertFalse(rules.auto_ccc(current, [(19, old, previous), transition]))
+
     def test_wide_anvil_and_shear(self):
         y, x = np.mgrid[180:-180.5:-.5, -180:180.5:.5]
         angle = (np.arctan2(y, x)-np.radians(310)) % (2*np.pi)

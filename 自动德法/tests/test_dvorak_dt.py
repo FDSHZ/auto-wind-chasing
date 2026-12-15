@@ -49,6 +49,31 @@ class TestDT(unittest.TestCase):
         weak = d.eye(ellipse(18, 9, wall=-45), .5)
         self.assertEqual((weak["E"], weak["EA"]), (4.5, 0))
 
+    def test_eye_geometry_and_start(self):
+        gap = np.where(R < 15 + 5*np.cos(5*np.arctan2(Y, X)), 15., -72.)
+        for field in (gap, ellipse(30, 30), ellipse(20, 7)):
+            self.assertIsNone(d.eye(field, .5))
+        for field in (ellipse(24, 24), ellipse(18, 9), ellipse(10, 10, wall=-45)):
+            self.assertFalse(d.eye(field, .5)["cold_start_ok"])
+        self.assertTrue(d.eye(ellipse(10, 10, wall=-55), .5)["cold_start_ok"])
+
+    def test_cool_sea_and_ow_cover(self):
+        sea = np.where(np.hypot(X-65, Y) < 35, -65., 5.)
+        for allowed in (None, True):
+            result = d.classify(sea, .5, 25, allow_embc=allowed)
+            self.assertEqual(result["pattern"], "shear")
+            self.assertAlmostEqual(result["distance_nmi"], 30, delta=.5)
+        self.assertIsNone(d.embc(np.where(R < 20, -25., -45.), .5)["CF"])
+        self.assertIsNone(d.embc(np.where(R < 2, 5., -45.), .5)["CF"])
+        self.assertEqual(d.embc(np.where(R < 10, -25., -45.), .5)["CF"], 3.5)
+
+    def test_shear_ignores_small_warm_fragment(self):
+        t = np.where(np.hypot(X-60, Y) < 30, -65., 15.)
+        t[np.hypot(X+15, Y) < 11] = -48.
+        result = d.shear(t, .5)
+        self.assertAlmostEqual(result["distance_nmi"], 30, delta=.5)
+        self.assertEqual(result["CF"], 2.5)
+
     def test_embedded(self):
         for offset, expected in [(10, 5), (18, 4.5), (24, 4), (30, None)]:
             dist = np.hypot(X-offset, Y)

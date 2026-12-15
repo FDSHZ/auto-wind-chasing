@@ -24,6 +24,23 @@ def rows(*pairs):
 
 
 class Rules(unittest.TestCase):
+    def test_eye_history(self):
+        now = BASE + 24*r.HOUR
+        self.assertTrue(r.eye_allowed([dict(utc=at(18), FT=1, seeded=True)], now))
+        self.assertFalse(r.eye_allowed(rows((0, 1.5), (18, 2), (24, 4)), now))
+        self.assertTrue(r.eye_allowed(rows((0, 2), (18, 1.5)), now))
+        self.assertTrue(r.eye_allowed(rows((12, 2.5), (18, 2)), now))
+
+    def test_rate_over_met(self):
+        for first, recent, trend, expected in [(3, 5, "W", 4), (5, 3, "D", 4)]:
+            out = r.analyze(rows((0, first), (18, recent)),
+                            dict(utc=at(24), trend=trend, manual_dt=7))
+            self.assertEqual(out["FT"], expected)
+            self.assertIn("规则 8 速率约束优先于 MET ±1.0", out["triggers"])
+
+    def test_rebound_below_plateau(self):
+        self.assertEqual(self.sequence([6, 5, 4.5, 5, 4], "1984"), [6, 6, 6, 6, 5])
+
     def test_bf(self):
         for met, expected in [(5.5, 5.5), (5, 5)]:
             out = r.analyze(rows((0, met)), dict(utc=at(24), CF=5., bf=.5, trend="S"))
@@ -304,6 +321,35 @@ class Seed(unittest.TestCase):
         self.directory = Path(folder.name)
         self.path = self.directory / "测试.json"
 
+    def test_marginal_eye_first_assessment(self):
+        data = dt.frame_inputs(dict(utc=at(0), center=[12, 120], pattern="eye", CF=4.5,
+                                    cold_start_ok=False))
+        result = r.record("测试", data, directory=self.directory)
+        self.assertEqual(result["FT"], 1.5)
+        self.assertNotIn("BDO 冷启动", result["triggers"])
+        self.assertEqual(len(r.load_history("测试", directory=self.directory)[1]), 1)
+
+    def test_replay_eye_gate(self):
+        patterns = dict(eye=dict(pattern="eye", CF=5, cold_start_ok=True),
+                        fallback=dict(pattern="shear", CF=2))
+        data = dict(patterns["eye"], utc=at(6), auto_patterns=patterns,
+                    structure=dict(has_eye=True))
+        self.path.write_text(json.dumps(rows((-6, 2), (0, 1.5))), encoding="utf-8")
+        result = r.record("测试", data, directory=self.directory)
+        self.assertEqual(result["pattern"], "shear")
+        self.assertFalse(result["inputs"]["structure"]["has_eye"])
+        r.record("测试", dict(utc=at(0), CF=3, pattern="shear"), directory=self.directory)
+        saved = r.load_history("测试", directory=self.directory)[1]
+        self.assertEqual(saved[-1]["pattern"], "eye")
+        self.assertTrue(saved[-1]["inputs"]["structure"]["has_eye"])
+
+    def test_init_prunes_seeds_with_later_real_frame(self):
+        history = [dict(utc=at(-6), FT=5, seeded=True), dict(utc=at(6), FT=2)]
+        self.path.write_text(json.dumps(history), encoding="utf-8")
+        r.record("测试", dict(utc=at(0), init=True, CF=2), directory=self.directory)
+        saved = r.load_history("测试", directory=self.directory)[1]
+        self.assertEqual([r.instant(row["utc"]) for row in saved], [BASE, BASE+6*r.HOUR])
+
     def insert(self, hour, **options):
         data = dict(utc=at(hour), CF=4., pattern="embc", trend="S")
         return r.record("测试", data, directory=self.directory, **options)
@@ -457,6 +503,9 @@ class Seed(unittest.TestCase):
                     dt.interactive_args("2")
                     self.assertEqual(ask.call_count, 3)
                     self.assertIn(prompt, ask.call_args.args[0])
+                    if prompt.startswith("首次"):
+                        self.assertIn("初生扰动直接回车，清晰成眼台风自动冷启动，其余半途起报输 --seed",
+                                      ask.call_args.args[0])
                 self.path.touch()
 
 
