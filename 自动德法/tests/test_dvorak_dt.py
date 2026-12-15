@@ -143,6 +143,17 @@ class TestDT(unittest.TestCase):
                 self.assertEqual((result["ring"], result["EA"]), ("W", 1))
                 self.assertAlmostEqual(result["major_nmi"], 20, delta=1)
 
+    def test_cold_pit_near_open_ocean(self):
+        for offset, half_width in ((0, 20), (12, 24)):
+            band = np.where(abs(X-offset) < half_width, -67., 18.)
+            band[np.hypot(X-offset, Y) < 7] = -46.7
+            self.assertIsNone(d.find_eye(band, .5))
+            self.assertIsNone(d.eye(band, .5, (160, 160+2*offset)))
+        self.assertIsNone(d.eye(ellipse(2, 1.5, temp=-46.7), .5))
+        filled = ellipse(15, 15, temp=-60, wall=-67, outer=34)
+        self.assertIsNone(d.find_eye(filled, .5))
+        self.assertIsNone(d.eye(filled, .5, require_warm=True))
+
     def test_cold_floor_does_not_count_as_wall(self):
         t = ellipse(15, 15, temp=-60, wall=-67, outer=34)
         result = d.eye(t, .5)

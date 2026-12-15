@@ -116,12 +116,12 @@ def find_eye(t, step, search=45, core=75):
     y, x = mid-half
     window = t[y:y+2*half+1, x:x+2*half+1]
     enclosed = None
-    last_cut = None
+    cut = -53.5
     checked = set()
     ray_offsets = None
     # Reject components open to the search perimeter, including warm ocean.
     # Group OW and WMG together so isolated hot pixels do not shift the eye.
-    for threshold in (-30.5, 9, -41.5, -53.5, -63.5, -69.5):
+    for threshold in (-30.5, 9):
         warm = np.isfinite(window) & (window >= threshold)
         if not warm.any() or warm.all():
             continue
@@ -129,10 +129,9 @@ def find_eye(t, step, search=45, core=75):
                    if not any(row in (0, 2*half) or a == 0 or b == 2*half+1 for row, a, b in runs)]
         if not regions:
             continue
-        cut = min(-53.5, threshold)
         # A closed wall must separate its warm interior from the exterior.
         # Test on the full field since the eyewall can lie beyond the search box.
-        if last_cut != cut:
+        if enclosed is None:
             enclosed = np.zeros_like(t, dtype=bool)
             for region in components(~(t < cut)):
                 if any(row in (0, len(t)-1) or a == 0 or b == t.shape[1] for row, a, b in region):
@@ -140,7 +139,6 @@ def find_eye(t, step, search=45, core=75):
                 for row, a, b in region:
                     enclosed[row, a:b] = True
             enclosed = enclosed[y:y+len(window), x:x+window.shape[1]]
-            last_cut = cut
         candidates = []
         for runs in regions:
             if not enclosed[runs[0][0], runs[0][1]]:
@@ -161,9 +159,9 @@ def find_eye(t, step, search=45, core=75):
             peak = max(window[row, a:b].max() for row, a, b in runs)
             candidates.append((peak, len(dy), center))
         for _, _, center in sorted(candidates, reverse=True):
-            if (center, cut) in checked:
+            if center in checked:
                 continue
-            checked.add((center, cut))
+            checked.add(center)
             if all(c == int(c) and core/step <= c < n-core/step for c, n in zip(center, t.shape)):
                 if ray_offsets is None:
                     r = (np.arange(int(2*core/step))+.5)/2
@@ -272,7 +270,7 @@ def eye_number(widths):
     return None, None
 
 
-def eye(t, step, center=None):
+def eye(t, step, center=None, *, require_warm=False):
     if center is None:
         center = np.array(t.shape)//2
     polar, dr = rays(t, center, step, min(t.shape)*step/2)
@@ -313,11 +311,23 @@ def eye(t, step, center=None):
         if not np.isfinite(inside).any():
             continue
         peak = float(np.nanmax(inside))
+        if require_warm and peak < -30.5:
+            continue
         column = int(np.searchsorted(CUTS, peak, side="right"))
         if 8-column >= len(EA[ring]):
             continue
         raw = EA[ring][8-column]
         major, minor = diameters(inner)
+        if minor < 4:
+            continue
+        if peak < -30.5:
+            # A cloud-filled eye needs a substantial cold annulus on every bearing.
+            outside = np.arange(polar.shape[1])*dr >= inner[:, None]
+            breaks = outside & ~(polar <= -53.5)
+            edge = np.where(breaks.any(axis=1), breaks.argmax(axis=1), polar.shape[1])*dr
+            near, far = np.percentile(edge, [10, 90])
+            if minor < 8 or (edge-inner).min() < 15 or near < .5*far:
+                continue
         # Measure wall regularity around the ring centroid so slightly off-center real eyes pass.
         xs, ys = inner*COS, inner*SIN
         rc = np.hypot(xs-xs.mean(), ys-ys.mean())
@@ -508,163 +518,100 @@ def band_number(wraps):
             return number
 
 
+def band_edges(polar, step):
+    """Return every warm-to-DG entrance and the ridge of its own radial run."""
+    warm = np.isfinite(polar) & (polar > -30.5)
+    edges = np.diff(np.isfinite(polar) & (polar <= -30.5), axis=1, prepend=False, append=False)
+    az, bounds = np.nonzero(edges)
+    az, lo, hi = az[::2], bounds[::2], bounds[1::2]
+    keep = (lo > 0) & warm[az, lo-1] & ((hi-lo)*step >= 2)
+    az, lo, hi = az[keep], lo[keep], hi[keep]
+    # Inspect only the first 12 nmi, never borrowing a colder adjacent turn.
+    bins = lo[:, None] + np.arange(int(np.ceil(12/step)))
+    profile = polar[az[:, None], np.minimum(bins, hi[:, None]-1)]
+    ridge = profile.min(axis=1)
+    outside = warm[az, hi.clip(max=polar.shape[1]-1)]
+    decay = (ridge <= -53.5) & (profile[:, -1] >= ridge+3)
+    valid = outside | decay
+    # Follow the inner half of thin bands, capped at 4 nmi inside broad bands.
+    inner = (lo-.5)*step
+    target = inner + np.minimum(4., (hi-lo)*step/2)
+    return az[valid], inner[valid], target[valid], ridge[valid]
+
+
 def curved_band(t, step, lat):
-    """Sweep spiral phase at the outer radius, then follow each track inward."""
+    """Match finite polar bands to inward spirals, measuring winding about the CSC."""
     best = dict(pattern="curved_band", wraps=0., cold_bonus=0., CF=None)
-    if not (t <= -41.5).any() or not (t > -30.5).any():
-        return best
-    # A compact, solid cloud filling most of its bounding box has no
-    # inner moat. Check both axes so that a U-shaped band remains eligible.
-    stride = max(1, round(2/step))
-    cloud = t[::stride, ::stride] <= -30.5
-    heights, widths = np.flatnonzero(cloud.any(axis=1)), np.flatnonzero(cloud.any(axis=0))
-    if len(heights) and len(widths):
-        height, width = np.ptp(heights)+1, np.ptp(widths)+1
-        if (min(height, width) >= .55*max(height, width) and cloud.sum() >= .70*height*width
-                and all(np.all(np.diff(cloud, axis=axis, prepend=False, append=False).sum(axis=axis) <= 2)
-                        for axis in (0, 1))):
-            return best
     cy, cx = np.array(t.shape)//2
-    outer = min(180, min(cy, cx)*step+25)
-    theta = np.arange(0, np.log(outer/6)/SPIRAL_PITCH, SPIRAL_STEP)
-    radius = outer*np.exp(-SPIRAL_PITCH*theta)
-    if len(theta) < 24:
+    if not np.isfinite(t[cy, cx]) or t[cy, cx] <= -30.5 or not (t <= -41.5).any():
         return best
-    angles = ANGLE[::6, None]+theta
-    cos, sin = np.cos(angles), np.sin(angles)
-    dx = np.rint(cos*radius/step).astype(int)
-    dy = np.rint(sin*radius/step).astype(int)
-    across_x, across_y = (np.rint(1.5*v/step).astype(int) for v in (cos, sin))
-    inner1_x, inner1_y = (np.rint(.45*v).astype(int) for v in (dx, dy))
-    inner_x, inner_y = (np.rint(.6*v).astype(int) for v in (dx, dy))
-    outer_scale = 1.35
-    outer_x, outer_y = (np.rint(outer_scale*v).astype(int) for v in (dx, dy))
-    # All spiral phases share the same 120 radial profiles per focus.
-    distances = np.arange(0, outer+2, step)
-    ray_x, ray_y = (np.rint(v[::3, None]*distances/step).astype(int) for v in (COS, SIN))
-    unit = COS[::3] + 1j*SIN[::3]
-    score = 0
-    focus = (0, 0)
-
-    def search(offsets, sign):
-        nonlocal score, focus
-        for oy, ox in offsets:
-            if ox**2+oy**2 > 625:
+    outer = min(180., min(cy, cx)*step+25)
+    theta = np.arange(0, np.log(outer/5)/SPIRAL_PITCH, SPIRAL_STEP)
+    radius = outer*np.exp(-SPIRAL_PITCH*theta)
+    distance = np.arange(0, outer+20, step)/step
+    dx, dy = (np.rint(v[::3, None]*distance).astype(int) for v in (COS, SIN))
+    pad = max(0, int(np.ceil((outer+45)/step))-min(cy, cx)+1)
+    field = np.pad(t.astype(float, copy=False), pad, constant_values=np.nan)
+    score = 0.
+    # Sample the central warm slot, preferring the CSC on ties.
+    offsets = [(0, 0)] + [(round(r*COS[a]/step), round(r*SIN[a]/step))
+                          for r in (4, 10, 16) for a in range(0, 360, 45)]
+    for x, y in offsets:
+        ox, oy = x*step, y*step
+        delta = np.hypot(ox, oy)
+        line = np.linspace(0, 1, 2*max(abs(x), abs(y))+1)
+        path = field[cy+pad-np.rint(y*line).astype(int), cx+pad+np.rint(x*line).astype(int)]
+        if delta > 25 or not (np.isfinite(path) & (path > -30.5)).all():
+            continue
+        az, inner, target, ridge = band_edges(field[cy+pad-y-dy, cx+pad+x+dx], step)
+        if len(az) < 20:  # At least 80% of 24 bins.
+            continue
+        # Invert the spiral: a matching radius index and azimuth determine phase.
+        n = np.count_nonzero(radius > delta+5)
+        tolerance = np.minimum(np.minimum(3.5, target-inner), .08*inner)
+        first = np.searchsorted(-radius[:n], -target-tolerance)
+        stop = np.searchsorted(-radius[:n], -target+tolerance, side="right")
+        row, offset = np.nonzero(np.arange((stop-first).max()) < (stop-first)[:, None])
+        k = first[row]+offset
+        for sign in ((1, -1) if abs(lat) < 2 else (1 if lat >= 0 else -1,)):
+            tracks = np.full((120, n), np.inf)
+            tracks[(sign*az[row]-k) % 120, k] = ridge[row]
+            # Ruler phases are spaced by 6 degrees, samples by 3 degrees.
+            phase, index = np.nonzero(np.isfinite(tracks[::2]))
+            phase *= 2
+            if not index.size:
                 continue
-            y0, x0 = cy+round(oy/step), cx+round(ox/step)
-            y, x = y0-sign*dy, x0+dx
-            # A narrow radial corridor tolerates sampling error without
-            # extending a band across an angular break.
-            p = field[y, x]
-            np.fmin(p, field[y-sign*across_y, x+across_x], out=p)
-            np.fmin(p, field[y+sign*across_y, x-across_x], out=p)
-            # Split tracks at gaps of more than four missing 3-degree bins.
-            phase, k = np.nonzero(p <= -30.5)
-            if not len(k):
-                continue
-            starts = np.flatnonzero(np.r_[True, (np.diff(phase) != 0) | (np.diff(k) > 5)])
-            ends = np.r_[starts[1:], len(k)]-1
-            lengths = k[ends]-k[starts]+1
-            qualified = (lengths >= 24) & (lengths*1.24 > score) & (ends-starts+1 >= .8*lengths)
-            if not qualified.any():
-                continue
-            # Count warm flanks on the actual cold samples, excluding bridged gaps.
-            def flank(fx, fy, axis=None, fx2=None, fy2=None):
-                yy, xx = y0-sign*fy[phase, k], x0+fx[phase, k]
-                side = field[yy, xx]
-                warm = side > -30.5
-                if fx2 is not None:
-                    warm |= field[y0-sign*fy2[phase, k], x0+fx2[phase, k]] > -30.5
-                if axis is not None:
-                    warm |= (axis <= -53.5) & (side >= axis + 3.)
-                return np.add.reduceat(warm, starts)
-
-            qualified &= flank(inner_x, inner_y, fx2=inner1_x, fy2=inner1_y) >= .65*lengths
-            if not qualified.any():
-                continue
-            samples = p[phase, k]
-            qualified &= flank(outer_x, outer_y, samples) >= .45*lengths
-            qualified &= np.add.reduceat(samples <= -41.5, starts) >= .2*lengths
-            if not qualified.any():
-                continue
-            # Favor B/W ridges over slightly longer paths through the anvil.
+            starts = np.flatnonzero(np.r_[True, (np.diff(phase) != 0) | (np.diff(index) > 5)])
+            ends = np.r_[starts[1:], len(index)]-1
+            lengths = index[ends]-index[starts]+1
+            samples = tracks[phase, index]
+            mg = np.add.reduceat(samples <= -41.5, starts)
             depth = np.searchsorted([41.5, 53.5, 63.5, 69.5], -samples, side="right")
-            weights = np.take([0, 3, 6, 15, 24], depth)
-            scores = lengths + .01*np.add.reduceat(weights, starts)
-            # Measure the smallest covering arc about the fix, even across north.
-            candidates = np.flatnonzero(qualified & (scores > score))
-            if not candidates.size:
-                continue
-            dg = field[y0-sign*ray_y, x0+ray_x] <= -30.5
-            first = np.where(dg.any(axis=1), distances[dg.argmax(axis=1)], np.nan)
-            for idx in candidates[np.argsort(-scores[candidates])]:
-                segment = slice(starts[idx], ends[idx]+1)
-                points = phase[segment], k[segment]
-                bins = k[segment]
-                directions = (2*phase[segment]+bins) % 120
-                edge = first[directions]
-                # On overlapping turns, start the outer scan in the warm
-                # moat separating it from the same track one revolution in.
-                overlap = bins+120 <= bins[-1]
-                if overlap.any():
-                    start = np.rint(.45*radius[bins[overlap]]/step).astype(int)
-                    rays = dg[directions[overlap]]
-                    outer_dg = rays & (np.arange(distances.size) >= start[:, None])
-                    separated = ~rays[np.arange(len(start)), start] & outer_dg.any(axis=1)
-                    edge[overlap] = np.where(separated, distances[outer_dg.argmax(axis=1)], edge[overlap])
-                edge[edge > radius[bins]+2+step] = np.nan
-                if np.count_nonzero(radius[bins]-edge <= 32) < .75*len(bins):
+            scores = lengths + .01*np.add.reduceat(np.take([0, 3, 6, 15, 24], depth), starts)
+            valid = ((lengths >= 24) & (ends-starts+1 >= .8*lengths) &
+                     (mg >= .2*lengths) & (scores > score))
+            candidates = np.flatnonzero(valid)
+            for i in candidates[np.argsort(-scores[candidates])]:
+                a, b, p = index[starts[i]], index[ends[i]], phase[starts[i]]
+                angle = theta[a:b+1] + p*SPIRAL_STEP
+                r = radius[a:b+1]
+                winding = np.unwrap(np.arctan2(sign*oy+r*np.sin(angle), ox+r*np.cos(angle)))
+                if np.any(np.diff(winding) < -1e-6) or winding[-1]-winding[0] < max(
+                        np.deg2rad(72), .8*len(r)*SPIRAL_STEP)-1e-9:
                     continue
-                third = len(edge)//3
-                middle = np.zeros(len(edge), dtype=bool)
-                middle[third:-third] = True
-                known = np.isfinite(edge)
-                if edge[known & ~middle].mean() - edge[known & middle].mean() > 18:
-                    continue
-                # A short convex bow can have less than 18 nmi of radial
-                # relief. Its three edge centroids turn against the spiral.
-                if lengths[idx] <= 60:
-                    arc = edge*unit[directions]
-                    left = np.nanmean(arc[:third])
-                    mid = np.nanmean(arc[third:-third])
-                    right = np.nanmean(arc[-third:])
-                    if ((mid-left).conjugate()*(right-mid)).imag <= 0:
-                        continue
-                u, v = x[points]-cx, y[points]-cy
-                valid = (u != 0) | (v != 0)
-                az = np.sort(np.degrees(np.arctan2(v[valid], u[valid])))
-                if az.size and 360 - np.diff(az, append=az[0]+360).max() >= 65:
-                    break
-            else:
-                continue
-            a, b = starts[idx], ends[idx]
-            axis = p[phase[a], k[a]:k[b]+1]
-            score, focus = scores[idx], (oy, ox)
-            wraps = len(axis)/120
-            edges = np.flatnonzero(np.diff(axis <= -69.5, prepend=False, append=False))
-            cold = (edges[1::2]-edges[::2]).max(initial=0)
-            bonus = .5 if wraps >= .4 and cold >= .4*len(axis) else 0.
-            best.update(wraps=wraps, cold_bonus=bonus, CF=min(5., band_number(wraps)+bonus),
-                        focus_offset_nmi=[ox, -oy], rotation="CCW" if sign == 1 else "CW")
-            ruler = dict(focus_offset_nmi=[float((x0-cx)*step), float((cy-y0)*step)],
-                         rotation=best["rotation"], phase_deg=int(phase[a])*6,
-                         outer_nmi=float(outer), start_idx=int(k[a]), end_idx=int(k[b]))
-            if bonus:
-                j = 2*(edges[1::2]-edges[::2]).argmax()
-                ruler.update(cold_start_idx=int(k[a]+edges[j]), cold_end_idx=int(k[a]+edges[j+1]-1))
-            best["ruler"] = ruler
-
-    pad = int(np.ceil((outer_scale*outer+25)/step))-min(cy, cx)+2
-    pad = max(0, pad)
-    field = np.pad(t.astype(np.float32, copy=False), pad, constant_values=np.nan)
-    cy, cx = cy+pad, cx+pad
-    for sign in ((1, -1) if abs(lat) < 2 else (1 if lat >= 0 else -1,)):
-        search([(y, x) for y in (0, -16, 16) for x in (0, -16, 16)], sign)
-        fy, fx = focus
-        search([(fy+y, fx+x) for y, x in ((0, 7), (0, -7), (7, 0), (-7, 0))], sign)
-        if score and focus != (0, 0):
-            fy, fx = focus
-            search([(fy+y, fx+x) for y in (-4, 4) for x in (-4, 4)], sign)
+                score = scores[i]
+                wraps = len(r)/120
+                cold = np.flatnonzero(np.diff(tracks[p, a:b+1] <= -69.5, prepend=False, append=False))
+                spans = cold[1::2]-cold[::2]
+                bonus = .5 if wraps >= .4 and spans.max(initial=0) >= .4*len(r) else 0.
+                ruler = dict(focus_offset_nmi=[ox, oy], rotation="CCW" if sign == 1 else "CW",
+                             phase_deg=int(p)*3, outer_nmi=float(outer), start_idx=int(a), end_idx=int(b))
+                if bonus:
+                    j = 2*spans.argmax()
+                    ruler.update(cold_start_idx=int(a+cold[j]), cold_end_idx=int(a+cold[j+1]-1))
+                best.update(wraps=wraps, cold_bonus=bonus, CF=min(5., band_number(wraps)+bonus),
+                            focus_offset_nmi=[ox, oy], rotation=ruler["rotation"], ruler=ruler)
+                break
     return best
 
 
@@ -1506,7 +1453,7 @@ def measure(args, parser, interactive=False):
             if not circular or np.hypot(dx, dy) <= search*NMI_KM:
                 candidate = xy_to_latlon(dx, -dy, *origin)
                 check = hsd.sample(frames, *grid(candidate, radius, step))
-                result = eye(check, step)
+                result = eye(check, step, require_warm=True)
                 if result is not None:
                     return result, candidate, check
         return None, origin, field
@@ -1591,7 +1538,7 @@ def measure(args, parser, interactive=False):
         target = info["raw_center" if key == "vis_fix" else "advected_center"]
         try:
             field = sample_target(target)
-            if allow_eye:
+            if auto and allow_eye:
                 report, center, t = try_eye(field, target, 15, circular=True)
             else:
                 center, t = target, field
@@ -1603,8 +1550,8 @@ def measure(args, parser, interactive=False):
             diagnostics["_panel"] = panel
         skipped = "microwave_fix" if key == "mw_fix" else key
 
-    if not allow_eye or (check_eye and not auto and source == "initial_guess"):
-        # Classify the supplied center without attributing a relocation to IR.
+    if report is None and check_eye and (not auto or not allow_eye or source == "initial_guess"):
+        # Only a fixed center may use a cloud-filled eye.
         report = eye(t, step)
     if diagnostics and source == "initial_guess":
         print("辅助定心未采用，保留初猜中心，详见 JSON 中的 reason", file=sys.stderr)

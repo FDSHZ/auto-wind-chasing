@@ -35,6 +35,23 @@ def rainband(degrees, temp=-48., gap=20):
 
 
 class Patterns(unittest.TestCase):
+    def test_radial_runs_keep_their_own_ridges(self):
+        polar = np.array([[18, -45, -45, 18, -72, -72, 18],
+                          [18, -72, -72, np.nan, 18, 18, 18],
+                          [18, -72, -65, np.nan, 18, 18, 18],
+                          [18, -65, -65, -65, -65, -65, -65]])
+        az, inner, _, ridge = dt.band_edges(polar, 1)
+        np.testing.assert_array_equal(az, [0, 0, 2])
+        np.testing.assert_array_equal(inner, [.5, 3.5, .5])
+        np.testing.assert_array_equal(ridge, [-45, -72, -72])
+
+    def test_isolated_bubble_near_center(self):
+        for distance in (18, 22, 25):
+            with self.subTest(distance=distance):
+                field = np.where(np.hypot(X-distance, Y) <= 15, -72., 18.)
+                self.assertIsNone(dt.curved_band(field, .5, 15)["CF"])
+                self.assertEqual(dt.classify(field, .5, 15)["pattern"], "shear")
+
     def test_convex_back_and_missing_outer_flank(self):
         y, x = Y[::2, ::2], X[::2, ::2]
         for width in (20, 60):
@@ -76,7 +93,17 @@ class Patterns(unittest.TestCase):
             mask |= (theta < 1.42*2*np.pi) & (abs(r-radius) < 5)
         result = dt.curved_band(np.where(mask, -72., 18.), .5, 20)
         self.assertEqual(result["CF"], 5.)
+        self.assertAlmostEqual(result["wraps"], 1.42, delta=.06)
         self.assertLessEqual(np.hypot(*result["focus_offset_nmi"]), 25)
+        ruler = result["ruler"]
+        x, y = ruler["focus_offset_nmi"]
+        theta = dt.SPIRAL_STEP*np.arange(ruler["start_idx"], ruler["end_idx"]+1)
+        radius = ruler["outer_nmi"]*np.exp(-dt.SPIRAL_PITCH*theta)
+        self.assertGreater(radius.min(), np.hypot(x, y)+5)
+        angle = theta+np.radians(ruler["phase_deg"])
+        az = np.unwrap(np.arctan2(y+radius*np.sin(angle), x+radius*np.cos(angle)))
+        self.assertTrue((np.diff(az) > 0).all())
+        self.assertGreaterEqual(np.ptp(az), .8*np.ptp(theta))
 
     def test_eye_and_outer_band(self):
         t = rainband(180)
