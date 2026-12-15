@@ -18,9 +18,12 @@ CACHE = BASE / "缓存"
 KONG_REY = [(16.6, 131.5), (16.8, 129.8), (16.9, 128.6),
             (17.3, 127.5), (18.2, 126.2), (18.9, 125.1)]
 START = rules.instant("2024-10-27T12:00Z")
-SEGMENTS = {"20210417_1800": (4, 5), "20240903_0600": (3, 4), "20240913_1800": (3,),
+SEGMENTS = {"20210417_1800": (4, 5), "20240903_0600": (3, 4), "20240905_1800": (2, 3),
+            "20240906_0000": (2, 3), "20240913_1800": (3,),
             "20241027_1200": (4,), "20241028_0000": (4,), "20241028_1200": (4,),
             "20241029_0000": (4,), "20241029_1200": (3, 4), "20241030_0000": (3, 4)}
+VIS_CASES = [("2024-09-06T00:00Z", (35.9, 147.8), "day_b04", 4),
+             ("2024-09-05T18:00Z", (34.7, 146.2), "night_b07_b13", 7)]
 
 
 def required(path):
@@ -54,22 +57,33 @@ class CachedBenchmark(unittest.TestCase):
                 path = CACHE / Path(hsd.segment_url(now, 13, seg)).name
                 if path.is_file():
                     cls.frames[path] = pool.submit(hsd.read_hsd, path)
+        for utc, _, _, band in VIS_CASES:
+            now = rules.instant(utc)
+            for minutes in (20, 10, 0):
+                slot = now - timedelta(minutes=minutes)
+                for b in (band, 13):
+                    path = CACHE / Path(hsd.segment_url(slot, b, 2)).name
+                    if path.is_file() and path not in cls.frames:
+                        cls.frames[path] = pool.submit(hsd.read_hsd, path)
         cls.addClassCleanup(cls.frames.clear)
 
     def setUp(self):
+        self._read_hsd = hsd.read_hsd
+        self._vis_fix = dt.vis_fix
         for target in ("socket.socket.connect", "urllib.request.urlopen", "hsd_inputs.fetch",
                        "ascat_nrt.request", "dvorak_dt.microwave_fix", "dvorak_dt.vis_fix"):
             self.enterContext(patch(target, side_effect=AssertionError(target)))
-        self.enterContext(patch.object(hsd, "read_hsd", lambda path: self.frames[path].result()))
+        self.enterContext(patch.object(hsd, "read_hsd",
+                                       lambda path: self.frames[path].result() if path in self.frames else self._read_hsd(path)))
 
-    def measure(self, now, center, history=None, seed=None):
+    def measure(self, now, center, history=None, seed=None, *, pattern="auto", vis_fix=False):
         paths = [required(CACHE / Path(hsd.segment_url(now, 13, seg)).name)
                  for seg in SEGMENTS[now.strftime("%Y%m%d_%H%M")]]
         tracking = history is not None
         args = argparse.Namespace(utc=now.isoformat(), center=center, local=paths, cache=CACHE,
-                                  pattern="auto", no_auto_eye=False, search=45, output=None,
+                                  pattern=pattern, no_auto_eye=False, search=45, output=None,
                                   storm="T2421" if tracking else None, seed=seed, no_panel=True,
-                                  ascat_fix=tracking, ascat_hours=5.)
+                                  ascat_fix=tracking, ascat_hours=5., vis_fix=vis_fix)
         with patch.object(dt, "fix_history", return_value=history):
             return dt.measure(args, argparse.ArgumentParser())[0]
 
@@ -78,13 +92,27 @@ class CachedBenchmark(unittest.TestCase):
         self.assertEqual((report["center_source"], report["pattern"], report["CF"]),
                          ("ir_eye", "eye", 7.5))
 
-    def test_early_shear(self):
+    def test_early_shear_and_curved_band(self):
         for utc, center in [("2024-09-03T06:00Z", (18.6, 119.0)),
                             ("2024-09-13T18:00Z", (24.2, 134.8))]:
             with self.subTest(utc=utc):
                 report = self.measure(rules.instant(utc), center)
                 self.assertEqual(report["pattern"], "shear")
                 self.assertIsNotNone(report["CF"])
+        curved = self.measure(rules.instant("2024-09-13T18:00Z"), (25.0, 133.1), pattern="curved")
+        self.assertEqual(curved["pattern"], "curved_band")
+        self.assertGreaterEqual(curved["wraps"], .20)
+        self.assertIsNotNone(curved["CF"])
+
+    def test_vis_cloud_motion_day_and_night(self):
+        with (patch.object(dt, "vis_fix", self._vis_fix),
+              patch.object(hsd, "fetch", lambda url, cache, **_: required(Path(cache) / Path(url).name))):
+            for utc, center, mode, _ in VIS_CASES:
+                with self.subTest(mode=mode):
+                    report = self.measure(rules.instant(utc), center, vis_fix=True)
+                    self.assertEqual(report["center_source"], "vis_cloud_motion")
+                    self.assertTrue(report["vis_fix"]["used"])
+                    self.assertEqual(report["vis_fix"]["mode"], mode)
 
     def test_kong_rey(self):
         orbits = local_orbits()
