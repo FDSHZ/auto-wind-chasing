@@ -180,12 +180,14 @@ def trend_baseline(frames):
     return next((s for age, s, _ in frames if 5.5 <= age <= 25.5), None)
 
 
-def auto_trend(current, frames):
+def auto_trend(current, frames, *, ignore_raw=False):
     base = trend_baseline(frames)
     if not base:
         return None
 
     def change(old, key):
+        if ignore_raw and key == "raw_dt":
+            return 0.
         if current.get(key) is None or old.get(key) is None:
             return 0.
         return current[key] - old[key]
@@ -270,26 +272,47 @@ def analyze(history, data):
             current = pattern_features(current, dict(data, CF=cf))
             data = dict(data, structure=current)
 
+    def forecast(trend):
+        rate = data.get("rate") or rate_for(history, trend)
+        if not prev:
+            met = 1.
+        elif old:
+            met = bounded(old["FT"] + {"D": 1, "W": -1, "S": 0}[trend] * RATES[rate])
+        elif age < 24:
+            met = advance(dict(history[0], trend=trend, rate=rate), now)
+        else:
+            met = prev["FT"]
+        return rate, met
+
     trend = data.get("trend")
     trend_source = "manual"
     if trend is None:
         trend = auto_trend(current, frames)
-        if trend:
-            trend_source = "auto"
-            triggers.append("自动趋势 " + trend)
-        else:
-            trend_source = "default"
-            trend = "D" if first_day else "S"
-    rate = data.get("rate") or rate_for(history, trend)
-    if not prev:
-        met = 1.
-    elif old:
-        met = bounded(old["FT"] + {"D": 1, "W": -1, "S": 0}[trend] * RATES[rate])
-    elif age < 24:
-        met = advance(dict(history[0], trend=trend, rate=rate), now)
-    else:
-        met = prev["FT"]
+        trend_source = "auto" if trend else "default"
+        trend = trend or ("D" if first_day else "S")
+    rate, met = forecast(trend)
+    suspect = False
+    if (prev and dt is None and not ccc and not data.get("unclear_dt")
+            and data.get("center_source") == "initial_guess" and current
+            and current.get("mg_frac", 0) >= .85
+            and current.get("core_p10_c") is not None and current["core_p10_c"] <= -75):
+        # A spurious W can lower MET enough to hide the drop. Test the
+        # structure-only forecast before accepting that weakening signal.
+        candidate = trend
+        if trend_source == "auto" and trend == "W":
+            candidate = auto_trend(current, frames, ignore_raw=True)
+        candidate_rate, baseline = forecast(candidate)
+        mature = baseline >= 4 or any(ref and ref["FT"] >= 4 for ref in
+                                      (old, reference(history, now, 18), reference(history, now, 12)))
+        if mature and (cf is None or baseline - cf >= 1):
+            suspect = True
+            trend, rate, met = candidate, candidate_rate, baseline
+    if trend_source == "auto":
+        triggers.append("自动趋势 " + trend)
+    if prev and not old and age >= 24:
         triggers.append("缺少 24h 记录，MET 暂取前次 FT")
+    if suspect:
+        triggers.append("无物理定心且深对流维持，DT 存疑回退")
 
     triggers.extend(pattern_triggers)
     bf = data.get("bf") or 0.
@@ -317,7 +340,7 @@ def analyze(history, data):
         pt = grade(pt)
     if dt is not None:
         dt = grade(dt)
-    clear = dt is not None and not data.get("unclear_dt") and not ccc
+    clear = dt is not None and not data.get("unclear_dt") and not ccc and not suspect
     if ccc:
         dt = pt = None
         base = next((row for row in reversed(history) if not row.get("ccc")), None)

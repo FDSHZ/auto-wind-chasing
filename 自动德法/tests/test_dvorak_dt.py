@@ -78,7 +78,20 @@ class TestDT(unittest.TestCase):
             self.assertAlmostEqual(result["distance_nmi"], 30, delta=.5)
         self.assertIsNone(d.embc(np.where(R < 20, -25., -45.), .5)["CF"])
         self.assertIsNone(d.embc(np.where(R < 2, 5., -45.), .5)["CF"])
-        self.assertEqual(d.embc(np.where(R < 10, -25., -45.), .5)["CF"], 3.5)
+        self.assertIsNone(d.embc(np.where(R < 10, -25., -45.), .5)["CF"])
+        self.assertEqual(set(d.EMBC), {"W", "B", "LG", "MG", "DG"})
+
+    def test_short_cold_band_fallback(self):
+        field = np.full_like(R, 15.)
+        for cut, wraps, cf, expected in [(-41.5, .37, 3., "shear"), (-53.5, .37, 3., "shear"),
+                                         (-30.5, .37, 3., "curved_band"), (-41.5, .38, 3., "curved_band"),
+                                         (-41.5, .37, 2., "curved_band"), (-41.5, .37, None, "curved_band")]:
+            band = dict(pattern="curved_band", band_cut=cut, wraps=wraps, CF=2.)
+            with (self.subTest(cut=cut, wraps=wraps, cf=cf),
+                  patch.object(d, "curved_band", return_value=band),
+                  patch.object(d, "shear", return_value=dict(pattern="shear", CF=cf))):
+                self.assertEqual(d.classify(field, .5, 20)["pattern"], expected)
+                self.assertIs(d.classify(field, .5, 20, "curved"), band)
 
     def test_shear_ignores_small_warm_fragment(self):
         t = np.where(np.hypot(X-60, Y) < 30, -65., 15.)

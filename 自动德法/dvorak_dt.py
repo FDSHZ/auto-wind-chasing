@@ -31,7 +31,7 @@ GRAY = [85, 135, 255, 0, 160, 110, 60, 202, 242]
 EYE = {"CMG": (30, 6.5), "W": (30, 6), "B": (30, 5.5), "LG": (24, 5),
        "MG": (24, 4.5), "DG": (18, 4.5), "OW": (18, 4)}
 EMBC = {"W": (36, 5), "B": (36, 5), "LG": (30, 4.5), "MG": (30, 4),
-        "DG": (24, 4), "OW": (24, 3.5)}
+        "DG": (24, 4)}
 # Columns run from WMG to W.
 EA = {"OW": (0, -.5), "DG": (0, 0, -.5), "MG": (0, 0, -.5, -.5),
       "LG": (.5, 0, 0, -.5, -.5), "B": (1, .5, 0, 0, -.5, -.5),
@@ -430,20 +430,6 @@ def embc(t, step):
         depths[level] = depth
         if selected is None and depth >= minimum:
             selected, cf = level, value
-    # OW can include cool ocean. Require DG area in the same OW component
-    # near the CSC, even if a distant storm shares the cool background.
-    if selected == "OW":
-        local = distance <= 45
-        dg = (t <= -30.5) & local
-        valid = False
-        if (t[tuple(mid)] <= -20 and np.mean(t[distance <= 6] <= -20) >= .9
-                and dg[distance <= 24].mean() >= .6 and dg.sum()*step**2 >= 350):
-            for runs in components((t < 9) & local):
-                if any(row == mid[0] and a <= mid[1] < b for row, a, b in runs):
-                    valid = sum(dg[row, a:b].sum() for row, a, b in runs)*step**2 >= 350
-                    break
-        if not valid:
-            selected = cf = None
     ruler = {}
     if selected:
         outside = ~(t < CUTS[LEVELS.index(selected)])
@@ -1457,6 +1443,10 @@ def classify(t, step, lat, pattern="auto", allow_embc=None, no_bf=False, detecte
     result = curved_band(t, step, lat)
     if result["CF"] is None:
         result = shear(t, step)
+    elif result.get("band_cut", -30.5) < -30.5 and result["wraps"] < .38:
+        wind = shear(t, step)
+        if wind["CF"] is not None and wind["CF"] > result["CF"]:
+            result = wind
     if alternatives:
         alternatives["fallback"] = result
         if allow_eye and "eye" in alternatives:

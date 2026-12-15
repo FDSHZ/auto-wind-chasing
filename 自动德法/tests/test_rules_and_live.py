@@ -93,6 +93,41 @@ class Bulletin(unittest.TestCase):
 
 
 class Rules(unittest.TestCase):
+    def test_unanchored_drop(self):
+        history = rows((0, 5.), (12, 4.5))
+        history[0]["structure"] = dict(raw_dt=5., mg_frac=.95, core_p10_c=-80.)
+        data = dict(utc=at(24), pattern="shear", CF=3.5, center_source="initial_guess",
+                    structure=dict(raw_dt=3.5, mg_frac=.85, core_p10_c=-75.))
+        result = r.analyze(history, data)
+        self.assertEqual((result["trend"], result["dt_clear"], result["MET"], result["FT"]),
+                         ("S", False, 5., 5.))
+        self.assertIn("初选 MET", result["triggers"])
+        self.assertEqual(result["inputs"]["structure"]["raw_dt"], 3.5)
+        self.assertFalse(result["ccc"])
+        self.assertIn("初选 PT", r.analyze(history, dict(data, pt=4.5))["triggers"])
+        missing = r.analyze(history, dict(data, CF=None, structure=dict(data["structure"], raw_dt=None)))
+        self.assertIn("无物理定心且深对流维持，DT 存疑回退", missing["triggers"])
+        for overrides in (dict(manual_dt=4.), dict(unclear_dt=True), dict(ccc=True)):
+            row = r.analyze(history, dict(data, **overrides))
+            self.assertNotIn("无物理定心且深对流维持，DT 存疑回退", row["triggers"])
+        for source in ("ascat_llcc", "mw_archer", "vis_cloud_motion", "ir_eye"):
+            with self.subTest(source=source):
+                row = r.analyze(history, dict(data, center_source=source))
+                self.assertEqual((row["trend"], row["dt_clear"], row["FT"]), ("W", True, 3.5))
+        for change in (dict(mg_frac=.849), dict(core_p10_c=-74.9), dict(core_p10_c=None)):
+            with self.subTest(change=change):
+                row = r.analyze(history, dict(data, structure=dict(data["structure"], **change)))
+                self.assertEqual((row["trend"], row["dt_clear"], row["FT"]), ("W", True, 3.5))
+
+    def test_unanchored_maturity_and_drop_thresholds(self):
+        data = dict(utc=at(24), center_source="initial_guess", trend="S",
+                    structure=dict(mg_frac=.9, core_p10_c=-80.))
+        for old, recent, cf, clear in [(3.5, 3.5, 2.5, True), (3.5, 4., 2.5, False),
+                                       (4., 3.5, 3., False), (4., 4., 3.5, True)]:
+            with self.subTest(old=old, recent=recent, cf=cf):
+                row = r.analyze(rows((0, old), (12, recent)), dict(data, CF=cf))
+                self.assertEqual(row["dt_clear"], clear)
+
     def test_eye_history(self):
         now = BASE + 24*r.HOUR
         self.assertTrue(r.eye_allowed([dict(utc=at(18), FT=1, seeded=True)], now))
