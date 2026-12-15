@@ -557,7 +557,7 @@ def curved_band(t, step, lat):
     if not levels:
         return best
     outer = min(180., min(cy, cx)*step+25)
-    theta = np.arange(0, np.log(outer/5)/SPIRAL_PITCH, SPIRAL_STEP)
+    theta = np.arange(0, np.log(outer/6)/SPIRAL_PITCH, SPIRAL_STEP)
     radius = outer*np.exp(-SPIRAL_PITCH*theta)
     distance = np.arange(0, outer+20, step)/step
     dx, dy = (np.rint(v[::3, None]*distance).astype(int) for v in (COS, SIN))
@@ -585,12 +585,14 @@ def curved_band(t, step, lat):
                 for ox, oy, delta, slot, coolest, polar in poles
                 if slot > cut and coolest > core)
     for cut, core_cut, ox, oy, delta, polar in searches:
+        cold = np.isfinite(polar) & (polar <= cut)
+        closed_pit = cold.any(axis=1).all() and cold.argmax(axis=1).max()*step < 20
         az, inner, target, ridge = band_edges(polar, step, cut)
         if len(az) < 24:
             continue
         # Invert the spiral: a matching radius index and azimuth determine phase.
         n = np.count_nonzero(radius > delta+5)
-        tolerance = np.clip(.14*inner, 5., 7.)
+        tolerance = np.minimum(np.clip(.14*inner, 5., 7.), .33*inner)
         first = np.searchsorted(-radius[:n], -target-tolerance)
         stop = np.searchsorted(-radius[:n], -target+tolerance, side="right")
         # A 6° phase on a 3° grid requires equal parity for azimuth and index.
@@ -619,13 +621,26 @@ def curved_band(t, step, lat):
             candidates = np.flatnonzero(valid)
             for i in candidates[np.argsort(-scores[candidates])]:
                 a, b, p = index[starts[i]], index[ends[i]], phase[starts[i]]
-                # The observed edge must also contract, averaged over four
-                # equal groups of hits to smooth individual convective towers.
-                edge = inner[runs[starts[i]:ends[i]+1]]
+                # The observed edge must contract proportionally to the model spiral,
+                # averaged over four equal groups of hits to smooth convective towers.
+                hits = runs[starts[i]:ends[i]+1]
+                edge = inner[hits]
+                model = radius[index[starts[i]:ends[i]+1]]
                 bounds = np.arange(5)*len(edge)//4
-                means = np.add.reduceat(edge, bounds[:-1])/np.diff(bounds)
-                if edge.min() <= delta or np.any(np.diff(means) > -step):
+                counts = np.diff(bounds)
+                means = np.add.reduceat(edge, bounds[:-1])/counts
+                model_means = np.add.reduceat(model, bounds[:-1])/counts
+                drop = model_means[0]-model_means[-1]
+                if (edge.min() <= max(delta, 5.5) or np.any(np.diff(means) > -step)
+                        or means[0]-means[-1] < .55*drop
+                        or (closed_pit and (b-a+1) < 120)):
                     continue
+                if delta > 0:
+                    hit_ang = az[hits]*SPIRAL_STEP
+                    csc_r = np.hypot(ox+edge*np.cos(hit_ang), oy+edge*np.sin(hit_ang))
+                    csc_means = np.add.reduceat(csc_r, bounds[:-1])/counts
+                    if csc_means[0]-csc_means[-1] < .45*drop:
+                        continue
                 angle = theta[a:b+1] + 2*p*SPIRAL_STEP
                 r = radius[a:b+1]
                 winding = np.unwrap(np.arctan2(sign*oy+r*np.sin(angle), ox+r*np.cos(angle)))

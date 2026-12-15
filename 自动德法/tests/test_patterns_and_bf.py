@@ -93,6 +93,13 @@ class Patterns(unittest.TestCase):
                 self.assertIsNone(dt.curved_band(field, .5, 15)["CF"])
                 self.assertEqual(dt.classify(field, .5, 15)["pattern"], "shear")
 
+    def test_small_mg_pit_inside_cdo_rejected(self):
+        for a, b, dx, dy in ((7, 7, 0, 0), (9, 9, 0, 0), (11, 8, 0, 0), (10, 7, 2, -1)):
+            with self.subTest(a=a, b=b, dx=dx, dy=dy):
+                pit = ((X-dx)/a)**2 + ((Y-dy)/b)**2 < 1
+                field = np.where(pit, -46., np.where(R < 55, -70., 18.))
+                self.assertIsNone(dt.curved_band(field, .5, 15)["CF"])
+
     def test_convex_back_and_missing_outer_flank(self):
         y, x = Y[::2, ::2], X[::2, ::2]
         for width in (20, 60):
