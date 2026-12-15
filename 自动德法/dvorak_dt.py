@@ -1,7 +1,8 @@
 """Single-frame BD diagnostics. Arrays have north at the top and odd side length."""
 import argparse
 from collections import namedtuple
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, ExitStack
+from tempfile import TemporaryDirectory
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from urllib.error import HTTPError
@@ -1782,7 +1783,142 @@ def catchup(args, parser, current):
     return fills, images
 
 
-def interactive_args(entry):
+def replay_points(track, step=6., start=None, end=None):
+    lower = rules.instant(start) if start else None
+    upper = rules.instant(end) if end else None
+    if lower and upper and lower > upper:
+        raise ValueError("--start 不能晚于 --end")
+    operational = rules.instant("2015-07-07T00:00Z")
+    started = lower is not None or track["source"] != "jtwc"
+    eligible = []
+    for point in track["points"]:
+        time = rules.instant(point["utc"])
+        status = point.get("status", "")
+        if upper is None and (point.get("storm_class") == 6 or status in {"EX", "ET", "LO", "MD", "DS"}):
+            break
+        if upper and time > upper:
+            break
+        if time < operational or (lower and time < lower) or not hsd.on_disk(point["lat"], point["lon"]):
+            continue
+        if not started:
+            if status in ("", "DB") and (point.get("wind_kt") or 0) < 20:
+                continue
+            started = True
+        eligible.append((time, point))
+    if not eligible:
+        return []
+    # Anchor the grid at UTC midnight, retaining the original fixes (no interpolation).
+    origin = eligible[0][0].replace(hour=0, minute=0, second=0, microsecond=0)
+    interval = step * 3600
+    aligned = [point for time, point in eligible if (time-origin).total_seconds() % interval < 1e-6]
+    if aligned and 86400 % interval == 0:
+        return aligned
+    selected = []
+    last = None
+    for time, point in eligible:
+        if last is None or (time-last).total_seconds() >= interval:
+            selected.append(point)
+            last = time
+    return selected
+
+
+def replay_seed(source, wind, report, args):
+    # Mirror record()'s automatic BDO start for an empty history.
+    if args.init or args.seed is not None or wind is None or wind < 35:
+        return args.seed
+    if (report["pattern"] == "eye" and report.get("cold_start_ok", True)
+            and not (args.ccc or args.unclear_dt)
+            and (args.manual_dt is not None or report.get("CF") is not None)):
+        return None
+    table = rules.JMA if source == "jma" else rules.WIND
+    index = min(range(len(table)), key=lambda i: abs(table[i]-wind))
+    return [1 + index/2]
+
+
+def measure_replay(args, parser, target):
+    for time in hsd.nearby_times(target):
+        args.utc = rules.stamp(time.isoformat())
+        try:
+            return measure(args, parser)
+        except HTTPError as exc:
+            if exc.code not in (403, 404):
+                raise
+    return None, None
+
+
+def replay(args, parser, track):
+    points = replay_points(track, args.step, args.start, args.end)
+    total = len(points)
+    summary = dict(source=track["source"], storm=args.storm, total_frames=total,
+                   processed_frames=0, skipped_frames=0, failed_frames=0, last_frame=None)
+    _, rows = rules.load_history(args.storm, args.history_file)
+    completed = [rules.instant(row["utc"]) for row in rows if not row.get("seeded")]
+    with ExitStack() as stack:
+        directory = None
+        # Give read-only simulations a private, cumulative history for measure and record.
+        if args.dry_run or args.history_file:
+            directory = Path(stack.enter_context(TemporaryDirectory()))
+            history = directory / (args.storm + ".json")
+            history.write_text(json.dumps(rows, allow_nan=False), encoding="utf-8")
+        for index, point in enumerate(points, 1):
+            target = rules.instant(point["utc"])
+            progress = f"[{index}/{total}]"
+            if not args.init and any(abs(time-target) <= 1.5*rules.HOUR for time in completed):
+                summary["skipped_frames"] += 1
+                print(f"{progress} 跳过已完成 {point['utc']}", file=sys.stderr)
+                continue
+            frame = argparse.Namespace(**vars(args))
+            frame.center = [point["lat"], point["lon"]]
+            if args.output and total > 1:
+                frame.output = args.output.with_name(f"{args.output.stem}_{target:%Y%m%d_%H%M}{args.output.suffix}")
+            if directory:
+                frame.history_file = history
+            if summary["processed_frames"]:
+                frame.init, frame.seed = False, None
+            try:
+                report, field = measure_replay(frame, parser, target)
+            except (OSError, HTTPException, EOFError, struct.error, ValueError) as exc:
+                reason = str(exc)
+                report = None
+            else:
+                reason = "目标及邻近影像均缺帧"
+            if report is None:
+                summary["failed_frames"] += 1
+                print(f"{progress} 警告：{point['utc']} {reason}，跳过", file=sys.stderr)
+                continue
+            if not rows and not summary["processed_frames"]:
+                frame.seed = replay_seed(track["source"], point.get("wind_kt"), report, frame)
+            if directory:
+                frame.history_file, frame.dry_run = None, False
+            finish_frame(frame, parser, report, field, directory)
+            summary["processed_frames"] += 1
+            last = {key: report[key] for key in ("FT", "CI", "pattern", "png")}
+            last["center_source"] = report.get("center_source", "initial_guess")
+            last["utc"] = rules.stamp(report["utc"])
+            summary["last_frame"] = last
+            print(f"{progress} {last['utc']} -> {last['FT']}/{last['CI']} "
+                  f"({last['pattern']}, {last['center_source']})", file=sys.stderr)
+    return summary
+
+
+def interactive_args(entry, tracks=None):
+    if entry == "3":
+        value = input("JMA 编号、JTWC 编号或本地路径文件：").strip()
+        if not Path(value).is_file() and not Path(value).drive:
+            value = " ".join(shlex.split(value))
+        track = hsd.replay_track(value)
+        if tracks is not None:
+            tracks[value] = track
+        points = replay_points(track)
+        if points:
+            print(f"默认复盘 {points[0]['utc']} 至 {points[-1]['utc']}，共 {len(points)} 帧")
+        else:
+            print("默认范围内无有效帧，可指定 --start 或 --end")
+        storm = input(f"风暴 ID（回车使用 {track['storm']}）：").strip() or track["storm"]
+        options = shlex.split(input("规则/复盘参数（回车每 6 小时自动定心，可加 --step、--start、--end、--no-auto-fix）："))
+        if not any(f in options for f in ("--no-auto-fix", "--ascat-fix", "--mw-fix", "--vis-fix")):
+            options.append("--auto-fix")
+        return ["--replay", value, "--storm", storm, *options]
     utc = "latest"
     args = []
     storm = ""
@@ -1834,7 +1970,11 @@ def main():
     parser.add_argument("--utc", default="latest")
     parser.add_argument("--center", nargs=2, type=float)
     parser.add_argument("--list-storms", action="store_true")
-    parser.add_argument("--interactive")
+    parser.add_argument("--interactive", help="回车运行舒力基示例，1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘")
+    parser.add_argument("--replay", help="历史风暴编号或路径文件")
+    parser.add_argument("--step", type=float, default=6.)
+    parser.add_argument("--start")
+    parser.add_argument("--end")
     parser.add_argument("--print-bulletin", action="store_true", help="向 stderr 输出 SATFIX 报文")
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--no-panel", action="store_true", help="关闭物理定心证据副图")
@@ -1870,8 +2010,20 @@ def main():
     parser.add_argument("--no-auto-eye", action="store_true")
     parser.add_argument("--search", type=float, default=45, help="搜眼半宽 nmi")
 
+    tracks = {}
+
     def parse_args(options=None):
         args = parser.parse_args(options)
+        if not 0 < args.step < float("inf"):
+            parser.error("--step 须为有限正数")
+        if args.replay is not None:
+            if args.local or args.catchup:
+                parser.error("--replay 不能与 --local 或 --catchup 同用")
+            if not 0 <= args.search <= 100:
+                parser.error("搜眼范围须为 0–100 nmi")
+            if args.replay not in tracks:
+                tracks[args.replay] = hsd.replay_track(args.replay)
+            args.storm = args.storm or tracks[args.replay]["storm"]
         if args.no_auto_fix:
             args.auto_fix = args.ascat_fix = args.mw_fix = args.vis_fix = False
         elif args.auto_fix:
@@ -1907,7 +2059,7 @@ def main():
     preview = args.preview
     if interactive:
         with redirect_stdout(sys.stderr):
-            options = interactive_args(args.interactive)
+            options = interactive_args(args.interactive, tracks)
         if options is None:
             return
         if args.no_auto_fix:
@@ -1919,6 +2071,12 @@ def main():
         if args.no_panel:
             options.append("--no-panel")
         args = parse_args(options)
+    if args.replay is not None:
+        summary = replay(args, parser, tracks[args.replay])
+        print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
+        if (preview or args.preview) and summary["last_frame"]:
+            subprocess.run(["/usr/bin/open", summary["last_frame"]["png"]], check=True)
+        return
     if not args.center:
         parser.error("请指定 --center 纬度 经度")
     if args.auto_fix and args.storm and args.local and local_time(args.utc) is None:
@@ -1931,6 +2089,15 @@ def main():
     report, t = measure(args, parser, interactive)
     if report is None:
         return
+    finish_frame(args, parser, report, t)
+    if interactive or args.print_bulletin:
+        print(report["bulletin"], file=sys.stderr)
+    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+    if preview:
+        subprocess.run(["/usr/bin/open", report["png"]], check=True)
+
+
+def finish_frame(args, parser, report, t, directory=None):
     panel = report.pop("_panel", None)
     if args.storm:
         inputs = {k: vars(args)[k] for k in ("trend", "rate", "bf", "pt", "manual_dt",
@@ -1943,7 +2110,7 @@ def main():
             apply_row(frame, row, args.storm)
             render(Path(frame["png"]), field, frame["center"], .5, frame)
 
-        row = rules.record(args.storm, inputs, seed=args.seed, dry_run=args.dry_run,
+        row = rules.record(args.storm, inputs, seed=args.seed, dry_run=args.dry_run, directory=directory,
                            history_file=args.history_file, backfills=fills, on_backfill=draw_fill)
         apply_row(report, row, args.storm)
         if args.catchup:
@@ -1958,11 +2125,6 @@ def main():
         render(path, t, report["center"], .5, report)
     finally:
         report.pop("_panel", None)
-    if interactive or args.print_bulletin:
-        print(report["bulletin"], file=sys.stderr)
-    print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
-    if preview:
-        subprocess.run(["/usr/bin/open", str(path)], check=True)
 
 
 if __name__ == "__main__":

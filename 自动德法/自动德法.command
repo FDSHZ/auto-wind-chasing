@@ -29,7 +29,7 @@ cleanup() {
 trap cleanup EXIT
 
 if (( !demo )); then
-  print -u2 "回车运行舒力基示例，1 查询活跃风暴，2 指定历史时次"
+  print -u2 "回车运行舒力基示例，1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘"
   print -u2 "也可直接拖入同一时次的 .DAT 或 .DAT.bz2 文件"
   IFS= read -r entry
   if [[ -n "$entry" ]]; then

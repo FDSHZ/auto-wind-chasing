@@ -1,0 +1,248 @@
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from zipfile import ZipFile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dvorak_dt as dt
+import dvorak_rules as rules
+import hsd_inputs as hsd
+
+
+HTML = """<title>Digital Typhoon: Typhoon 202630 (CHAMPI) - Detailed Track</title>
+<table><tr><th>Year</th><th>Month</th><th>Day</th><th>Hour (UTC)</th>
+<th>Lat.</th><th>Long.</th><th>Class</th><th>Pressure</th><th>Wind (kt)</th></tr>
+<tr><td>2026</td><td>10</td><td>2</td><td>00</td><td>20.5</td><td>140.0</td>
+<td>3</td><td>990</td><td><b>45</b></td></tr>
+<tr><td>2026</td><td>10</td><td>2</td><td>06</td><td>21</td><td>142</td>
+<td>6</td><td>994</td><td>-</td></tr></table>"""
+
+
+def deck(name="CHAMPI", radius=34):
+    fields = ["WP", "29", "2026100200", "", "BEST", "0", "125S", "1795W",
+              "55", "980", "TS", str(radius)]
+    return ", ".join(fields + [""]*(27-len(fields)) + [name, "D"])
+
+
+BASE = rules.instant("2026-10-02T00:00Z")
+
+
+def point(hour, wind=25, status="TD", **kwargs):
+    return hsd.track_point(BASE + hour*rules.HOUR, 15, 140, wind, status, **kwargs)
+
+
+def track(*points, source="jtwc"):
+    return hsd.make_track(source, "ReplayTest", "", points)
+
+
+class Sources(unittest.TestCase):
+    def test_digital_typhoon(self):
+        for token in ("2630", "t2630", "T2630", "202630"):
+            with patch.object(hsd, "read_feed", return_value=HTML) as fetch:
+                result = hsd.replay_track(token)
+            fetch.assert_called_once_with("https://agora.ex.nii.ac.jp/digital-typhoon/summary/wnp/l/202630.html.en")
+            self.assertEqual(result["storm"], "2630-Champi")
+            self.assertEqual(result["source"], "jma")
+            first, last = result["points"]
+            self.assertEqual(first, hsd.track_point(BASE, 20.5, 140, 45, storm_class=3))
+            self.assertEqual(last["storm_class"], 6)
+            self.assertIsNone(last["wind_kt"])
+            self.assertEqual(dt.replay_points(result), [first])
+            self.assertEqual(dt.replay_points(result, end=last["utc"]), [first, last])
+
+    def test_combined_utc_without_wind(self):
+        html = """<table><tr><th>UTC</th><th>Latitude</th><th>Longitude</th>
+        <th>Pressure</th><th>Class</th></tr><tr><td>2026-10-02 00:00</td>
+        <td>15</td><td>140</td><td>980</td><td>6</td></tr></table>"""
+        data = hsd.parse_digital_typhoon(html, "2630")
+        self.assertEqual(data["storm"], "2630")
+        self.assertEqual(data["points"], [point(0, None, "", storm_class=6)])
+
+    def test_jtwc(self):
+        year = str(datetime.now(timezone.utc).year)
+        for token, filename, code in [
+                ("202629W", "bwp292026", "202629W"), ("2629w", "bwp292026", "202629W"),
+                ("WP292026", "bwp292026", "202629W"), ("29W", "bwp29"+year, year+"29W"),
+                ("202704P", "bsh042027", "202704P"), ("SH072027", "bsh072027", "202707SH"),
+                ("2707S", "bsh072027", "202707S"), ("2707B", "bio072027", "202707B"),
+                ("2707A", "bio072027", "202707A"), ("2707C", "bcp072027", "202707C"),
+                ("2707E", "bep072027", "202707E")]:
+            with patch.object(hsd, "urlopen", return_value=BytesIO(deck("XAVIER").encode())) as fetch:
+                result = hsd.replay_track(token)
+            self.assertEqual(fetch.call_args.args[0],
+                             f"https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{filename[-4:]}/{filename}.dat")
+            self.assertEqual(result["storm"], code+"-Xavier")
+            self.assertEqual(result["source"], "jtwc")
+
+    def test_bdeck_wind_radii_and_name(self):
+        for name in ("INVEST", "NONAME", "UNNAMED", "29"):
+            self.assertEqual(hsd.parse_bdeck(deck(name), "202629W")["storm"], "202629W")
+        result = hsd.parse_bdeck("\n".join(deck(radius=r) for r in (34, 50, 64)), "202629W")
+        self.assertEqual(result["storm"], "202629W-Champi")
+        self.assertEqual(result["points"], [hsd.track_point(BASE, -12.5, -179.5, 55, "TS")])
+
+    def test_fallback(self):
+        data = BytesIO()
+        with ZipFile(data, "w") as archive:
+            archive.writestr("other.dat", "unrelated")
+            archive.writestr("wpdb/BWP292026.DAT", deck())
+        data.seek(0)
+        with patch.object(hsd, "urlopen", side_effect=[OSError(), BytesIO(b"<html>"), data]) as fetch:
+            self.assertEqual(hsd.replay_track("2629W")["storm"], "202629W-Champi")
+        self.assertEqual([call.args[0] for call in fetch.call_args_list], [
+            "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/2026/bwp292026.dat",
+            "https://www.ssd.noaa.gov/PS/TROP/DATA/ATCF/JTWC/bwp292026.dat",
+            "https://www.metoc.navy.mil/jtwc/products/best-tracks/2026/2026s-bwp/bwp2026.zip"])
+
+    def test_files(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "路径 1.txt"
+            path.write_text(deck(), encoding="utf-8")
+            self.assertEqual(hsd.replay_track(str(path))["source"], "jtwc")
+            path.write_text("66666 2630 2 0029 2630 0 6 CHAMPI 20261002\n"
+                            "26100200 002 3 150 1400  990     045\n"
+                            "26100206 002 6 160 1420  994     000", encoding="utf-8")
+            result = hsd.replay_track(str(path))
+            self.assertEqual(result["storm"], "2630-Champi")
+            self.assertEqual(dt.replay_points(result), [point(0, 45, "", storm_class=3)])
+            path.write_text("# comment\nutc,lat,lon,wind\n2026-10-02T06:00Z 15 140\n"
+                            "2026-10-02T00:00Z,15,140,45", encoding="utf-8")
+            result = hsd.replay_track(str(path))
+            rules.validate_seed(result["storm"], False, None)
+            self.assertEqual(result["points"], [point(0, 45, ""), point(6, None, "")])
+
+
+class Selection(unittest.TestCase):
+    def test_cutoffs(self):
+        old = hsd.track_point(rules.instant("2015-07-06T18:00Z"), 15, 140, 35)
+        outside = hsd.track_point(BASE-rules.HOUR*6, 15, 0, 35)
+        weak = point(0, 15, "DB")
+        for status in ("EX", "ET", "LO", "MD", "DS"):
+            stop = point(18, status=status)
+            data = track(old, outside, weak, point(6, 20, "DB"), point(12), stop, point(24))
+            self.assertEqual(dt.replay_points(data), [point(6, 20, "DB"), point(12)])
+            self.assertEqual(dt.replay_points(data, start=weak["utc"], end=stop["utc"]), data["points"][2:-1])
+            self.assertEqual(dt.replay_points(data, start=point(24)["utc"]), [])
+        self.assertEqual(dt.replay_points(track(weak, point(6, 15))), [point(6, 15)])
+
+    def test_grid(self):
+        data = track(*(point(i) for i in (3, 6, 9, 12, 18, 24)))
+        self.assertEqual(dt.replay_points(data, 12), [point(12), point(24)])
+        self.assertEqual(dt.replay_points(data, 1.5), data["points"])
+        self.assertEqual(dt.replay_points(track(point(.5), point(1.5), point(3)), 1.5),
+                         [point(1.5), point(3)])
+        self.assertEqual(dt.replay_points(track(point(1), point(4), point(7))), [point(1), point(7)])
+
+
+class Replay(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(rules, "RECORDS", self.folder))
+        self.fetch = self.enterContext(patch.object(hsd, "replay_track"))
+        self.measure = self.enterContext(patch.object(dt, "measure", side_effect=self.frame))
+        self.render = self.enterContext(patch.object(dt, "render"))
+        self.preview = self.enterContext(patch.object(dt.subprocess, "run"))
+        self.eye = None
+
+    def frame(self, args, parser):
+        report = dict(utc=args.utc, center=args.center, center_source="initial_guess",
+                      pattern="curved", CF=3., png=args.utc+".png")
+        if self.eye is not None:
+            report.update(pattern="eye", CF=5., cold_start_ok=self.eye)
+        return report, None
+
+    def execute(self, data, *options):
+        self.fetch.return_value = data
+        out, err = StringIO(), StringIO()
+        with (patch.object(sys, "argv", ["dt", *options]), redirect_stdout(out), redirect_stderr(err)):
+            dt.main()
+        self.logs = err.getvalue()
+        return json.loads(out.getvalue(), parse_constant=self.fail)
+
+    def test_seeding(self):
+        for i, (source, wind, eye, expected) in enumerate([
+                ("jma", 50, None, 3.), ("jtwc", 55, None, 3.5), ("local", 35, None, 2.5),
+                ("jtwc", 30, None, None), ("local", None, None, None),
+                ("jtwc", 55, True, 5.), ("jtwc", 55, False, 3.5)]):
+            self.eye = eye
+            self.execute(track(point(0, wind), source=source), "--replay", "2630", "--storm", str(i))
+            rows = rules.load_history(str(i))[1]
+            self.assertEqual([r["FT"] for r in rows if r.get("seeded")], [expected]*4 if expected else [])
+        self.preview.assert_not_called()
+
+    def test_manual_controls(self):
+        data = track(point(0, 55), point(6, 55))
+        self.execute(data, "--replay", "2630", "--seed", "4")
+        self.assertEqual(rules.load_history("ReplayTest")[1][0]["FT"], 4.)
+        result = self.execute(data, "--replay", "2630", "--init")
+        self.assertEqual(result["processed_frames"], 2)
+        first, second = rules.load_history("ReplayTest")[1]
+        self.assertTrue(first["inputs"]["init"])
+        self.assertFalse(second["inputs"]["init"])
+
+    def test_dry_run(self):
+        data = track(point(0, 55), point(6, 55))
+        with patch.object(rules, "analyze", wraps=rules.analyze) as analyze:
+            self.execute(data, "--replay", "2630", "--dry-run")
+        self.assertEqual(len(analyze.call_args.args[0]), 5)
+        self.assertEqual(list(self.folder.iterdir()), [])
+
+    def test_resume(self):
+        records = [dict(utc=point(1.5)["utc"], FT=2.), dict(utc=point(6)["utc"], FT=2., seeded=True)]
+        path = self.folder / "old.json"
+        path.write_text(json.dumps(records), encoding="utf-8")
+        result = self.execute(track(point(0), point(6), point(12)), "--replay", "2630", "--history-file", str(path))
+        self.assertEqual(result["skipped_frames"], 1)
+        self.assertIn("[1/3] 跳过已完成", self.logs)
+        self.assertEqual(result["processed_frames"], 2)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), records)
+        self.assertFalse((self.folder / "ReplayTest.json").exists())
+
+    def test_missing_and_preview(self):
+        times = []
+        def measure(args, parser):
+            times.append(rules.instant(args.utc))
+            if len(times) <= 7:
+                raise HTTPError("", 403 if len(times)%2 else 404, "", {}, None)
+            return self.frame(args, parser)
+        self.measure.side_effect = measure
+        self.preview.side_effect = lambda *a, **kw: self.assertEqual(self.render.call_count, 2)
+        data = track(point(0), point(6), point(12))
+        result = self.execute(data, "--replay", "2630", "--preview")
+        self.assertEqual([(time-BASE).total_seconds()/60 for time in times],
+                         [0, -10, 10, -20, 20, 360, 350, 370, 720])
+        self.assertEqual(result["total_frames"], 3)
+        self.assertEqual(result["processed_frames"], 2)
+        self.assertEqual(result["failed_frames"], 1)
+        self.assertIn("警告", self.logs)
+        self.assertEqual(result["last_frame"]["utc"], point(12)["utc"])
+        self.preview.assert_called_once_with(["/usr/bin/open", point(12)["utc"]+".png"], check=True)
+        self.preview.reset_mock()
+        result = self.execute(track(point(6), point(12)), "--replay", "2630", "--preview")
+        self.assertEqual(result["skipped_frames"], 2)
+        self.preview.assert_not_called()
+
+    def test_menu(self):
+        data = track(point(0), point(6), point(12))
+        with patch("builtins.input", side_effect=["2630", "", "--step 12 --no-auto-fix"]):
+            result = self.execute(data, "--interactive", "3")
+        self.fetch.assert_called_once_with("2630")
+        self.assertIn("共 3 帧", self.logs)
+        self.assertFalse(self.measure.call_args.args[0].auto_fix)
+        self.assertEqual(result["processed_frames"], 2)
+        with patch("builtins.input", side_effect=["2630", "", ""]), redirect_stdout(StringIO()):
+            self.assertIn("--auto-fix", dt.interactive_args("3"))
+
+    def test_invalid(self):
+        for flags in (["--local", "test.dat"], ["--catchup"], ["--step", "nan"],
+                      ["--step", "inf"], ["--step", "0"], ["--step", "-2"]):
+            with self.assertRaises(SystemExit):
+                self.execute(track(point(0)), "--replay", "2630", *flags)
+        self.fetch.assert_not_called()

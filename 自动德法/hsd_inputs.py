@@ -1,5 +1,8 @@
 """Himawari FLDK HSD segments. Public pixel coordinates are one-based."""
 import bz2
+from html.parser import HTMLParser
+from io import BytesIO
+import zipfile
 import json
 import os
 import re
@@ -315,3 +318,246 @@ def active_storms(read=read_feed, now=None, *, disk_only=True):
     if failures:
         status += "，以下来源未能读取，请稍后重试：" + "、".join(failures)
     return dict(status=status, storms=list(fixes.values()))
+
+
+def on_disk(lat, lon):
+    return bool(np.isfinite(project(lat, lon)[0]))
+
+
+def nearby_times(utc):
+    slot = (utc + timedelta(minutes=5)).replace(second=0, microsecond=0)
+    slot = slot.replace(minute=slot.minute // 10 * 10)
+    for offset in (0, -10, 10, -20, 20):
+        yield slot + timedelta(minutes=offset)
+
+
+def storm_name(raw):
+    name = raw.strip().upper()
+    if name in {"INVEST", "NONAME", "UNNAMED", "UNKNOWN", "NAME", "NONE"}:
+        return ""
+    return name.title() if re.fullmatch(r"[A-Z]+(?:-[A-Z]+)*", name) else ""
+
+
+def track_point(time, lat, lon, wind=None, status="", storm_class=None):
+    if not -90 <= lat <= 90 or not -180 <= lon <= 360:
+        raise ValueError("路径经纬度越界")
+    if wind is not None and not 0 <= wind < float("inf"):
+        raise ValueError("路径风速无效")
+    time = time.astimezone(UTC) if time.tzinfo else time.replace(tzinfo=UTC)
+    return dict(utc=time.isoformat().replace("+00:00", "Z"), lat=lat,
+                lon=lon if lon <= 180 else lon-360, wind_kt=wind,
+                status=status, storm_class=storm_class)
+
+
+def make_track(source, code, name, points):
+    unique = {p["utc"]: p for p in points}
+    if not unique:
+        raise ValueError("未解析到有效路径")
+    return dict(source=source, storm=code + ("-" + name if name else ""),
+                points=sorted(unique.values(), key=lambda p: datetime.fromisoformat(p["utc"].replace("Z", "+00:00"))))
+
+
+def parse_bdeck(body, code=None):
+    points, name = {}, ""
+    identity = None
+    for line in body.splitlines():
+        fields = [s.strip().upper() for s in line.split(",")]
+        if len(fields) < 11 or not re.fullmatch(r"\d{10}", fields[2]):
+            continue
+        if identity is None:
+            identity = fields[:2]
+        elif fields[:2] != identity:
+            raise ValueError("请提供单个风暴的 b-deck")
+        if len(fields) > 27:
+            name = storm_name(fields[27]) or name
+        if fields[2] in points:
+            continue
+        lat, lon = fields[6:8]
+        if not re.fullmatch(r"\d+[NS]", lat) or not re.fullmatch(r"\d+[EW]", lon):
+            continue
+        time = datetime.strptime(fields[2], "%Y%m%d%H")
+        points[fields[2]] = track_point(
+            time, int(lat[:-1]) / (10 if lat[-1] == "N" else -10),
+            int(lon[:-1]) / (10 if lon[-1] == "E" else -10),
+            int(fields[8]) if fields[8].isdigit() else None, fields[10])
+    if not code and points:
+        code = min(points)[:4] + identity[1] + identity[0]
+    return make_track("jtwc", code, name, points.values())
+
+
+class TrackTable(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+        self.heading = []
+        self.in_heading = False
+        self.row = []
+        self.cell = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("title", "h1", "h2"):
+            self.in_heading = True
+        elif tag == "tr":
+            self.row = []
+        elif tag in ("th", "td"):
+            self.cell = []
+
+    def handle_data(self, data):
+        if self.in_heading:
+            self.heading.append(data)
+        if self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag):
+        if tag in ("title", "h1", "h2"):
+            self.in_heading = False
+        elif tag in ("th", "td") and self.cell is not None:
+            self.row.append(" ".join("".join(self.cell).split()))
+            self.cell = None
+        elif tag == "tr" and self.row:
+            self.rows.append(self.row)
+
+
+def table_number(row, index):
+    if index is None or index >= len(row):
+        return None
+    cell = row[index]
+    value = re.search(r"-?\d+(?:\.\d+)?", cell)
+    if not value:
+        return None
+    return float(value[0]) * (-1 if cell.endswith(("S", "W")) else 1)
+
+
+def parse_digital_typhoon(body, code):
+    table = TrackTable()
+    table.feed(body)
+    title = " ".join(table.heading)
+    match = re.search(r"(?:\d{4,6}\s*[(（]|Typhoon\s+Name\s*[:：])\s*([A-Za-z-]+)", title, re.I)
+    name = storm_name(match[1]) if match else ""
+    points, columns = [], {}
+    for row in table.rows:
+        headers = [c.lower() for c in row]
+        if any(c.startswith("lat") for c in headers):
+            columns = {}
+            for i, cell in enumerate(headers):
+                for key in ("lat", "lon", "class", "wind"):
+                    if key in cell and "radius" not in cell:
+                        columns.setdefault(key, i)
+            continue
+        if len(row) >= 2 and headers[0] in ("name", "typhoon name"):
+            name = name or storm_name(row[1])
+        date = re.match(r"(\d{4})[-/.\s]+(\d{1,2})[-/.\s]+(\d{1,2})[T\s]+(\d{1,2})(?::?(\d\d))?",
+                        " ".join(row))
+        if not date:
+            continue
+        # A date header may span separate year, month, day and hour cells.
+        first = next(i for i in range(1, len(row)+1) if len(" ".join(row[:i])) >= date.end())
+        if columns:
+            offset = max(0, first - columns["lat"])
+            indices = {key: i+offset for key, i in columns.items()}
+        else:
+            indices = {"lat": first, "lon": first+1, "wind": first+3, "class": first+4}
+        lat = table_number(row, indices["lat"])
+        lon = table_number(row, indices.get("lon"))
+        if lat is None or lon is None:
+            continue
+        time = datetime(*map(int, date.groups("0")))
+        grade = table_number(row, indices.get("class"))
+        points.append(track_point(time, lat, lon, table_number(row, indices.get("wind")),
+                                  storm_class=int(grade) if grade is not None else None))
+    return make_track("jma", code, name, points)
+
+
+def parse_bst(body, code):
+    points, name = [], ""
+    for line in body.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        if fields[0] == "66666":
+            if points:
+                raise ValueError("请提供单个风暴的 JMA bst")
+            code = fields[1]
+            name = next((storm_name(s) for s in fields[2:] if storm_name(s)), "")
+        elif len(fields) >= 6 and re.fullmatch(r"\d{8}", fields[0]):
+            time = datetime.strptime(fields[0], "%y%m%d%H")
+            wind = int(fields[6]) if len(fields) > 6 and re.fullmatch(r"\d{1,3}", fields[6]) else None
+            points.append(track_point(time, int(fields[3])/10, int(fields[4])/10,
+                                      wind, storm_class=int(fields[2])))
+    return make_track("jma", code, name, points)
+
+
+def local_track(path):
+    lines = [line.strip() for line in path.read_text(encoding="utf-8-sig").splitlines()
+             if line.strip() and not line.lstrip().startswith(("#", "//"))]
+    code = re.sub(r"[^\w.-]", "_", path.stem).lstrip(".") or "track"
+    body = "\n".join(lines)
+    if re.search(r"^[A-Za-z]{2}\s*,\s*\d+\s*,\s*\d{10}", body, re.M):
+        return parse_bdeck(body, code)
+    if re.search(r"^(?:66666\s|\d{8}\s+002\s)", body, re.M):
+        return parse_bst(body, code)
+    points = []
+    for line in lines:
+        if not line[0].isdigit():
+            continue
+        fields = re.split(r"[,\s]+", line)
+        if len(fields) > 1 and ":" in fields[1]:
+            fields[:2] = ["T".join(fields[:2])]
+        if len(fields) < 3:
+            raise ValueError(f"路径缺少时间或经纬度 {line}")
+        time = datetime.fromisoformat(fields[0].replace("Z", "+00:00"))
+        wind = float(fields[3]) if len(fields) > 3 and fields[3] else None
+        points.append(track_point(time, float(fields[1]), float(fields[2]), wind))
+    return make_track("local", code, "", points)
+
+
+BASINS = {"W": "wp", "S": "sh", "P": "sh", "A": "io", "B": "io", "C": "cp", "E": "ep"}
+SUFFIX = {"WP": "W", "SH": "SH", "IO": "IO", "CP": "C", "EP": "E"}
+
+
+def jtwc_track(year, number, basin, code):
+    filename = f"b{basin}{number}{year}.dat"
+    urls = [f"https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{year}/{filename}",
+            f"https://www.ssd.noaa.gov/PS/TROP/DATA/ATCF/JTWC/{filename}",
+            f"{JTWC_BASE}products/best-tracks/{year}/{year}s-b{basin}/b{basin}{year}.zip"]
+    errors = []
+    for url in urls:
+        try:
+            with urlopen(url, timeout=30) as response:
+                data = response.read()
+            if url.endswith(".zip"):
+                with zipfile.ZipFile(BytesIO(data)) as archive:
+                    member = next((s for s in archive.namelist()
+                                   if Path(s).name.lower() == filename), None)
+                    if not member:
+                        raise ValueError(f"归档缺少 {filename}")
+                    data = archive.read(member)
+            return parse_bdeck(data.decode("utf-8-sig"), code)
+        except (OSError, HTTPException, ValueError, zipfile.BadZipFile) as exc:
+            errors.append(f"{url} {exc}")
+    raise ValueError("JTWC 路径读取失败 " + " / ".join(errors))
+
+
+def replay_track(value):
+    path = Path(value).expanduser()
+    if path.is_file():
+        return local_track(path)
+    token = value.upper()
+    if re.fullmatch(r"T?(?:\d{4}|\d{6})", token):
+        code = token.lstrip("T")
+        full = "20" + code if len(code) == 4 else code
+        url = f"https://agora.ex.nii.ac.jp/digital-typhoon/summary/wnp/l/{full}.html.en"
+        return parse_digital_typhoon(read_feed(url), full[-4:])
+    prefix = re.fullmatch(r"(WP|SH|IO|CP|EP)(\d\d)(\d{4})", token)
+    suffix = re.fullmatch(r"(\d{4}|\d{2})?(\d\d)([WSPABCE]|WP|SH|IO|CP|EP)", token)
+    if prefix:
+        region, number, year = prefix.groups()
+    elif suffix:
+        year, number, region = suffix.groups()
+        year = year or str(datetime.now(UTC).year)
+        if len(year) == 2:
+            year = "20" + year
+    else:
+        raise ValueError("请输入 JMA 编号、JTWC 编号或已有路径文件")
+    basin = BASINS.get(region, region.lower())
+    return jtwc_track(year, number, basin, year + number + SUFFIX.get(region, region))
