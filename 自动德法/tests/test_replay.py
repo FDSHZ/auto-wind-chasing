@@ -124,13 +124,24 @@ class Selection(unittest.TestCase):
         old = hsd.track_point(rules.instant("2015-07-06T18:00Z"), 15, 140, 35)
         outside = hsd.track_point(BASE-rules.HOUR*6, 15, 0, 35)
         weak = point(0, 15, "DB")
-        for status in ("EX", "ET", "LO", "MD", "DS"):
+        for status in ("EX", "ET", "PT", "LO", "MD", "DS"):
             stop = point(18, status=status)
-            data = track(old, outside, weak, point(6, 20, "DB"), point(12), stop, point(24))
+            data = track(old, outside, weak, point(6, 20, "DB"), point(12), stop)
             self.assertEqual(dt.replay_points(data), [point(6, 20, "DB"), point(12)])
-            self.assertEqual(dt.replay_points(data, start=weak["utc"], end=stop["utc"]), data["points"][2:-1])
+            self.assertEqual(dt.replay_points(data, start=weak["utc"], end=stop["utc"]), data["points"][2:])
             self.assertEqual(dt.replay_points(data, start=point(24)["utc"]), [])
+            data["points"].extend([point(24), point(30, status=status)])
+            self.assertEqual(dt.replay_points(data), data["points"][3:-1])
         self.assertEqual(dt.replay_points(track(weak, point(6, 15))), [point(6, 15)])
+
+    def test_early_and_interior_transitions(self):
+        early = [point(i*6, 15, s) for i, s in enumerate(("LO", "MD", "EX", "ET", "PT", "WV", "DB", ""))]
+        self.assertEqual(dt.replay_points(track(*early)), [])
+        self.assertEqual(dt.replay_points(track(*early, point(48))), [point(48)])
+        points = [point(i*6, status="", storm_class=c) for i, c in enumerate((6, 2, 6, 5, 6))]
+        self.assertEqual(dt.replay_points(track(*points, source="jma")), points[1:-1])
+        local = point(0, None, "")
+        self.assertEqual(dt.replay_points(track(local, source="local")), [local])
 
     def test_grid(self):
         data = track(*(point(i) for i in (3, 6, 9, 12, 18, 24)))
@@ -176,6 +187,19 @@ class Replay(unittest.TestCase):
             rows = rules.load_history(str(i))[1]
             self.assertEqual([r["FT"] for r in rows if r.get("seeded")], [expected]*4 if expected else [])
         self.preview.assert_not_called()
+
+    def test_seed_before_measurement_and_eye_reset(self):
+        self.eye = True
+
+        def inspect(args, parser):
+            self.assertEqual(args.seed, [3.5])
+            self.assertEqual(dt.prior_ft(args, BASE, []), 3.5)
+            return self.frame(args, parser)
+
+        self.measure.side_effect = inspect
+        with patch.object(dt, "finish_frame", wraps=dt.finish_frame) as finish:
+            self.execute(track(point(0, 55)), "--replay", "2630")
+            self.assertIsNone(finish.call_args.args[0].seed)
 
     def test_manual_controls(self):
         data = track(point(0, 55), point(6, 55))

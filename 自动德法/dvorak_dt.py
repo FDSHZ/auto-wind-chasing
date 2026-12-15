@@ -8,6 +8,7 @@ from http.client import HTTPException
 from urllib.error import HTTPError
 import sys
 import json
+import re
 import shlex
 import subprocess
 from pathlib import Path
@@ -21,6 +22,8 @@ import hsd_inputs as hsd
 import ascat_nrt
 import dvorak_rules as rules
 from circulation_center import solve_center
+
+PLOTS = Path(__file__).resolve().parent / "出图"
 
 CENTER_LABELS = {"ir_eye": "红外眼", "ascat_llcc": "ASCAT", "mw_archer": "微波",
                  "vis_cloud_motion": "低云导风", "initial_guess": "初猜"}
@@ -1501,6 +1504,15 @@ def measure(args, parser, interactive=False):
         extent = radius + (args.search if auto else 0)
         segments = hsd.required_segments(*grid(center, extent, 1))
         time, paths = hsd.download(args.utc, args.band, segments, args.cache)
+        if getattr(args, "live", False) and args.center_utc:
+            hours = (time - rules.instant(args.center_utc)) / rules.HOUR
+            if hours > 0:
+                motion = estimate_motion(fix_history(args), time, center)
+                center = args.center = pass_center(center, motion, hours)
+                required = hsd.required_segments(*grid(center, extent, 1))
+                if required != segments:
+                    segments = required
+                    time, paths = hsd.download(time.isoformat(), args.band, segments, args.cache)
         utc = time.strftime("%Y-%m-%d %H:%M")
     frames = []
     for i, path in enumerate(paths):
@@ -1691,7 +1703,7 @@ def frame_inputs(report):
         inputs["auto_patterns"] = {
             name: {k: v for k, v in candidate.items() if k != "ruler"}
             for name, candidate in report["auto_patterns"].items()}
-    for key in ("ascat_fix", "mw_fix", "vis_fix", "input_center", *rules.GEOMETRY):
+    for key in ("ascat_fix", "mw_fix", "vis_fix", "input_center", "image_utc", *rules.GEOMETRY):
         if key in report:
             inputs[key] = report[key]
     return inputs
@@ -1758,21 +1770,16 @@ def catchup(args, parser, current):
     start = rules.instant(anchor["utc"])
     for slot in missing_slots(rows, start, now):
         guess = interpolate_center(anchor["center"], current["center"], (slot-start)/(now-start))
-        for minutes in (0, -10, 10, -20, 20):
-            target = slot + timedelta(minutes=minutes)
-            options = argparse.Namespace(utc=target.isoformat(), center=guess, storm=args.storm,
-                                         band=args.band, cache=args.cache, local=None, output=None,
-                                         pattern="auto", no_auto_eye=False, search=45, auto_fix=False,
-                                         history_file=args.history_file, no_bf=getattr(args, "no_bf", False))
-            try:
-                frame, field = measure(options, parser)
-                break
-            except HTTPError as exc:
-                if exc.code not in (403, 404):
-                    raise
-        else:
+        options = argparse.Namespace(center=guess, storm=args.storm, band=args.band,
+                                     cache=args.cache, local=None, output=None,
+                                     pattern="auto", no_auto_eye=False, search=45, auto_fix=False,
+                                     history_file=args.history_file, no_bf=getattr(args, "no_bf", False))
+        frame, field = measure_replay(options, parser, slot)
+        if frame is None:
             print(f"警告：{slot.isoformat()} 及临近时次缺帧，跳过回补", file=sys.stderr)
             continue
+        if getattr(args, "official", False):
+            align_slot(frame, slot)
         trend = args.trend
         if trend is None and not anchor.get("inputs", {}).get("structure"):
             trend = anchor.get("trend")
@@ -1783,25 +1790,38 @@ def catchup(args, parser, current):
     return fills, images
 
 
+def tropical_point(point, source):
+    if point.get("storm_class") is not None:
+        return point["storm_class"] in (2, 3, 4, 5)
+    status = point.get("status")
+    if not status:
+        return source == "local"
+    return status in {"TD", "TS", "TY", "ST", "TC", "HU", "SD", "SS"} or (
+        status == "DB" and (point.get("wind_kt") or 0) >= 20)
+
+
 def replay_points(track, step=6., start=None, end=None):
     lower = rules.instant(start) if start else None
     upper = rules.instant(end) if end else None
     if lower and upper and lower > upper:
         raise ValueError("--start 不能晚于 --end")
     operational = rules.instant("2015-07-07T00:00Z")
-    started = lower is not None or track["source"] != "jtwc"
+    points = track["points"]
+    if upper is None:
+        last = next((p for p in reversed(points) if tropical_point(p, track["source"])), None)
+        if last is None:
+            return []
+        upper = rules.instant(last["utc"])
+    started = lower is not None
     eligible = []
-    for point in track["points"]:
+    for point in points:
         time = rules.instant(point["utc"])
-        status = point.get("status", "")
-        if upper is None and (point.get("storm_class") == 6 or status in {"EX", "ET", "LO", "MD", "DS"}):
-            break
-        if upper and time > upper:
+        if time > upper:
             break
         if time < operational or (lower and time < lower) or not hsd.on_disk(point["lat"], point["lon"]):
             continue
         if not started:
-            if status in ("", "DB") and (point.get("wind_kt") or 0) < 20:
+            if not tropical_point(point, track["source"]):
                 continue
             started = True
         eligible.append((time, point))
@@ -1822,17 +1842,16 @@ def replay_points(track, step=6., start=None, end=None):
     return selected
 
 
-def replay_seed(source, wind, report, args):
-    # Mirror record()'s automatic BDO start for an empty history.
-    if args.init or args.seed is not None or wind is None or wind < 35:
-        return args.seed
-    if (report["pattern"] == "eye" and report.get("cold_start_ok", True)
-            and not (args.ccc or args.unclear_dt)
-            and (args.manual_dt is not None or report.get("CF") is not None)):
-        return None
+def replay_seed(source, wind):
     table = rules.JMA if source == "jma" else rules.WIND
     index = min(range(len(table)), key=lambda i: abs(table[i]-wind))
     return [1 + index/2]
+
+
+def align_slot(report, slot):
+    if rules.instant(report["utc"]) != slot:
+        report["image_utc"] = rules.stamp(report["utc"])
+    report["utc"] = rules.stamp(slot.isoformat())
 
 
 def measure_replay(args, parser, target):
@@ -1875,6 +1894,11 @@ def replay(args, parser, track):
                 frame.history_file = history
             if summary["processed_frames"]:
                 frame.init, frame.seed = False, None
+            wind = point.get("wind_kt")
+            auto_seed = (not rows and not summary["processed_frames"] and not frame.init
+                         and frame.seed is None and wind is not None and wind >= 35)
+            if auto_seed:
+                frame.seed = replay_seed(track["source"], wind)
             try:
                 report, field = measure_replay(frame, parser, target)
             except (OSError, HTTPException, EOFError, struct.error, ValueError) as exc:
@@ -1886,8 +1910,10 @@ def replay(args, parser, track):
                 summary["failed_frames"] += 1
                 print(f"{progress} 警告：{point['utc']} {reason}，跳过", file=sys.stderr)
                 continue
-            if not rows and not summary["processed_frames"]:
-                frame.seed = replay_seed(track["source"], point.get("wind_kt"), report, frame)
+            if (auto_seed and report["pattern"] == "eye" and report.get("cold_start_ok", True)
+                    and not (frame.ccc or frame.unclear_dt)
+                    and (frame.manual_dt is not None or report.get("CF") is not None)):
+                frame.seed = None
             if directory:
                 frame.history_file, frame.dry_run = None, False
             finish_frame(frame, parser, report, field, directory)
@@ -1901,7 +1927,125 @@ def replay(args, parser, track):
     return summary
 
 
+def rename_storm(old_id, new_id, records_dir=None, plots_dir=None):
+    if old_id == new_id or not all(re.fullmatch(r"[\w-][\w.-]*", s) for s in (old_id, new_id)):
+        raise ValueError("请提供两个不同且合法的风暴 ID")
+    records = Path(records_dir or rules.RECORDS)
+    plots = Path(plots_dir or PLOTS)
+    old, new = (records / f"{s}.json" for s in (old_id, new_id))
+    old_md, new_md = (records / f"{s}_报文.md" for s in (old_id, new_id))
+    src, dst = plots / old_id, plots / new_id
+    if not old.is_file():
+        raise FileNotFoundError(f"找不到旧档案 {old}")
+    if src.is_symlink() or (src.exists() and not src.is_dir()):
+        raise ValueError(f"无效的旧出图目录 {src}")
+    moves = [(p, p.with_name(new_id + p.name[len(old_id):]))
+             for p in src.glob(f"{old_id}_*") if p.is_file()]
+    for path in (new, new_md, dst, *(target for _, target in moves)):
+        if path.exists() or path.is_symlink():
+            raise FileExistsError(f"目标已存在 {path}")
+
+    _, rows = rules.load_history(old_id, directory=records)
+    updated = 0
+    for row in rows:
+        if not row.get("seeded"):
+            row["bulletin"] = row["bulletin"].replace(f"SATFIX {old_id} ", f"SATFIX {new_id} ")
+            updated += 1
+    timeline = rules._timeline(new_id, rows)
+    body = json.dumps(rows, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+    with ExitStack() as rollback:
+        for source, target in moves:
+            source.rename(target)
+            rollback.callback(target.rename, source)
+        if src.exists():
+            src.rename(dst)
+            rollback.callback(dst.rename, src)
+        for path, content in ((new, body), (new_md, timeline)):
+            rules._atomic_write(path, content)
+            rollback.callback(path.unlink)
+        if old_md.exists():
+            previous = old_md.read_bytes()
+            old_md.unlink()
+            rollback.callback(old_md.write_bytes, previous)
+        old.unlink()
+        rollback.pop_all()
+    return dict(old_storm=old_id, new_storm=new_id, records_updated=updated, renamed_files=len(moves))
+
+
+def jtwc_number(code, year):
+    atcf = re.fullmatch(r"(WP|SH|IO|EP|CP)(\d{2})(\d{2}|\d{4})?", code)
+    if atcf:
+        basin, number, season = atcf.groups()
+        region = "S" if basin == "SH" else hsd.SUFFIX[basin]
+    else:
+        match = re.fullmatch(r"(\d{4}|\d{2})?(\d{2})([WPSABEC]|SH|IO|WP|EP|CP)", code)
+        if not match:
+            return code, {code}
+        season, number, region = match.groups()
+        basin = hsd.BASINS.get(region, region).upper()
+    season = season or year
+    if len(season) == 2:
+        season = "20" + season
+    prefix = season + number
+    aliases = {basin + number + season, prefix + basin}
+    aliases.update(prefix + r for r, b in hsd.BASINS.items() if b.upper() == basin)
+    return prefix + region, aliases
+
+
+def active_storm_id(fix):
+    year = fix["utc"][:4]
+    code = str(fix["id"]).upper()
+    source = fix["source"].upper()
+    name = hsd.storm_name(fix.get("name") or "")
+    legacy = f"{source}-{year}-{code}"
+    if source == "JMA":
+        digits = code.removeprefix("T")
+        number = (year[2:] + digits.zfill(2))[-4:] if digits.isdigit() else code
+        aliases = {number, legacy}
+        if not name:
+            number = legacy
+    else:
+        number, aliases = jtwc_number(code, year)
+        aliases.add(legacy)
+    suggested = number + (f"-{name}" if name else "")
+    existing = sorted(p.stem for p in rules.RECORDS.glob("*.json") if p.is_file())
+    for storm in existing:
+        if any(storm.upper() == a or storm.upper().startswith(a + "-") for a in aliases):
+            return storm
+    if name:
+        for storm in existing:
+            if storm.casefold().endswith("-" + name.casefold()):
+                return storm
+    return suggested
+
+
+def active_options(fix, storm):
+    time = rules.instant(fix["utc"])
+    slot = time.replace(hour=time.hour // 6 * 6, minute=0, second=0, microsecond=0)
+    utc = rules.stamp(slot.isoformat())
+    _, rows = rules.load_history(storm)
+    saved = any(not r.get("seeded") and abs(rules.instant(r["utc"])-slot) <= 1.5*rules.HOUR
+                for r in rows)
+    if saved:
+        prompt = f"最新整点 {utc} 已在档，[回车] 速览实时最新帧（不写正式档案） / 输入 r 重算该整点"
+    else:
+        prompt = f"[回车] 归档最新整点 {utc}（自动补齐漏帧） / 输入 l 仅速览实时最新帧"
+    options = shlex.split(input(prompt + "（可附加规则参数）："))
+    choice = ""
+    if options and options[0].lower() in ("l", "r"):
+        choice = options.pop(0).lower()
+    if choice == "l" or (saved and not choice):
+        return ["--live", "--center-utc", fix["utc"], *options]
+    anchor = last_fix(rows, slot)
+    if (anchor and 7.5*rules.HOUR < slot-rules.instant(anchor["utc"]) <= 48*rules.HOUR
+            and not any(f in options for f in ("--no-catchup", "--init", "--catchup"))):
+        options.append("--catchup")
+    return ["--utc", utc, *options]
+
+
 def interactive_args(entry, tracks=None):
+    if entry == "4":
+        return ["--rename", input("旧风暴 ID：").strip(), input("新风暴 ID：").strip()]
     if entry == "3":
         value = input("JMA 编号、JTWC 编号或本地路径文件：").strip()
         if not Path(value).is_file() and not Path(value).drive:
@@ -1933,7 +2077,7 @@ def interactive_args(entry, tracks=None):
         if not 1 <= choice <= len(live["storms"]):
             raise ValueError("序号超出范围")
         fix = live["storms"][choice-1]
-        storm = f"{fix['source']}-{fix['utc'][:4]}-{fix['id']}"
+        storm = active_storm_id(fix)
         args.extend(["--center", *map(str, fix["center"])])
     else:
         if entry != "2":
@@ -1946,10 +2090,13 @@ def interactive_args(entry, tracks=None):
     storm = input(f"风暴 ID（回车使用 {storm or '单帧模式'}）：").strip() or storm
     if storm:
         args.extend(["--storm", storm])
+    if entry == "1":
+        args.extend(active_options(fix, storm))
+    elif storm:
         prompt = "可选规则参数（如 --trend D --rate rapid）："
         if not (rules.RECORDS / f"{storm}.json").exists():
             prompt = "首次建档规则参数（初生扰动直接回车，清晰成眼台风自动冷启动，其余半途起报输 --seed，也可指定 --seed 4.5 5.0）："
-        elif entry in ("1", "2"):
+        elif entry == "2":
             now = datetime.now(timezone.utc) if utc == "latest" else rules.instant(utc)
             try:
                 _, rows = rules.load_history(storm)
@@ -1968,9 +2115,12 @@ def main():
     base = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--utc", default="latest")
+    parser.add_argument("--center-utc", help="实时速览初猜位置对应的 UTC")
+    parser.add_argument("--live", action="store_true", help="只读速览最新影像")
+    parser.add_argument("--rename", nargs=2, metavar=("旧ID", "新ID"))
     parser.add_argument("--center", nargs=2, type=float)
     parser.add_argument("--list-storms", action="store_true")
-    parser.add_argument("--interactive", help="回车运行舒力基示例，1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘")
+    parser.add_argument("--interactive", help="回车运行舒力基示例，1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘，4 风暴档案改名")
     parser.add_argument("--replay", help="历史风暴编号或路径文件")
     parser.add_argument("--step", type=float, default=6.)
     parser.add_argument("--start")
@@ -1980,6 +2130,7 @@ def main():
     parser.add_argument("--no-panel", action="store_true", help="关闭物理定心证据副图")
     parser.add_argument("--storm")
     parser.add_argument("--catchup", action="store_true", help="自动回补缺失的 UTC 整 6 小时帧")
+    parser.add_argument("--no-catchup", action="store_true", help="关闭活跃风暴自动回补")
     parser.add_argument("--auto-fix", action="store_true", help="B13 四级动态定心")
     parser.add_argument("--no-auto-fix", action="store_true", help="关闭全部辅助定心")
     parser.add_argument("--ascat-fix", action="store_true", help="无闭合红外眼时尝试 ASCAT 海面风定心")
@@ -2014,6 +2165,18 @@ def main():
 
     def parse_args(options=None):
         args = parser.parse_args(options)
+        if args.interactive is not None and (args.live or args.rename):
+            parser.error("请在交互菜单中选择速览或改名，或单独使用 --live 或 --rename")
+        if args.rename and (args.replay is not None or args.live or args.local or args.catchup or args.list_storms):
+            parser.error("--rename 不能与 --replay、--live、--local、--catchup 或 --list-storms 同用")
+        if args.live:
+            if not args.storm or args.replay is not None or args.local or args.catchup or args.init or args.list_storms:
+                parser.error("--live 需要 --storm，不能与 --replay、--local、--catchup、--init 或 --list-storms 同用")
+            args.utc, args.dry_run = "latest", True
+            if not (args.ascat_fix or args.mw_fix or args.vis_fix):
+                args.auto_fix = True
+        if args.no_catchup:
+            args.catchup = False
         if not 0 < args.step < float("inf"):
             parser.error("--step 须为有限正数")
         if args.replay is not None:
@@ -2056,12 +2219,15 @@ def main():
         print(json.dumps(hsd.active_storms(), ensure_ascii=False, indent=2))
         return
     interactive = args.interactive is not None
+    active = args.interactive == "1"
     preview = args.preview
     if interactive:
         with redirect_stdout(sys.stderr):
             options = interactive_args(args.interactive, tracks)
         if options is None:
             return
+        if args.no_catchup:
+            options.append("--no-catchup")
         if args.no_auto_fix:
             options.append("--no-auto-fix")
         elif args.ascat_fix or args.mw_fix or args.vis_fix:
@@ -2071,12 +2237,31 @@ def main():
         if args.no_panel:
             options.append("--no-panel")
         args = parse_args(options)
+    if args.rename:
+        print(json.dumps(rename_storm(*args.rename), ensure_ascii=False))
+        return
+    args.official = active and not args.live
     if args.replay is not None:
         summary = replay(args, parser, tracks[args.replay])
         print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
         if (preview or args.preview) and summary["last_frame"]:
             subprocess.run(["/usr/bin/open", summary["last_frame"]["png"]], check=True)
         return
+    if args.live:
+        rows = fix_history(args)
+        if not args.center:
+            anchor = last_fix(measured_rows(rows), datetime.now(timezone.utc))
+            if anchor:
+                args.center, args.center_utc = anchor["center"], anchor["utc"]
+        if args.output is None:
+            args.output = PLOTS / args.storm / f"{args.storm}_latest_B{args.band:02}_BD.png"
+        protected = [rules.RECORDS / f"{args.storm}{suffix}" for suffix in (".json", "_报文.md")]
+        if args.history_file:
+            protected.append(args.history_file)
+        if any(args.output.resolve() == path.resolve()
+               or (args.output.exists() and path.exists() and args.output.samefile(path))
+               for path in protected):
+            parser.error("--live 输出不能覆盖历史档案")
     if not args.center:
         parser.error("请指定 --center 纬度 经度")
     if args.auto_fix and args.storm and args.local and local_time(args.utc) is None:
@@ -2086,7 +2271,14 @@ def main():
         parser.error("本地文件写入历史须指定 --utc")
     if not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180 and 0 <= args.search <= 100):
         parser.error("请检查经纬度及搜眼范围 (0–100 nmi)")
-    report, t = measure(args, parser, interactive)
+    if args.official:
+        slot = rules.instant(args.utc)
+        report, t = measure_replay(args, parser, slot)
+        if report is None:
+            raise FileNotFoundError("整点及邻近影像均缺帧")
+        align_slot(report, slot)
+    else:
+        report, t = measure(args, parser, interactive)
     if report is None:
         return
     finish_frame(args, parser, report, t)
