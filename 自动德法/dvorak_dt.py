@@ -463,7 +463,12 @@ def solar_zenith(utc, lat, lon):
 
 
 def low_cloud(signal, ir, day):
-    bad = ~np.isfinite(ir) | (ir < -35)
+    valid = np.isfinite(ir)
+    # The warm tail is a local sea-surface proxy only with enough warm samples.
+    minimum = -10.
+    if np.count_nonzero(valid & (ir > 0)) >= max(16, .1*ir.size):
+        minimum = np.clip(np.percentile(ir[valid], 90) - 16., -10., 6.)
+    bad = ~valid | (ir < minimum)
     # Two pixels of clearance around cold anvils and missing B13.
     mask = np.lib.stride_tricks.sliding_window_view(np.pad(bad, 2), (5, 5)).any((-1, -2))
     return np.where(mask, np.nan, signal if day else signal-ir)
@@ -503,7 +508,12 @@ def phase_motion(first, second, before, after):
 
 def cloud_vectors(images, day):
     """Three north-up frames, co-located about the middle observation."""
-    size, stride = 24, 8
+    size, stride = 16, 6
+    if day:
+        # Suppress fine B04 sampling noise. Never smooth across a masked pixel.
+        padded = np.pad(images, ((0, 0), (1, 1), (1, 1)), mode="edge")
+        images = np.lib.stride_tricks.sliding_window_view(
+            padded, (3, 3), axis=(-2, -1)).mean(axis=(-1, -2))
     blocks = np.lib.stride_tricks.sliding_window_view(
         np.asarray(images), (size, size), axis=(-2, -1))[:, ::stride, ::stride]
     valid = np.isfinite(blocks)
@@ -516,15 +526,19 @@ def cloud_vectors(images, day):
     iy, ix = np.nonzero(keep)
     if not len(ix):
         return np.empty((5, 0))
-    window = np.outer(np.hanning(size), np.hanning(size))
+    # A gentler taper retains moving texture near the small patch edges.
+    taper = np.sqrt(np.hanning(size))
+    window = np.outer(taper, taper)
     patches = values[:, keep]
     spectra = np.fft.rfft2(patches*window, s=(2*size, 2*size), axes=(-2, -1))
     u, v, p = phase_motion(spectra[0], spectra[1], patches[0], patches[1])
     a, b, q = phase_motion(spectra[1], spectra[2], patches[1], patches[2])
     s, t = np.hypot(u, v), np.hypot(a, b)
     peak = np.minimum(p, q)
-    good = ((np.minimum(s, t) >= 3) & (np.maximum(s, t) <= 35)
-            & (peak >= 7) & (u*a+v*b >= np.cos(np.radians(35))*s*t)
+    # Peak/std scales with FFT side for a sharp peak. Keep a margin above
+    # 7 * 32/48 for the smaller patches, with both intervals required to pass.
+    good = ((np.minimum(s, t) >= 3) & (np.maximum(s, t) <= 28)
+            & (peak >= 5.5) & (u*a+v*b >= np.cos(np.radians(35))*s*t)
             & (np.minimum(s, t) >= .6*np.maximum(s, t)))
     x = (ix*stride+(size-images[0].shape[1])/2)*VIS_STEP
     y = -(iy*stride+(size-images[0].shape[0])/2)*VIS_STEP
@@ -532,6 +546,14 @@ def cloud_vectors(images, day):
     good &= radius <= VIS_RADIUS
     # Peripheral cloud motion can follow the environmental flow.
     weight = np.minimum(peak, 20)*np.exp(-.5*(radius/(VIS_RADIUS/2))**2)
+    # Discount repeated measurements in proportion to shared patch area.
+    support = np.zeros_like(keep)
+    support[iy, ix] = good
+    reach = (size-1)//stride
+    overlap = 1 - np.abs(np.arange(-reach, reach+1))*stride/size
+    kernel = np.outer(overlap, overlap)
+    neighbors = np.lib.stride_tricks.sliding_window_view(np.pad(support, reach), kernel.shape)
+    weight[good] /= (neighbors[support]*kernel).sum(axis=(-1, -2))
     return np.array([x, y, (u+a)/2, (v+b)/2, weight])[:, good]
 
 

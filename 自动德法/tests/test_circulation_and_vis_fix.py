@@ -67,11 +67,29 @@ class Circulation(unittest.TestCase):
 
     def test_mask(self):
         ir = np.full((15, 15), 10.)
-        ir[7, 7] = -36
-        for day in (True, False):
-            field = dt.low_cloud(np.ones_like(ir), ir, day)
-            self.assertTrue(np.isnan(field[5:10, 5:10]).all())
-            self.assertEqual(field[0, 0], 1 if day else -9)
+        for cold in (-36., -15., np.nan):
+            ir[7, 7] = cold
+            for day in (True, False):
+                with self.subTest(cold=cold, day=day):
+                    field = dt.low_cloud(np.ones_like(ir), ir, day)
+                    self.assertTrue(np.isnan(field[5:10, 5:10]).all())
+                    self.assertEqual(np.isnan(field).sum(), 25)
+                    self.assertEqual(field[0, 0], 1 if day else -9)
+
+    def test_warm_background(self):
+        for background, minimum in ((21., 5.), (28., 6.), (3., -10.), (-8., -10.)):
+            with self.subTest(background=background):
+                ir = np.full((16, 16), background)
+                ir[0, 0] = 30.  # A lone warm pixel cannot establish a background.
+                ir[4, 4], ir[10, 10] = minimum-.1, minimum
+                field = dt.low_cloud(np.ones_like(ir), ir, True)
+                self.assertTrue(np.isnan(field[4, 4]))
+                self.assertEqual(field[10, 10], 1.)
+        ir.fill(np.nan)
+        self.assertTrue(np.isnan(dt.low_cloud(np.ones_like(ir), ir, False)).all())
+        ir[3:8, 3:8] = -8.
+        ir[10:13, 10:13] = 25.
+        self.assertEqual(dt.low_cloud(np.ones_like(ir), ir, False)[5, 5], 9.)
 
     def test_phase(self):
         rng = np.random.default_rng(25)
@@ -79,6 +97,8 @@ class Circulation(unittest.TestCase):
         b, c = [np.roll(a, (-i, 2*i), axis=(0, 1)) for i in (1, 2)]
         vec = dt.cloud_vectors([a, b, c], True)
         self.assertGreater(vec.shape[1], 80)
+        np.testing.assert_allclose(np.diff(np.unique(vec[0])), 9.6)
+        self.assertTrue(np.all(np.isfinite(vec[4]) & (vec[4] > 0)))
         np.testing.assert_allclose(np.median(vec[2:4], axis=1), [16/3, 8/3], atol=.2)
         for bad in (a, rng.normal(size=a.shape), np.zeros_like(a)):
             self.assertLess(dt.cloud_vectors([a, b, bad], True).shape[1], 3)
