@@ -1662,7 +1662,8 @@ def measure(args, parser, interactive=False):
             report["prerequisite"] = "已通过 12h 历史核验"
     report.update(diagnostics, center_source=source)
     stamp = utc.replace(":", "").replace(" ", "_").replace("-", "")
-    folder = base / ("出图" if interactive or args.storm else "出图/测试")
+    folder = (base / "出图" / args.storm if args.storm
+              else base / ("出图" if interactive else "出图/测试"))
     if (interactive or args.storm) and utc != "LOCAL":
         stamp = rules.instant(utc).strftime("%Y%m%d_%H%M")
     prefix = f"{args.storm}_" if args.storm else ""

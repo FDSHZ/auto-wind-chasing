@@ -50,6 +50,8 @@ def seed_history(now, expanded):
 
 
 def validate_seed(storm, init, seed):
+    if storm and not re.fullmatch(r"[\w-][\w.-]*", storm):
+        raise ValueError("风暴 ID 只能包含文字、数字、下划线、点和连字符")
     if seed is None:
         return None
     if not storm:

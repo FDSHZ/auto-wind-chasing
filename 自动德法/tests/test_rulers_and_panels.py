@@ -156,3 +156,21 @@ class Panels(unittest.TestCase):
             for zenith in (20, 120):
                 with patch.object(dt, "solar_zenith", return_value=zenith):
                     self.run_frame("vis_cloud_motion", "--vis-fix")
+
+    def test_storm_output_subfolder(self):
+        base = Path(dt.__file__).resolve().parent
+        with patch.object(dt, "render"):
+            argv = ["dt", "--local", "fixture", "--utc", UTC, "--center", "15", "130",
+                    "--storm", "T2421", "--pattern", "shear", "--dry-run"]
+            with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as out:
+                dt.main()
+            self.assertEqual(json.loads(out.getvalue())["png"],
+                             str(base / "出图/T2421/T2421_20260602_0000_B13_BD.png"))
+            argv = ["dt", "--local", "fixture", "--utc", UTC, "--center", "15", "130",
+                    "--pattern", "shear"]
+            with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as out:
+                dt.main()
+            self.assertEqual(Path(json.loads(out.getvalue())["png"]).parent, base / "出图/测试")
+        with (patch.object(sys, "argv", ["dt", "--center", "15", "130", "--storm", "../escape"]),
+              patch.object(sys, "stderr", StringIO()), self.assertRaises(SystemExit)):
+            dt.main()
