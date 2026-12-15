@@ -32,18 +32,21 @@ class Microwave(unittest.TestCase):
         self.sample = self.enterContext(patch.object(dt.hsd, "sample", return_value=np.full((61, 61), -65.)))
         self.enterContext(patch.object(dt, "grid", return_value=(None, None)))
         self.find = self.enterContext(patch.object(dt, "find_eye", return_value=None))
-        self.eye = self.enterContext(patch.object(dt, "eye", return_value=dict(pattern="eye", CF=5.)))
+        self.fixed_eye = dt.eye
+        self.eye = self.enterContext(patch.object(dt, "eye", return_value=None))
 
     def run_frame(self):
         return dt.measure(self.args, argparse.ArgumentParser())[0]
 
     def test_eye_first(self):
+        self.eye.return_value = dict(pattern="eye", CF=5.)
         self.find.return_value = (30, 30)
         report = self.run_frame()
         self.assertEqual(report["mw_fix"], dict(used=False, reason="infrared_eye"))
         self.pps.fetch_overpass.assert_not_called()
 
     def test_early_eye_does_not_skip_auxiliary_fix(self):
+        self.eye.return_value = dict(pattern="eye", CF=5.)
         self.find.return_value = (30, 30)
         self.args.storm = "test"
         history = [dict(utc="2026-01-02T06:00Z", FT=1.5)]
@@ -161,7 +164,22 @@ class Microwave(unittest.TestCase):
         result = dt.advect_fix(self.fix, now, rows)
         np.testing.assert_allclose(result["advected_center"], self.args.center, atol=1e-6)
 
+    def test_cloud_filled_eye_after_microwave_fix(self):
+        y, x = np.mgrid[-80:80.5:.5, -80:80.5:.5]
+        radius = np.hypot(x, y)
+        filled = np.select([radius < 15, radius < 34], [-60., -67.], 18.)
+        self.sample.side_effect = [self.sample.return_value, filled]
+        self.eye.side_effect = self.fixed_eye
+        report = self.run_frame()
+        self.assertTrue(report["mw_fix"]["used"])
+        self.assertEqual(report["center_source"], "mw_archer")
+        self.assertEqual(report["pattern"], "eye")
+        self.assertEqual(report["center"], [0., 141.])
+        self.assertEqual(report["eye_c"], -60.)
+        self.eye.assert_called_once_with(filled, .5)
+
     def test_small_eye(self):
+        self.eye.return_value = dict(pattern="eye", CF=5.)
         self.find.side_effect = [None, (30, 32)]
         report = self.run_frame()
         self.assertTrue(report["mw_fix"]["used"])

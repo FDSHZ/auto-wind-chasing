@@ -35,6 +35,47 @@ def rainband(degrees, temp=-48., gap=20):
 
 
 class Patterns(unittest.TestCase):
+    def test_cirrus_covered_slot(self):
+        for slot, cut in ((18., -30.5), (-36., -41.5), (-46., -53.5)):
+            with self.subTest(slot=slot):
+                field = np.minimum(spiral(.65, temp=-72.), slot)
+                result = dt.curved_band(field, .5, 15)
+                self.assertEqual(result["band_cut"], cut)
+                self.assertAlmostEqual(result["wraps"], .65, delta=.06)
+                disk = np.where(np.hypot(X-55, Y) <= 45, -72., slot)
+                self.assertIsNone(dt.curved_band(disk, .5, 15)["CF"])
+                edge = 40 + .004*Y**2
+                bow = np.where((X > edge) & (X < edge+20), -72., slot)
+                self.assertIsNone(dt.curved_band(bow, .5, 15)["CF"])
+
+    def test_irregular_inner_edge_under_cirrus(self):
+        angle = np.radians((AZ-310) % 360)
+        axis = 60*np.exp(-np.tan(np.radians(10))*angle) + 5*np.sin(8*angle)
+        field = np.where((angle < 4) & (abs(R-axis) < 5), -72., -46.)
+        result = dt.curved_band(field, .5, 15)
+        self.assertAlmostEqual(result["wraps"], 4/(2*np.pi), delta=.04)
+
+    def test_cold_slot_outer_flank(self):
+        polar = np.array([[-46., -65., -65., -46.],
+                          [-46., -65., -65., np.nan],
+                          [-46., -65., -62., np.nan],
+                          [-46., -62., -59., np.nan]])
+        az, _, _, ridge = dt.band_edges(polar, 1, -53.5)
+        np.testing.assert_array_equal(az, [0, 2])
+        np.testing.assert_array_equal(ridge, [-65., -65.])
+
+    def test_slot_entry_and_core_threshold(self):
+        field = np.minimum(spiral(.65, temp=-68.), -46.)
+        field[R < 2] = -56.
+        result = dt.curved_band(field, .5, 15)
+        self.assertAlmostEqual(result["wraps"], .65, delta=.06)
+        self.assertGreater(np.hypot(*result["focus_offset_nmi"]), 0)
+        field[R < 2] = -68.
+        self.assertIsNone(dt.curved_band(field, .5, 15)["CF"])
+        weak = np.minimum(spiral(.65, temp=-60.), -46.)
+        weak[0, 0] = -72.
+        self.assertIsNone(dt.curved_band(weak, .5, 15)["CF"])
+
     def test_radial_runs_keep_their_own_ridges(self):
         polar = np.array([[18, -45, -45, 18, -72, -72, 18],
                           [18, -72, -72, np.nan, 18, 18, 18],

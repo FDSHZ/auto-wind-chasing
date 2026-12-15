@@ -518,11 +518,16 @@ def band_number(wraps):
             return number
 
 
-def band_edges(polar, step):
-    """Return every warm-to-DG entrance and the ridge of its own radial run."""
-    warm = np.isfinite(polar) & (polar > -30.5)
-    edges = np.diff(np.isfinite(polar) & (polar <= -30.5), axis=1, prepend=False, append=False)
-    az, bounds = np.nonzero(edges)
+BAND_LEVELS = {-30.5: -41.5, -41.5: -53.5, -53.5: -63.5}
+
+
+def band_edges(polar, step, cut=-30.5):
+    """Return every relative warm-to-cold entrance and its own radial ridge."""
+    finite = np.isfinite(polar)
+    warm = finite & (polar > cut)
+    cold = finite & (polar <= cut)
+    edges = np.diff(cold, axis=1, prepend=False, append=False)
+    az, bounds = np.divmod(np.flatnonzero(edges), edges.shape[1])
     az, lo, hi = az[::2], bounds[::2], bounds[1::2]
     keep = (lo > 0) & warm[az, lo-1] & ((hi-lo)*step >= 2)
     az, lo, hi = az[keep], lo[keep], hi[keep]
@@ -531,7 +536,9 @@ def band_edges(polar, step):
     profile = polar[az[:, None], np.minimum(bins, hi[:, None]-1)]
     ridge = profile.min(axis=1)
     outside = warm[az, hi.clip(max=polar.shape[1]-1)]
-    decay = (ridge <= -53.5) & (profile[:, -1] >= ridge+3)
+    core_cut = BAND_LEVELS[cut]
+    deep = (ridge <= core_cut-12) | (ridge <= min(-53.5, core_cut))
+    decay = deep & (profile[:, -1] >= ridge+3)
     valid = outside | decay
     # Follow the inner half of thin bands, capped at 4 nmi inside broad bands.
     inner = (lo-.5)*step
@@ -543,7 +550,11 @@ def curved_band(t, step, lat):
     """Match finite polar bands to inward spirals, measuring winding about the CSC."""
     best = dict(pattern="curved_band", wraps=0., cold_bonus=0., CF=None)
     cy, cx = np.array(t.shape)//2
-    if not np.isfinite(t[cy, cx]) or t[cy, cx] <= -30.5 or not (t <= -41.5).any():
+    if not np.isfinite(t[cy, cx]):
+        return best
+    low, high = np.nanmin(t), np.nanmax(t)
+    levels = [(cut, core) for cut, core in BAND_LEVELS.items() if high > cut and low <= core]
+    if not levels:
         return best
     outer = min(180., min(cy, cx)*step+25)
     theta = np.arange(0, np.log(outer/5)/SPIRAL_PITCH, SPIRAL_STEP)
@@ -556,44 +567,66 @@ def curved_band(t, step, lat):
     # Sample the central warm slot, preferring the CSC on ties.
     offsets = [(0, 0)] + [(round(r*COS[a]/step), round(r*SIN[a]/step))
                           for r in (4, 10, 16) for a in range(0, 360, 45)]
+    poles = []
     for x, y in offsets:
         ox, oy = x*step, y*step
         delta = np.hypot(ox, oy)
         line = np.linspace(0, 1, 2*max(abs(x), abs(y))+1)
         path = field[cy+pad-np.rint(y*line).astype(int), cx+pad+np.rint(x*line).astype(int)]
-        if delta > 25 or not (np.isfinite(path) & (path > -30.5)).all():
+        if delta > 25 or not np.isfinite(path).all():
             continue
-        az, inner, target, ridge = band_edges(field[cy+pad-y-dy, cx+pad+x+dx], step)
-        if len(az) < 20:  # At least 80% of 24 bins.
+        # Allow thin cloud only within the first 3 nmi. The pole must be warm.
+        slot = min(path[-1], path[line*delta > 3].min(initial=np.inf))
+        if slot > levels[-1][0]:
+            polar = field[cy+pad-y-dy, cx+pad+x+dx]
+            poles.append((ox, oy, delta, slot, path.min(), polar))
+    # Iterate warmest first so equal scores retain the warmer boundary.
+    searches = ((cut, core, ox, oy, delta, polar) for cut, core in levels
+                for ox, oy, delta, slot, coolest, polar in poles
+                if slot > cut and coolest > core)
+    for cut, core_cut, ox, oy, delta, polar in searches:
+        az, inner, target, ridge = band_edges(polar, step, cut)
+        if len(az) < 24:
             continue
         # Invert the spiral: a matching radius index and azimuth determine phase.
         n = np.count_nonzero(radius > delta+5)
-        tolerance = np.minimum(np.minimum(3.5, target-inner), .08*inner)
+        tolerance = np.clip(.14*inner, 5., 7.)
         first = np.searchsorted(-radius[:n], -target-tolerance)
         stop = np.searchsorted(-radius[:n], -target+tolerance, side="right")
-        row, offset = np.nonzero(np.arange((stop-first).max()) < (stop-first)[:, None])
-        k = first[row]+offset
+        # A 6° phase on a 3° grid requires equal parity for azimuth and index.
+        first += (az-first) % 2
+        offsets_k = np.arange(0, (stop-first).max(), 2)
+        row, offset = np.nonzero(offsets_k < (stop-first)[:, None])
+        k = first[row]+offsets_k[offset]
         for sign in ((1, -1) if abs(lat) < 2 else (1 if lat >= 0 else -1,)):
-            tracks = np.full((120, n), np.inf)
-            tracks[(sign*az[row]-k) % 120, k] = ridge[row]
+            # Store the radial run index so the ridge and edge stay paired.
             # Ruler phases are spaced by 6 degrees, samples by 3 degrees.
-            phase, index = np.nonzero(np.isfinite(tracks[::2]))
-            phase *= 2
+            tracks = np.full((60, n), -1, dtype=np.int32)
+            tracks[((sign*az[row]-k) % 120)//2, k] = row
+            phase, index = np.divmod(np.flatnonzero(tracks >= 0), n)
             if not index.size:
                 continue
             starts = np.flatnonzero(np.r_[True, (np.diff(phase) != 0) | (np.diff(index) > 5)])
             ends = np.r_[starts[1:], len(index)]-1
             lengths = index[ends]-index[starts]+1
-            samples = tracks[phase, index]
-            mg = np.add.reduceat(samples <= -41.5, starts)
+            runs = tracks[phase, index]
+            samples = ridge[runs]
+            cores = np.add.reduceat(samples <= core_cut, starts)
             depth = np.searchsorted([41.5, 53.5, 63.5, 69.5], -samples, side="right")
             scores = lengths + .01*np.add.reduceat(np.take([0, 3, 6, 15, 24], depth), starts)
-            valid = ((lengths >= 24) & (ends-starts+1 >= .8*lengths) &
-                     (mg >= .2*lengths) & (scores > score))
+            valid = ((ends-starts+1 >= 24) & (ends-starts+1 >= .8*lengths) &
+                     (cores >= .2*lengths) & (scores > score))
             candidates = np.flatnonzero(valid)
             for i in candidates[np.argsort(-scores[candidates])]:
                 a, b, p = index[starts[i]], index[ends[i]], phase[starts[i]]
-                angle = theta[a:b+1] + p*SPIRAL_STEP
+                # The observed edge must also contract, averaged over four
+                # equal groups of hits to smooth individual convective towers.
+                edge = inner[runs[starts[i]:ends[i]+1]]
+                bounds = np.arange(5)*len(edge)//4
+                means = np.add.reduceat(edge, bounds[:-1])/np.diff(bounds)
+                if edge.min() <= delta or np.any(np.diff(means) > -step):
+                    continue
+                angle = theta[a:b+1] + 2*p*SPIRAL_STEP
                 r = radius[a:b+1]
                 winding = np.unwrap(np.arctan2(sign*oy+r*np.sin(angle), ox+r*np.cos(angle)))
                 if np.any(np.diff(winding) < -1e-6) or winding[-1]-winding[0] < max(
@@ -601,15 +634,17 @@ def curved_band(t, step, lat):
                     continue
                 score = scores[i]
                 wraps = len(r)/120
-                cold = np.flatnonzero(np.diff(tracks[p, a:b+1] <= -69.5, prepend=False, append=False))
+                matched = tracks[p, a:b+1]
+                white = (matched >= 0) & (ridge[matched] <= -69.5)
+                cold = np.flatnonzero(np.diff(white, prepend=False, append=False))
                 spans = cold[1::2]-cold[::2]
                 bonus = .5 if wraps >= .4 and spans.max(initial=0) >= .4*len(r) else 0.
                 ruler = dict(focus_offset_nmi=[ox, oy], rotation="CCW" if sign == 1 else "CW",
-                             phase_deg=int(p)*3, outer_nmi=float(outer), start_idx=int(a), end_idx=int(b))
+                             phase_deg=int(p)*6, outer_nmi=float(outer), start_idx=int(a), end_idx=int(b))
                 if bonus:
                     j = 2*spans.argmax()
                     ruler.update(cold_start_idx=int(a+cold[j]), cold_end_idx=int(a+cold[j+1]-1))
-                best.update(wraps=wraps, cold_bonus=bonus, CF=min(5., band_number(wraps)+bonus),
+                best.update(wraps=wraps, band_cut=cut, cold_bonus=bonus, CF=min(5., band_number(wraps)+bonus),
                             focus_offset_nmi=[ox, oy], rotation=ruler["rotation"], ruler=ruler)
                 break
     return best
@@ -1550,7 +1585,7 @@ def measure(args, parser, interactive=False):
             diagnostics["_panel"] = panel
         skipped = "microwave_fix" if key == "mw_fix" else key
 
-    if report is None and check_eye and (not auto or not allow_eye or source == "initial_guess"):
+    if report is None and check_eye:
         # Only a fixed center may use a cloud-filled eye.
         report = eye(t, step)
     if diagnostics and source == "initial_guess":
