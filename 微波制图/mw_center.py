@@ -41,7 +41,7 @@ def _inverse(x, y, origin):
 
 def _fields(scene, origin, half):
     n = 2*half+1
-    sums = np.zeros((3, n*n))
+    sums = np.zeros((4, n*n))
     nearest, scan_time = np.inf, None
     for horn in scene.horns.values():
         lat, lon = horn["lat"], horn["lon"]
@@ -61,7 +61,11 @@ def _fields(scene, origin, half):
         keep = (i >= 0) & (i < n) & (j >= 0) & (j < n)
         idx = j[keep]*n+i[keep]
         v, h = horn["V"][ok][keep], horn["H"][ok][keep]
-        for row, values in zip(sums, (None, 1.818*v-.818*h, h)):
+        pct = 1.818*v-.818*h
+        land = (pct > 268) & (v-h < 7)
+        # Exclude warm land before smoothing H so the kernel cannot spread
+        # a coastline step into the surrounding ocean. Keep all PCT samples.
+        for row, values in zip(sums, (None, pct, np.where(land, 0, h), ~land)):
             row += np.bincount(idx, weights=values, minlength=n*n)
 
     # Limit observational support separately from the smoothing kernel.
@@ -75,11 +79,15 @@ def _fields(scene, origin, half):
     if support[r2[:, None]+r2 <= 80**2].mean() < .35:
         return None, scan_time
     kernel = np.exp(-.5*(np.arange(-10, 11)*STEP/7)**2)
-    smooth = sums.reshape(3, n, n)
+    smooth = sums.reshape(4, n, n)
+    land = (count > 0) & (smooth[3] == 0)
     for axis in (1, 2):
         smooth = np.apply_along_axis(np.convolve, axis, smooth, kernel, "same")
-    fields = np.divide(smooth[1:], smooth[0], out=np.full_like(smooth[1:], np.nan),
-                       where=support & (smooth[0] > 0))
+    # Extend the classification to interpolated cells between sparse scans.
+    land |= (count == 0) & (smooth[3] < .5*smooth[0])
+    fields = np.full((2, n, n), np.nan)
+    np.divide(smooth[1], smooth[0], out=fields[0], where=support & (smooth[0] > 0))
+    np.divide(smooth[2], smooth[3], out=fields[1], where=support & ~land & (smooth[3] > 0))
     return fields, scan_time
 
 
@@ -91,6 +99,11 @@ def _gradients(fields):
     # Double-angle representation makes alignment invariant to gradient sign.
     weight, real, imag, gx, gy = np.zeros((5, *valid.shape))
     for channel, field in enumerate(fields):
+        if channel == 1:
+            # A one-cell halo keeps the H difference stencil off warm land.
+            interior = np.lib.stride_tricks.sliding_window_view(np.isfinite(field), (3, 3)).all((-1, -2))
+            keep = interior[y-1, x-1]
+            y, x = y[keep], x[keep]
         dx = (field[y, x+1]-field[y, x-1])/(2*STEP)
         dy = (field[y+1, x]-field[y-1, x])/(2*STEP)
         mag = np.hypot(dx, dy)
@@ -114,12 +127,18 @@ def _search(fields, lat, search):
         np.pad(a, 12, constant_values=fill).ravel()
         for a, fill in zip((fields[0], *_gradients(fields)), (np.nan, 0, 0, 0, 0, 0))]
     stride = 2*(half+12)+1
+    eye_allowed = np.pad(np.isfinite(fields[1]), 12).ravel()
     axis = np.arange(-54, 55, 3)
     u, v = np.meshgrid(axis, axis)
     radius = STEP*np.hypot(u, v)
     mask = (radius >= 15) & (radius <= 110)
     offsets = (u+v*stride)[mask]
-    angle = 2*np.arctan2(v[mask], u[mask])
+    # Group offsets by 45-degree azimuth before doubling the gradient angle.
+    azimuth = np.arctan2(v[mask], u[mask])
+    octant = np.floor(azimuth/(np.pi/4)).astype(int) % 8
+    order = octant.argsort()
+    offsets, angle = offsets[order], 2*azimuth[order]
+    starts = np.r_[0, np.bincount(octant).cumsum()[:-1]]
     # CCW inward tangent = -sin(pitch)*radial + cos(pitch)*azimuthal.
     signs = (1,) if lat >= 2 else (-1,) if lat <= -2 else (1, -1)
     normals = [(np.cos(angle+s*np.radians(20)), np.sin(angle+s*np.radians(20))) for s in signs]
@@ -135,10 +154,13 @@ def _search(fields, lat, search):
         x, y, dist = x[ok], y[ok], dist[ok]
         centers = len(pct)//2+x+y*stride
         idx = centers[:, None]+offsets
-        total = weight[idx].sum(1)
+        weights = weight[idx]
+        total = weights.sum(1)
+        valid = weights > 0
+        coverage = np.minimum(1, valid.sum(1)/(.35*len(offsets)))
+        coverage[np.logical_or.reduceat(valid, starts, axis=1).sum(1) < 5] = 0
         a, b = real[idx], imag[idx]
         spiral = np.maximum.reduce([(a*c+b*s).sum(1) for c, s in normals])/np.maximum(total, 1e-9)
-        spiral *= np.minimum(1, total/(.25*len(offsets)))
 
         idx = centers[:, None, None]+rays
         outward = gx[idx]*cos+gy[idx]*sin
@@ -150,7 +172,8 @@ def _search(fields, lat, search):
         closed = sectors.sum(-1) >= 5
         strength = np.where(good, np.minimum(slope, 4)*np.minimum(contrast/30, 1), 0)
         ring = (closed*strength.mean(-1)).max(1)
-        score = spiral + .16*ring - .000008*dist**2
+        ring[~eye_allowed[centers] | (coverage == 0)] = 0
+        score = coverage*(spiral + .16*ring) - .000008*dist**2
         score[~np.isfinite(pct[centers])] = -np.inf
         best = score.argmax()
         if not np.isfinite(score[best]):

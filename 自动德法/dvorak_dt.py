@@ -684,25 +684,81 @@ def render(path, t, center, step, report):
     image.save(path)
 
 
-def advect_fix(fix, now, rows):
+def measured_rows(rows):
+    for row in rows:
+        source = row.get("center_source") or row.get("inputs", {}).get("center_source")
+        if row.get("seeded") or row.get("interpolated") or source == "initial_guess":
+            continue
+        if not row.get("backfilled") or source == "ir_eye":
+            yield row
+
+
+def estimate_motion(history, now, guess_center):
+    """East/north km/h at the most recent fix, or None without a baseline."""
+    rows = list(measured_rows(history))
+    latest = last_fix(rows, now)
+    if latest is None:
+        return None
+    time = rules.instant(latest["utc"])
+    if now-time > 36*rules.HOUR:
+        return None
+    previous = last_fix([r for r in rows if 1.5 <= (time-rules.instant(r["utc"]))/rules.HOUR <= 36], time)
+    if previous:
+        hours = (time-rules.instant(previous["utc"]))/rules.HOUR
+        x, y = local_xy(*latest["center"], *previous["center"])
+    else:
+        hours = (now-time)/rules.HOUR
+        if hours < 1.5:
+            return None
+        x, y = local_xy(*guess_center, *latest["center"])
+    speed = np.hypot(x, y)/hours
+    if not np.isfinite(speed):
+        return None
+    scale = 1/(hours*max(1., speed/65))
+    return float(x*scale), float(y*scale)
+
+
+def pass_center(center, motion, hours):
+    if motion is None or not hours:
+        return center
+    return list(map(float, xy_to_latlon(motion[0]*hours, motion[1]*hours, *center)))
+
+
+def search_windows(now, center, motion, hours):
+    # Fixed-center coverage APIs: limit travel from each midpoint to 40 km.
+    speed = np.hypot(*motion) if motion else 0.
+    pairs = int(np.ceil(max(0., hours*speed/40-1)/2))
+    half = hours/(2*pairs+1)
+    for i in range(pairs+1):
+        for offset in ((-2*i*half, 2*i*half) if i else (0.,)):
+            yield now+offset*rules.HOUR, pass_center(center, motion, offset), half
+
+
+def advect_fix(fix, now, rows, motion=None):
     when = rules.instant(fix.overpass_utc)
     dt = (now-when)/rules.HOUR
-    eligible = [r for r in rows if not r.get("seeded") and not r.get("backfilled")
-                and rules.instant(r["utc"]) < now
-                and 3 <= (when-rules.instant(r["utc"]))/rules.HOUR <= 36]
-    anchor = last_fix(eligible, when)
     raw = list(map(float, fix.center))
     result = dict(used=True, sensor=fix.sensor, overpass_utc=fix.overpass_utc,
                   raw_center=raw, advected_center=raw, dt_hours=dt,
                   ring_detected=fix.ring_detected, confidence=fix.confidence,
                   speed_kmh=0., anchor_utc=None)
+    if motion is not None:
+        latest = last_fix(measured_rows(rows), now)
+        speed = min(float(np.hypot(*motion)), 65.)
+        result.update(anchor_utc=latest["utc"], speed_kmh=speed,
+                      motion="capped" if speed >= 65 else "history",
+                      advected_center=pass_center(raw, motion, dt))
+        return result
+    eligible = [r for r in measured_rows(rows)
+                if 1.5 <= abs(when-rules.instant(r["utc"]))/rules.HOUR <= 36]
+    anchor = last_fix(eligible, now)
     if anchor is None:
         result["motion"] = "no_history"
         return result
     hours = (when-rules.instant(anchor["utc"]))/rules.HOUR
     # Express the backward displacement in the tangent plane at the satellite fix.
     x, y = local_xy(*anchor["center"], *raw)
-    speed = np.hypot(x, y)/hours
+    speed = np.hypot(x, y)/abs(hours)
     factor = -dt/hours * (65/speed if speed > 65 else 1.)
     result.update(anchor_utc=anchor["utc"], speed_kmh=float(min(speed, 65)),
                   motion="capped" if speed > 65 else "history",
@@ -711,16 +767,34 @@ def advect_fix(fix, now, rows):
 
 
 def microwave_fix(args, utc):
+    now = rules.instant(utc)
+    rows = fix_history(args)
+    motion = estimate_motion(rows, now, args.center)
     path = str(Path(__file__).resolve().parents[1] / "微波制图")
     sys.path.insert(0, path)
     try:
         import pps_nrt
         import mw_center
-        orbit = pps_nrt.fetch_overpass(args.center, utc=utc, window_hours=args.mw_hours,
-                                       channel="PCT")
+        orbit = None
+        for ref, center, half in search_windows(now, args.center, motion, args.mw_hours):
+            if orbit and abs(ref-now)-half*rules.HOUR > abs(when-now):
+                break
+            try:
+                candidate = pps_nrt.fetch_overpass(center, utc=utc if ref == now else ref.isoformat(),
+                                                   window_hours=half, channel="PCT")
+            except ValueError as exc:
+                if "PPS_EMAIL" in str(exc):
+                    raise
+                continue
+            if candidate is None:
+                continue
+            time = rules.instant(candidate.overpass_utc)
+            if orbit is None or abs(time-now) < abs(when-now):
+                orbit, when = candidate, time
         if orbit is None:
             return dict(used=False, reason="no_overpass")
-        fix = mw_center.find_mw_center(orbit.scene, args.center, overpass_utc=orbit.overpass_utc,
+        center = pass_center(args.center, motion, (when-now)/rules.HOUR)
+        fix = mw_center.find_mw_center(orbit.scene, center, overpass_utc=orbit.overpass_utc,
                                         files=[p.name for p in orbit.paths])
     except ValueError as exc:
         return dict(used=False, reason="missing_credentials" if "PPS_EMAIL" in str(exc) else "no_overpass")
@@ -731,7 +805,7 @@ def microwave_fix(args, utc):
         sys.path.remove(path)
     if fix.confidence == "low":
         return dict(used=False, reason="low_confidence")
-    return advect_fix(fix, rules.instant(utc), fix_history(args))
+    return advect_fix(fix, now, rows, motion)
 
 
 VIS_STEP = 1.6  # km
@@ -762,7 +836,10 @@ def low_cloud(signal, ir, day):
     bad = ~valid | (ir < minimum)
     # One pixel of clearance around cold anvils and missing B13.
     mask = np.lib.stride_tricks.sliding_window_view(np.pad(bad, 1), (3, 3)).any((-1, -2))
-    return np.where(mask, np.nan, signal if day else signal-ir)
+    if not day:
+        signal = signal-ir
+        mask |= signal > 4.
+    return np.where(mask, np.nan, signal)
 
 
 def phase_motion(first, second, before, after):
@@ -856,9 +933,14 @@ def cloud_frames(args, utc, frames, day):
     def read_band(dt, band):
         out = np.full(coords[0].shape, np.nan)
         for seg in segments:
-            path = hsd.fetch(hsd.segment_url(dt, band, seg), args.cache)
+            url = hsd.segment_url(dt, band, seg)
             # No list of full-width segments. Only the sampled grid survives.
-            part = hsd.sample([hsd.read_hsd(path)], *coords)
+            try:
+                path = hsd.fetch(url, args.cache)
+                part = hsd.sample([hsd.read_hsd(path)], *coords)
+            except (OSError, EOFError, ValueError, struct.error):
+                path = hsd.fetch(url, args.cache, refresh=True)
+                part = hsd.sample([hsd.read_hsd(path)], *coords)
             np.copyto(out, part, where=np.isfinite(part))
         return out
 
@@ -902,22 +984,41 @@ def ascat_fix(args, utc, rows=None):
     ft = prior_ft(args, now, rows)
     if ft is not None and ft > 3.5:
         return dict(used=False, reason="storm_too_strong")
-    scene, reason = ascat_nrt.retrieve(now, args.center, args.ascat_hours, wind_search(args),
-                                       guard=True)
+    motion = estimate_motion(rows, now, args.center)
+    scene, reason = None, "insufficient_coverage"
+    for ref, center, half in search_windows(now, args.center, motion, args.ascat_hours):
+        if scene and abs(ref-now)-half*rules.HOUR > abs(when-now):
+            break
+        candidate, error = ascat_nrt.retrieve(ref, center, half, wind_search(args),
+                                               guard=True, motion=motion)
+        if candidate is None:
+            if error == "missing_credentials":
+                return dict(used=False, reason=error)
+            if scene is None and error != "insufficient_coverage":
+                reason = error
+            continue
+        time = candidate.get("when") or rules.instant(candidate["summary"]["overpass_utc"])
+        if scene is None or abs(time-now) < abs(when-now):
+            scene, reason, when = candidate, error, time
     if reason:
         return dict(scene["summary"] if scene else {}, used=False, reason=reason)
     summary = scene["summary"]
     fix = SimpleNamespace(sensor="ASCAT", ring_detected=False, center=summary["raw_center"],
                           overpass_utc=summary["overpass_utc"], confidence=summary["confidence"])
-    result = advect_fix(fix, now, rows)
+    result = advect_fix(fix, now, rows, motion)
     result.pop("ring_detected")
     result.update(summary)
     return result
 
 
 def vis_fix(args, utc, frames):
-    zenith = solar_zenith(utc, *args.center)
-    day = zenith <= 80
+    now = rules.instant(utc)
+    angles = [solar_zenith((now-timedelta(minutes=m)).isoformat(), *args.center)
+              for m in (20, 10, 0)]
+    zenith = angles[-1]
+    day = max(angles) <= 82
+    if not day and min(angles) < 93:
+        return dict(used=False, reason="twilight")
     try:
         images = cloud_frames(args, utc, frames, day)
     except (ValueError, OSError, HTTPException, EOFError, struct.error):

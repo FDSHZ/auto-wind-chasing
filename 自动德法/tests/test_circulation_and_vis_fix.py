@@ -47,6 +47,36 @@ class Circulation(unittest.TestCase):
             self.assertEqual(result.confidence, "high")
             self.assertEqual(result.quadrants, 4)
 
+    def test_western_arc_focus_and_confidence(self):
+        for span in (150, 165, 180, 60, 74):
+            with self.subTest(span=span):
+                theta = np.radians(np.linspace(180-span/2, 180+span/2, 60))
+                wind = theta+np.radians(107)
+                fit = solve_center(100*np.cos(theta), 100*np.sin(theta),
+                                   np.cos(wind), np.sin(wind), lat=18, guess_center=(-35, 5))
+                self.assertLess(np.hypot(*fit.center), 10.)
+                self.assertEqual(fit.confidence, "low" if span < 75 else "medium")
+
+    def test_twilight_in_any_frame(self):
+        args = argparse.Namespace(center=[15, 140])
+        for angles in ([86]*3, [81, 82, 83], [91, 93, 94]):
+            with patch.object(dt, "solar_zenith", side_effect=angles), patch.object(dt, "cloud_frames") as read:
+                result = dt.vis_fix(args, "2024-09-06T00:00Z", [])
+                self.assertEqual(result, dict(used=False, reason="twilight"))
+                read.assert_not_called()
+
+    def test_corrupt_segment_refresh_once(self):
+        args = argparse.Namespace(center=[15, 140], cache=None)
+        field = np.ones((7, 7))
+        with patch.object(dt, "grid", return_value=(field, field)), patch.object(
+                dt.hsd, "required_segments", return_value=[4]), patch.object(dt.hsd, "fetch") as fetch, patch.object(
+                dt.hsd, "read_hsd", side_effect=[EOFError(), *range(5)]), patch.object(
+                dt.hsd, "sample", return_value=field):
+            self.assertEqual(len(dt.cloud_frames(args, "2024-09-06T00:00Z", [], False)), 3)
+            self.assertEqual(fetch.call_count, 6)
+            self.assertEqual(fetch.call_args_list[0].args, fetch.call_args_list[1].args)
+            self.assertEqual(fetch.call_args_list[1].kwargs, dict(refresh=True))
+
     def test_trades(self):
         x, y = np.mgrid[10:120:5, -100:100:10]
         self.assertEqual(solve_center(x, y, -10, 1, lat=12).confidence, "low")
@@ -89,7 +119,8 @@ class Circulation(unittest.TestCase):
         self.assertTrue(np.isnan(dt.low_cloud(np.ones_like(ir), ir, False)).all())
         ir[3:8, 3:8] = -8.
         ir[10:13, 10:13] = 25.
-        self.assertEqual(dt.low_cloud(np.ones_like(ir), ir, False)[5, 5], 9.)
+        self.assertTrue(np.isnan(dt.low_cloud(np.ones_like(ir), ir, False)[5, 5]))
+        self.assertEqual(dt.low_cloud(ir+4., ir, False)[5, 5], 4.)
 
     def test_day_motion_with_isolated_mask_holes(self):
         texture = np.random.default_rng(25).normal(size=(16, 16))
@@ -193,7 +224,7 @@ class Waterfall(unittest.TestCase):
         self.assertGreater(dt.solar_zenith("2024-03-20T00:00Z", 0, 0), 175)
         theta = np.arange(36)*np.pi/18
         vec = [50*np.cos(theta)+20, 50*np.sin(theta), -np.sin(theta+.3), np.cos(theta+.3)]
-        for z, mode in [(80., "day_b04"), (80.01, "night_b07_b13")]:
+        for z, mode in [(82., "day_b04"), (93., "night_b07_b13")]:
             with patch.object(dt, "solar_zenith", return_value=z), patch.object(
                     dt, "cloud_vectors", return_value=vec):
                 report = self.measure()

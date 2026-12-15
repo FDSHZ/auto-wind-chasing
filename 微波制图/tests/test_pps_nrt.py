@@ -1,5 +1,6 @@
 import base64
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -63,6 +64,57 @@ class NRT(unittest.TestCase):
             p.pps_open("/text/1C/")
             token = send.call_args.args[0].get_header("Authorization")
             self.assertEqual(base64.b64decode(token.split()[1]), b"env@example.invalid:env@example.invalid")
+
+    def test_export_and_comments(self):
+        with patch.object(p, "ROOT", self.cache/"project"), patch.dict(p.os.environ, {}, clear=True):
+            for entry in ('"A#B@example.invalid"', "'A#B@example.invalid'", "A@example.invalid"):
+                (self.cache/".env").write_text(f" export PPS_EMAIL = {entry}# note", encoding="utf-8")
+                self.assertEqual(p.pps_email(), "a#b@example.invalid" if "#" in entry else "a@example.invalid")
+
+    def test_missing_or_stale_tle_limits_downloads(self):
+        orbit = p.parse_tles(TLE)[39574]
+        full = [p.Granule(key, key, REF, REF+timedelta(minutes=100), "")
+                for key in ("amsr3", "f18", "mwi")]
+        short = [p.Granule(str(i), "mwi", REF+timedelta(minutes=i*10),
+                           REF+timedelta(minutes=i*10+10), "") for i in range(6)]
+        for age in (None, -8, 8, 7+1/1440):
+            orbits = {} if age is None else {
+                key: replace(orbit, epoch=REF+timedelta(days=age)) for key in p.SATELLITES.values()}
+            with (self.subTest(age=age), patch.object(p, "load_tles", return_value=orbits),
+                  patch.object(p, "find_granules", return_value=full+short[::-1]),
+                  patch.object(p, "download", side_effect=OSError) as download,
+                  patch.object(p, "closest", side_effect=AssertionError)):
+                with self.assertRaises(ValueError):
+                    p.fetch_overpass((0, 0), utc=REF.isoformat(), cache=self.cache)
+                self.assertEqual([c.args[0] for c in download.call_args_list], short[:3])
+
+        # The age is relative to REF, even for a clipped orbit starting earlier.
+        item = replace(full[0], start=REF-timedelta(minutes=99), end=REF+timedelta(minutes=1))
+        orbits = {p.SATELLITES["amsr3"]: replace(orbit, epoch=REF+timedelta(days=7))}
+        with patch.object(p, "closest", return_value=(0, REF)):
+            self.assertEqual(p.candidates([item], orbits, (0, 0), REF, REF-timedelta(minutes=1), item.end),
+                             [[item]])
+
+    def test_mwi_boundary_join(self):
+        names = [f"1C.WSFM1.MWI.20260101-{span}.V08A.RT-NC"
+                 for span in ("S115000-E115959", "S120000-E120959")]
+        left, right = map(p.parse_granule, names)
+        self.assertFalse(p.adjacent(left, p.parse_granule(SECOND)))
+        for name, lat, hour, minute in zip(names, (-.12, -.04), (11, 12), (59, 0)):
+            fixture(self.cache/name, lat, hour, minute)
+            with h5py.File(self.cache/name, "r+") as file:
+                file.move("S1", "S6")
+                file["S6/Tc"].attrs["LongName"] = np.bytes_("1) 89 GHz V-Pol\n and 2) 89 GHz H-Pol")
+        orbit = p.parse_tles(TLE)[39574]
+        with patch.object(p, "closest", side_effect=[(3000, REF), (0, REF)]):
+            groups = p.candidates([left, p.parse_granule(FIRST), right], {59481: orbit},
+                                  (0, 0), REF, left.start, right.end)
+            self.assertIn([left, right], groups)
+        with patch.object(p, "listing", return_value=names), patch.object(p, "load_tles", return_value={}):
+            hit = p.fetch_overpass((0, 0), sensor="mwi", utc=REF.isoformat(), cache=self.cache)
+        self.assertEqual(hit.scene.instrument.key, "mwi")
+        self.assertEqual([path.name for path in hit.paths], names)
+        self.assertEqual(hit.scene.horns[""]["scan_utc"].shape, (4,))
 
     def test_midnight_and_windows(self):
         item = p.parse_granule("1C.F17.SSMIS.20260101-S235800-E000200.V07.RT-H5")

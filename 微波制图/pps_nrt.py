@@ -7,6 +7,7 @@ import netrc
 import os
 from pathlib import Path
 import re
+import shlex
 from shutil import copyfileobj
 from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
@@ -14,7 +15,7 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
-from microwave_inputs import Scene, concat_scenes, needed_channels, read_scene, sensor_key
+from microwave_inputs import SEGMENTED, Scene, concat_scenes, needed_channels, read_scene, sensor_key
 
 UTC = timezone.utc
 ROOT = Path(__file__).resolve().parent
@@ -28,9 +29,9 @@ def pps_email():
     env = ROOT.parent / ".env"
     if not value and env.is_file():
         for line in env.read_text(encoding="utf-8-sig").splitlines():
-            key, _, entry = line.partition("=")
-            if key.strip() == "PPS_EMAIL":
-                value = entry.split("#", 1)[0].strip().strip("'\"").strip()
+            match = re.match(r"^\s*(?:export\s+)?PPS_EMAIL\s*=(.*)$", line)
+            if match:
+                value = " ".join(shlex.split(match[1], comments=True)).strip()
                 break
     if not value:
         try:
@@ -228,38 +229,47 @@ def closest(orbit, start, end, center):
     return float(km[i]), start + timedelta(seconds=float(offsets[i]))
 
 
+def short_segment(item):
+    return timedelta(0) < item.end-item.start <= timedelta(minutes=10)
+
+
 def adjacent(left, right):
-    return (left.platform == right.platform == "gmi"
+    return (left.platform == right.platform in SEGMENTED
+            and short_segment(left) and short_segment(right)
             and 0 <= (right.start-left.end).total_seconds() <= 30)
 
 
 def candidates(files, orbits, center, ref, lower, upper):
     groups = []
-    gmi = [f for f in files if f.platform == "gmi"]
+    segments = sorted((f for f in files if f.platform in SEGMENTED and short_segment(f)),
+                      key=lambda f: (f.platform, f.start))
+    fallback = []
     selected = {}
     for item in files:
         start, end = max(item.start, lower), min(item.end, upper)
         orbit = orbits.get(SATELLITES.get(item.platform))
-        if orbit is None or abs(start-orbit.epoch) > timedelta(days=7):
-            groups.append(([item], min(max(ref, start), end)))
+        if orbit is None or abs(ref-orbit.epoch) > timedelta(days=7):
+            # Check the full duration, even if the query clips an orbit to minutes.
+            if short_segment(item):
+                fallback.append(([item], min(max(ref, start), end)))
             continue
         km, when = closest(orbit, start, end, center)
         if km <= HALF_WIDTH[item.folder] + 250:
-            if item.platform == "gmi":
+            if item.platform in SEGMENTED and short_segment(item):
                 selected[item] = (km, when)
             else:
                 groups.append(([item], when))
 
     # Extend only from actual hits, so a boundary cannot pull in a whole orbit.
     expanded = set(selected)
-    for left, right in zip(gmi, gmi[1:]):
+    for left, right in zip(segments, segments[1:]):
         if adjacent(left, right):
             if left in selected and (left.end-selected[left][1]).total_seconds() <= 90:
                 expanded.add(right)
             if right in selected and (selected[right][1]-right.start).total_seconds() <= 90:
                 expanded.add(left)
     chunks = []
-    for item in gmi:
+    for item in segments:
         if item in expanded:
             if not chunks or not adjacent(chunks[-1][-1], item):
                 chunks.append([])
@@ -273,6 +283,7 @@ def candidates(files, orbits, center, ref, lower, upper):
         delta = abs((when-ref).total_seconds())
         return round(delta/60), group[0].folder == "SSMIS", delta
 
+    groups.extend(sorted(fallback, key=lambda pair: abs(pair[1]-ref))[:3])
     return [group for group, _ in sorted(groups, key=priority)]
 
 
@@ -350,7 +361,7 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
             hit = measured(scene, center, channel, lower, upper)
             if not hit or hit[0] > max(75, width_km*0.45):
                 continue
-            if group[0].platform == "gmi" and len(group) == 1:
+            if group[0].platform in SEGMENTED and len(group) == 1:
                 item = group[0]
                 extra = [f for f in files if
                          (adjacent(f, item) and (hit[1]-item.start).total_seconds() <= 90)
@@ -358,7 +369,7 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
                 if extra:
                     ordered = sorted([item, *extra], key=lambda f: f.start)
                     paths = [download(f, cache) for f in ordered]
-                    scene = concat_scenes([read_scene(path, channel, "gmi") for path in paths])
+                    scene = concat_scenes([read_scene(path, channel, item.platform) for path in paths])
                     hit = measured(scene, center, channel, lower, upper)
             km, when = hit
             return Overpass(scene, paths, when.isoformat(timespec="milliseconds").replace("+00:00", "Z"), km)

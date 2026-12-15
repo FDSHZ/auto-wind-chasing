@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shlex
 import struct
 import tempfile
 from urllib.parse import quote, urlencode
@@ -34,10 +35,13 @@ def credentials():
     env = BASE.parent / ".env"
     if not all(values.values()) and env.is_file():
         for line in env.read_text(encoding="utf-8-sig").splitlines():
-            k, _, v = line.removeprefix("export ").partition("=")
+            k, _, v = line.strip().removeprefix("export ").partition("=")
             k = k.strip()
             if k in values and not values[k]:
-                values[k] = v.strip().strip("\"'")
+                try:
+                    values[k] = " ".join(shlex.split(v, comments=True))
+                except ValueError:
+                    continue
     return tuple(values.values())
 
 
@@ -209,17 +213,22 @@ def wind_components(speed, direction, attrs):
     return signed*np.sin(angle), signed*np.cos(angle)
 
 
-def quality(flags, attrs, speed):
-    masks = np.atleast_1d(attrs.get("flag_masks", [])).astype(np.int64).tolist()
-    meanings = attrs.get("flag_meanings", "")
-    if isinstance(meanings, bytes):
-        meanings = meanings.decode()
-    meanings = str(meanings)
+def cf_text(value):
+    value = np.asarray(value).item()
+    return (value.decode() if isinstance(value, bytes) else str(value)).strip()
+
+
+def quality(flags, attrs, speed, *, include_surface=False):
+    masks = np.asarray(attrs.get("flag_masks", [])).ravel().astype(np.int64).tolist()
+    meanings = cf_text(attrs.get("flag_meanings", ""))
+    surface = 16384+32768
     # OSI-104 defaults for legacy files without CF flag descriptions.
     bad, wet = 1024+8192+16384+32768+65536+131072+4194304, 512
     if masks and len(masks) == len(meanings.split()):
-        bad = wet = 0
+        bad = wet = surface = 0
         for mask, label in zip(masks, meanings.lower().split()):
+            if "land" in label or "ice" in label:
+                surface |= mask
             if re.search("land|ice|knmi|variational|var_qc|not_usable|not_successful|not_enough|heavy_rain", label):
                 bad |= mask
             elif "rain" in label:
@@ -230,7 +239,8 @@ def quality(flags, attrs, speed):
     for name in ("_FillValue", "missing_value"):
         if name in attrs:
             reject |= np.isin(flags, attrs[name])
-    return reject, rain, dict(flag_masks=masks, flag_meanings=meanings)
+    result = reject, rain, dict(flag_masks=masks, flag_meanings=meanings)
+    return (*result, (bits & surface) != 0) if include_surface else result
 
 
 def observed_time(fields, core, fallback):
@@ -238,9 +248,7 @@ def observed_time(fields, core, fallback):
     if "time" not in fields:
         return fallback
     values, meta = fields["time"]
-    units = meta.get("units", "")
-    if isinstance(units, bytes):
-        units = units.decode()
+    units = cf_text(meta.get("units", "")).removesuffix(" UTC")
     unit, _, epoch = units.partition(" since ")
     if values.ndim == 1 and core.ndim == 2 and len(values) == len(core):
         values = values[:, None]
@@ -257,19 +265,22 @@ def analyze(fields, center, search_km, fallback):
     lat, lon, speed, direction = (fields[k][0] for k in ("lat", "lon", "wind_speed", "wind_dir"))
     x, y = local_xy(lat, lon, *center)
     radius = np.hypot(x, y)
-    reject, rain, qc = quality(*fields["wvc_quality_flag"], speed)
+    reject, rain, qc, surface = quality(*fields["wvc_quality_flag"], speed, include_surface=True)
     reject |= ~(np.isfinite(speed) & (speed > 0) & (direction >= 0) & (direction <= 360))
     core = (radius <= 140) & ~reject
     if core.sum() < 16:
         return None
     when = observed_time(fields, core, fallback)
-    inner = (radius <= 60) & np.isfinite(speed)
-    strong = (inner.sum() >= 8 and (speed[inner] > 28).mean() >= .3
-              and (reject[inner] | rain[inner]).mean() >= .25)
     near = radius <= max(320, search_km+200)
     u, v = wind_components(speed[near], direction[near], fields["wind_dir"][1])
     weights = np.where(reject[near], 0., np.where(rain[near], .3, 1.))
     fit = solve_center(x[near], y[near], u, v, weights, lat=center[0], search_km=search_km)
+    inner = (np.hypot(x-fit.center[0], y-fit.center[1]) <= 60) & ~surface
+    # Missing retrievals count against coverage, but cannot dilute the
+    # high-wind fraction among the speeds actually measured.
+    measured = inner & np.isfinite(speed)
+    strong = (inner.sum() >= 8 and measured.any() and (speed[measured] > 28).mean() >= .3
+              and (reject[inner] | rain[inner]).mean() >= .25)
     target = list(map(float, xy_to_latlon(*fit.center, *center)))
     summary = dict(overpass_utc=when.isoformat().replace("+00:00", "Z"), raw_center=target,
                    confidence=fit.confidence, score=fit.score, n_vectors=fit.n_vectors,
@@ -289,7 +300,7 @@ def candidates(now, center, hours):
     return sorted(found.items(), key=lambda pair: abs(pair[1][0]-now))
 
 
-def retrieve(now, center, hours=5., search_km=75., guard=True):
+def retrieve(now, center, hours=5., search_km=75., guard=True, *, motion=None):
     """Keep remote exceptions, response bodies and request details private."""
     best = None
     failed = False
@@ -303,7 +314,14 @@ def retrieve(now, center, hours=5., search_km=75., guard=True):
             if best and max(start-now, now-end) > abs(best["when"]-now):
                 continue
             try:
-                scene = analyze(read_nc(download(identifier, token)), center, search_km, mid)
+                fields = read_nc(download(identifier, token))
+                scene = analyze(fields, center, search_km, mid)
+                if scene and motion is not None:
+                    from dvorak_dt import pass_center
+                    offset = (scene["when"]-now)/timedelta(hours=1)
+                    if 0 < abs(offset) <= hours:
+                        target = pass_center(center, motion, offset)
+                        scene = analyze(fields, target, search_km, mid)
             except Exception:
                 failed = True
                 continue

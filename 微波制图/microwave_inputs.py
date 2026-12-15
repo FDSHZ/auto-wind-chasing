@@ -247,20 +247,24 @@ def scan_times(group):
     return result
 
 
+SEGMENTED = ("gmi", "mwi")
+
+
 def concat_scenes(scenes):
-    """Join chronologically ordered GMI segments, retaining per-scan UTC."""
+    """Join ordered GMI or MWI segments, retaining per-scan UTC."""
     first = scenes[0]
     if len(scenes) == 1:
         return first
-    if any(s.instrument.key != "gmi" or set(s.horns) != {""} for s in scenes):
-        raise ValueError("仅支持同轨 GMI 分块拼接。")
+    if first.instrument.key not in SEGMENTED or any(
+            s.instrument.key != first.instrument.key or set(s.horns) != {""} for s in scenes):
+        raise ValueError("仅支持同一平台的 GMI 或 MWI 分块拼接。")
     chunks = [dict(s.horns[""]) for s in scenes]
     if any("valid" in c for c in chunks):
         for chunk in chunks:
             if "valid" not in chunk:
                 chunk["valid"] = np.ones_like(chunk["lat"], dtype=bool)
     if any(c.keys() != chunks[0].keys() for c in chunks):
-        raise ValueError("GMI 分块的通道或扫描时间字段不一致。")
+        raise ValueError("分块的通道或扫描时间字段不一致。")
     fields = {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]}
     return replace(first, horns={"": fields})
 

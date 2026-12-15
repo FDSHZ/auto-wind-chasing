@@ -52,26 +52,46 @@ def solve_center(x_km, y_km, u_ms, v_ms, weight=1., *, lat, guess_center=(0., 0.
         local /= np.maximum(local.sum(axis=1, keepdims=True), np.finfo(float).tiny)
         inv = 1/np.sqrt(np.maximum(r2, 1.))
         alignment = (dx*a+dy*b)*inv
-        # Require aligned support with meaningful weight in three quadrants.
-        support = local*(alignment > .6)
-        east, north = dx >= 0, dy >= 0
-        quadrants = sum(((support*((east == i) & (north == j))).sum(axis=1) >= .045)
-                        for i in (0, 1) for j in (0, 1))
-        # Penalize a one-sided distribution of aligned winds and fast core winds.
-        imbalance = np.hypot((support*u).sum(axis=1), (support*v).sum(axis=1))
-        score = ((alignment*local).sum(axis=1) - .08*imbalance
+        # A half-ring can constrain both axes. Penalize eccentricity mainly
+        # when the radial lines are nearly parallel.
+        support = local*np.clip((alignment-.6)/.4, 0., 1.)
+        weights = support/np.maximum(support.sum(axis=1, keepdims=True), 1e-12)
+        rx, ry = dx*inv, dy*inv
+        xx = (weights*rx*rx).sum(axis=1)
+        yy = (weights*ry*ry).sum(axis=1)
+        xy = (weights*rx*ry).sum(axis=1)
+        crossing = np.clip(4*(xx*yy-xy**2), 0., 1.)
+        offset2 = (weights*dx).sum(axis=1)**2 + (weights*dy).sum(axis=1)**2
+        eccentricity = offset2/np.maximum((weights*r2).sum(axis=1), 1.)
+        # Amplify residuals in weak geometry without moving an exact focus.
+        residual = 1-(alignment*local).sum(axis=1)
+        score = (1-residual*(1+eccentricity*(1-crossing)**2)
                  - .15*((r2 < 144)*strong*local).sum(axis=1))
-        rank = np.where(counts >= 8, score - (quadrants < 3), -np.inf)
+        rank = np.where(counts >= 8, score, -np.inf)
         if not np.isfinite(rank).any():
-            return gx, gy, 0., 0, int((np.hypot(x-gx, y-gy) < 200).sum()), 0.
+            return gx, gy, 0., 0, int((np.hypot(x-gx, y-gy) < 200).sum()), 360., 0.
         k = np.argmax(rank)
-        diversity = 1-np.hypot(local[k]@u, local[k]@v)
-        return float(px[k]), float(py[k]), float(score[k]), int(quadrants[k]), int(counts[k]), diversity
+        east, north = dx[k] >= 0, dy[k] >= 0
+        q = sum(support[k, (east == i) & (north == j)].sum() >= .045
+                for i in (0, 1) for j in (0, 1))
+        # Ignore negligible weights at the edge of the sampling disk.
+        active = (weights[k] > .1/counts[k]) & (r2[k] >= 1)
+
+        def largest_gap(xdir, ydir):
+            angles = np.sort(np.degrees(np.arctan2(ydir[active], xdir[active])))
+            if not angles.size:
+                return 360.
+            return np.diff(angles, append=angles[0]+360).max()
+
+        # A displaced trial center must not inflate the observed wind span.
+        gap = max(largest_gap(dx[k], dy[k]), largest_gap(a, b))
+        diversity = min(crossing[k], 1-np.hypot(weights[k]@a, weights[k]@b))
+        return float(px[k]), float(py[k]), float(score[k]), int(q), int(counts[k]), gap, diversity
 
     coarse = search(gx, gy, search_km, 6)
-    cx, cy, score, q, n, diversity = search(*coarse[:2], search_km/6, 6)
+    cx, cy, score, q, n, gap, diversity = search(*coarse[:2], search_km/6, 6)
     shift = float(np.hypot(cx-gx, cy-gy))
     confidence = "low"
-    if q >= 3 and diversity >= .18 and score >= .53 and shift < .98*search_km:
-        confidence = "high" if q == 4 and n >= 20 and score >= .78 else "medium"
+    if gap <= 285 and diversity >= .06 and score >= .53 and shift < .98*search_km:
+        confidence = "high" if gap < 150 and diversity >= .18 and n >= 20 and score >= .78 else "medium"
     return CenterResult((cx, cy), shift, score, confidence, n, q)

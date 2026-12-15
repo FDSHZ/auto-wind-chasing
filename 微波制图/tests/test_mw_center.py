@@ -15,7 +15,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from microwave_inputs import INSTRUMENTS, Scene, read_scene
-from mw_center import _orbit_seeds, find_mw_center
+from mw_center import _fields, _orbit_seeds, _search, find_mw_center
 import microwave_hd as hd
 
 
@@ -57,6 +57,51 @@ def full_orbit(storm=True):
 
 
 class Center(unittest.TestCase):
+    def test_sparse_strong_gradients(self):
+        y, x = np.mgrid[-60:61, -60:61]
+        angle = np.arctan2(y, x)
+        phase = 2*angle + np.radians(20)
+        fields = np.full((2, *x.shape), 250.)
+
+        def score(mask):
+            w = mask.astype(float)*20
+            zero = np.zeros_like(w)
+            gradients = w, .5*w*np.cos(phase), .5*w*np.sin(phase), zero, zero
+            with patch("mw_center._gradients", return_value=gradients):
+                return _search(fields, 18, 0)[2]
+
+        # Equally strong, perfectly aligned gradients in a wedge or all octants.
+        self.assertEqual(score(abs(angle) < np.pi/10), 0)
+        sparse = np.hypot(x, y) >= 52
+        self.assertTrue(.1 < score(sparse) < .19)
+        self.assertAlmostEqual(score(x >= -60), .5)
+
+    def test_warm_island_and_cold_cloud(self):
+        scene = synthetic(18, 1)
+        horn = scene.horns["A"]
+        y, x = np.mgrid[-190:191:2, -190:191:2]
+        island = np.hypot(x, y) <= 24
+        for peak, diff, expected in [(285, 20, True), (285, 2, False), (260, 2, True)]:
+            with self.subTest(peak=peak, diff=diff):
+                pct = np.where(island, peak, 230.)
+                pol = np.where(island, diff, 20.)
+                horn["V"], horn["H"] = pct-.818*pol, pct-1.818*pol
+                fix = find_mw_center(scene, scene.center)
+                self.assertEqual(fix.ring_detected, expected)
+                if not expected:
+                    fields, _ = _fields(scene, scene.center, 95)
+                    self.assertTrue(np.isnan(fields[1, 95, 95]))
+                    np.testing.assert_allclose(fields[1][np.isfinite(fields[1])], 230-1.818*20)
+
+    def test_polar_projection_keeps_dateline_scan(self):
+        horn = dict(lat=np.array([[0., 1.], [89., 89.]]),
+                    lon=np.array([[0., 1.], [179., -179.]]), H=np.full((2, 2), 250.))
+        with patch.object(hd, "local_xy", wraps=hd.local_xy) as project:
+            swaths, _, _ = hd.project_scene({"A": horn}, None, (89., 180.), "H", .818)
+        self.assertEqual(project.call_args.args[0].shape, (1, 2))
+        self.assertEqual(swaths[0].tb.shape, (1, 2))
+        self.assertLess(abs(swaths[0].x).max(), 2)
+
     def test_orbit_dateline(self):
         scene = full_orbit()
         start = time.perf_counter()

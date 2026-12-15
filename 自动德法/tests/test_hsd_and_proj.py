@@ -99,6 +99,21 @@ class TestInputs(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b"abcdef")
                 self.assertFalse((Path(tmp)/"seg.part").exists())
 
+    def test_process_private_part(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp)/"seg.part.123"
+            other.write_bytes(b"unrelated")
+            head, get = io.BytesIO(), io.BytesIO(b"abcdef")
+            head.headers = get.headers = {"Content-Length": "6"}
+            get.status = 200
+            with patch.object(h.os, "getpid", return_value=456), patch.object(
+                    h, "urlopen", side_effect=[head, get]), patch.object(
+                    h.os, "replace", wraps=h.os.replace) as publish:
+                dest = h.fetch("https://example.org/seg", tmp)
+            publish.assert_called_once_with(Path(tmp)/"seg.part.456", dest)
+            self.assertEqual(dest.read_bytes(), b"abcdef")
+            self.assertEqual(other.read_bytes(), b"unrelated")
+
     def test_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
             part = Path(tmp)/"seg.part"

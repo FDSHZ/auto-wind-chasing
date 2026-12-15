@@ -1,6 +1,7 @@
 """Himawari FLDK HSD segments. Public pixel coordinates are one-based."""
 import bz2
 import json
+import os
 import re
 from xml.etree import ElementTree
 from datetime import datetime, timedelta, timezone
@@ -34,7 +35,13 @@ def fetch(url, cache, refresh=False):
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not refresh and dest.is_file() and dest.stat().st_size:
         return dest
-    part = dest.with_name(dest.name + ".part")
+    part = dest.with_name(f"{dest.name}.part.{os.getpid()}")
+    if not refresh and not part.exists():
+        # Atomically claim a resumable segment from the old naming scheme.
+        try:
+            dest.with_name(dest.name + ".part").rename(part)
+        except FileNotFoundError:
+            pass
     with urlopen(Request(url, method="HEAD"), timeout=25) as response:
         size = int(response.headers.get("Content-Length", 0))
     if size <= 0:
@@ -83,7 +90,7 @@ def fetch(url, cache, refresh=False):
             raise OSError("分段超过预期长度")
     if part.stat().st_size != size:
         raise OSError(f"分段下载未完成，可重试续传 {part}")
-    part.replace(dest)
+    os.replace(part, dest)
     return dest
 
 

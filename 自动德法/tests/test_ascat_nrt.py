@@ -94,6 +94,37 @@ class Retrieval(unittest.TestCase):
         self.args = SimpleNamespace(storm="test", history_file=None, center=[15, 140],
                                     search=50, ascat_hours=5.)
 
+    def test_shifted_ocean_core_with_missing_winds(self):
+        theta = np.arange(96)*360/96
+        lat, lon = dt.xy_to_latlon(70+40*np.cos(np.radians(theta)),
+                                   40*np.sin(np.radians(theta)), *self.args.center)
+        flags = np.zeros(96, dtype=int)
+        attrs = dict(flag_masks=np.array([1, 2]), flag_meanings=np.array([b"over_land over_ice"]))
+        fields = {"lat": (lat, {}), "lon": (lon, {}),
+                  "wind_speed": (np.where(np.arange(96)%4 == 0, 32., np.nan), {}),
+                  "wind_dir": ((90-theta-107)%360, {}), "wvc_quality_flag": (flags, attrs)}
+        scene = a.analyze(fields, self.args.center, 95, self.now)
+        np.testing.assert_allclose(scene["fit"].center, (70, 0), atol=3)
+        self.assertTrue(scene["strong"])
+        flags[1::4], flags[2::4], flags[3::4] = 1, 2, 1
+        self.assertFalse(a.analyze(fields, self.args.center, 95, self.now)["strong"])
+
+    def test_cf_array_attributes(self):
+        units = np.array([b"hours since 2024-09-05 00:00:00 UTC"])
+        fields = {"time": (np.array([23., 25.]), dict(units=units))}
+        self.assertEqual(a.observed_time(fields, np.ones((2, 3), bool), None), self.now)
+        attrs = dict(flag_masks=np.array([4]), flag_meanings=np.array([b"heavy_rain"]))
+        reject, _, qc = a.quality(np.array([0, 4]), attrs, np.ones(2))
+        self.assertEqual(reject.tolist(), [False, True])
+        self.assertEqual(qc["flag_meanings"], "heavy_rain")
+
+    def test_quoted_credentials_and_comments(self):
+        content = """  export EUMETSAT_KEY='test#key' # comment
+export EUMETSAT_SECRET = "test secret" # comment"""
+        with patch.dict(a.os.environ, EUMETSAT_KEY="", EUMETSAT_SECRET=""), patch.object(
+                a.Path, "is_file", return_value=True), patch.object(a.Path, "read_text", return_value=content):
+            self.assertEqual(a.credentials(), ("test#key", "test secret"))
+
     def test_dateline(self):
         for lon in (179.9, -179.9):
             boxes = a.boxes((12, lon))

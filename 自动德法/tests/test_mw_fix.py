@@ -61,8 +61,8 @@ class Microwave(unittest.TestCase):
             self.args.history_file.write_text(json.dumps(rows), encoding="utf8")
             report = self.run_frame()
             info = report["mw_fix"]
-            self.assertEqual(info["anchor_utc"], rows[0]["utc"])
-            self.assertAlmostEqual(report["center"][1], 141+1/3)
+            self.assertEqual(info["anchor_utc"], rows[-1]["utc"])
+            self.assertAlmostEqual(report["center"][1], 140.5)
             self.assertEqual(info["dt_hours"], 2.)
             inputs = dict(dt.frame_inputs(report), trend="D")
             dt.rules.record("test", inputs, directory=Path(folder))
@@ -77,6 +77,69 @@ class Microwave(unittest.TestCase):
         x, y = dt.local_xy(*info["advected_center"], *self.fix.center)
         self.assertAlmostEqual(x, -65.)
         self.assertAlmostEqual(y, 0.)
+
+    def test_moving_pass_coverage_and_return(self):
+        now = dt.rules.instant(self.args.utc)
+        when = now-5*dt.rules.HOUR
+        self.args.mw_hours = self.args.ascat_hours = 5.
+
+        def track(hours):
+            return list(map(float, dt.xy_to_latlon(0., 36*hours, *self.args.center)))
+
+        self.fix.center = track(-5)
+        self.fix.overpass_utc = when.isoformat()
+        orbit = self.pps.fetch_overpass.return_value
+        orbit.overpass_utc = self.fix.overpass_utc
+
+        def covered(ref, center, half):
+            offset = (ref-now)/dt.rules.HOUR
+            np.testing.assert_allclose(center, track(offset), atol=1e-6)
+            return abs(when-ref) <= half*dt.rules.HOUR and np.hypot(
+                *dt.local_xy(*center, *self.fix.center)) <= 40
+
+        def fetch(center, *, utc, window_hours, channel):
+            if covered(dt.rules.instant(utc), center, window_hours):
+                return orbit
+            raise ValueError("no coverage")
+
+        def retrieve(ref, center, half, search, **kwargs):
+            if covered(ref, center, half):
+                summary = dict(raw_center=self.fix.center, confidence="high",
+                               overpass_utc=when.isoformat())
+                return dict(summary=summary, when=when), None
+            return None, "insufficient_coverage"
+
+        self.pps.fetch_overpass.side_effect = fetch
+        rows = [dict(utc=(now-h*dt.rules.HOUR).isoformat(), center=track(-h), FT=3.)
+                for h in (10, 7.5)]
+        for history in (rows, rows[-1:]):
+            with patch.object(dt, "fix_history", return_value=history), patch.object(
+                    dt.ascat_nrt, "retrieve", side_effect=retrieve):
+                mw = dt.microwave_fix(self.args, self.args.utc)
+                np.testing.assert_allclose(self.mw.find_mw_center.call_args.args[1], track(-5), atol=1e-6)
+                for info in (mw, dt.ascat_fix(self.args, self.args.utc), dt.advect_fix(self.fix, now, history)):
+                    self.assertAlmostEqual(info["speed_kmh"], 36.)
+                    np.testing.assert_allclose(info["advected_center"], self.args.center, atol=1e-6)
+
+    def test_single_anchor_near_pass(self):
+        now = dt.rules.instant(self.args.utc)
+        anchor = list(map(float, dt.xy_to_latlon(0., -90., *self.args.center)))
+        rows = [dict(utc=(now-2.5*dt.rules.HOUR).isoformat(), center=anchor)]
+        self.fix.center = dt.xy_to_latlon(0., -72., *self.args.center)
+        with patch.object(dt, "fix_history", return_value=rows):
+            info = dt.microwave_fix(self.args, self.args.utc)
+        self.assertAlmostEqual(info["speed_kmh"], 36.)
+        np.testing.assert_allclose(info["advected_center"], self.args.center, atol=1e-6)
+
+    def test_anchor_after_pass_and_eye_backfill(self):
+        now = dt.rules.instant(self.args.utc)
+        self.fix.overpass_utc = (now-5*dt.rules.HOUR).isoformat()
+        self.fix.center = dt.xy_to_latlon(-180, 0, *self.args.center)
+        anchor = list(map(float, dt.xy_to_latlon(-90, 0, *self.args.center)))
+        rows = [dict(utc=(now-2.5*dt.rules.HOUR).isoformat(), center=anchor,
+                     inputs=dict(center_source="ir_eye"), backfilled=True)]
+        result = dt.advect_fix(self.fix, now, rows)
+        np.testing.assert_allclose(result["advected_center"], self.args.center, atol=1e-6)
 
     def test_small_eye(self):
         self.find.side_effect = [None, (30, 32)]

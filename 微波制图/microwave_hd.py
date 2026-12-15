@@ -203,8 +203,12 @@ def project_scene(horns, stored_center, center, channel, pct_theta):
         center, source = stored_center, "file_metadata"
     else:
         center, source = scan_midpoint(observed), "scan_midpoint"
-    swaths = [Swath(*local_xy(lat, lon, *center), tb, horn)
-              for horn, (lat, lon, tb) in observed.items()]
+    swaths = []
+    for horn, (lat, lon, tb) in observed.items():
+        # Keep complete scans for along-scan tangents. Even the largest map
+        # (1400 km square) fits within 15 degrees of latitude at any longitude.
+        rows = (np.abs(lat-center[0]) <= 15).any(axis=1)
+        swaths.append(Swath(*local_xy(lat[rows], lon[rows], *center), tb[rows], horn))
     return swaths, center, source
 
 
