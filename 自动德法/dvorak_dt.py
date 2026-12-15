@@ -1,6 +1,7 @@
 """Single-frame BD diagnostics. Arrays have north at the top and odd side length."""
 import argparse
 from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from urllib.error import HTTPError
 import sys
 import json
@@ -386,11 +387,71 @@ def render(path, t, center, step, report):
     image.save(path)
 
 
+def advect_fix(fix, now, rows):
+    when = rules.instant(fix.overpass_utc)
+    dt = (now-when)/rules.HOUR
+    eligible = [r for r in rows if not r.get("seeded") and not r.get("backfilled")
+                and rules.instant(r["utc"]) < now
+                and 3 <= (when-rules.instant(r["utc"]))/rules.HOUR <= 36]
+    anchor = last_fix(eligible, when)
+    raw = list(map(float, fix.center))
+    result = dict(used=True, sensor=fix.sensor, overpass_utc=fix.overpass_utc,
+                  raw_center=raw, advected_center=raw, dt_hours=dt,
+                  ring_detected=fix.ring_detected, confidence=fix.confidence,
+                  speed_kmh=0., anchor_utc=None)
+    if anchor is None:
+        result["motion"] = "no_history"
+        return result
+    hours = (when-rules.instant(anchor["utc"]))/rules.HOUR
+    # Express the backward displacement in the tangent plane at the microwave fix.
+    x, y = local_xy(*anchor["center"], *raw)
+    speed = np.hypot(x, y)/hours
+    factor = -dt/hours * (65/speed if speed > 65 else 1.)
+    result.update(anchor_utc=anchor["utc"], speed_kmh=float(min(speed, 65)),
+                  motion="capped" if speed > 65 else "history",
+                  advected_center=list(map(float, xy_to_latlon(x*factor, y*factor, *raw))))
+    return result
+
+
+def mw_fallback(reason):
+    print(f"微波定心未采用（{reason}），沿用初猜中心", file=sys.stderr)
+    return dict(used=False, reason=reason)
+
+
+def microwave_fix(args, utc):
+    path = str(Path(__file__).resolve().parents[1] / "微波制图")
+    sys.path.insert(0, path)
+    try:
+        import pps_nrt
+        import mw_center
+        orbit = pps_nrt.fetch_overpass(args.center, utc=utc, window_hours=args.mw_hours,
+                                       channel="PCT")
+        if orbit is None:
+            return mw_fallback("no_overpass")
+        fix = mw_center.find_mw_center(orbit.scene, args.center, overpass_utc=orbit.overpass_utc,
+                                        files=[p.name for p in orbit.paths])
+    except ValueError as exc:
+        return mw_fallback("missing_credentials" if "PPS_EMAIL" in str(exc) else "no_overpass")
+    except (OSError, HTTPException, ImportError, KeyError, EOFError, RuntimeError, OverflowError):
+        # PPS/reader errors may include authentication data. Never echo them.
+        return mw_fallback("network_or_data_error")
+    finally:
+        sys.path.remove(path)
+    if fix.confidence == "low":
+        return mw_fallback("low_confidence")
+    rows = []
+    if args.storm or args.history_file:
+        _, rows = rules.load_history(args.storm or "single", args.history_file)
+    return advect_fix(fix, rules.instant(utc), rows)
+
+
 def measure(args, parser, interactive=False):
     base = Path(__file__).resolve().parent
     center = args.center
     step, radius = .5, 150
-    auto = not args.no_auto_eye and args.pattern != "embc" and args.search > 0
+    mw = getattr(args, "mw_fix", False)
+    auto = not args.no_auto_eye and (mw or args.pattern != "embc") and args.search > 0
+    segments = []
     if args.local:
         paths = args.local
         utc = "LOCAL" if args.utc == "latest" else args.utc
@@ -416,24 +477,56 @@ def measure(args, parser, interactive=False):
     t = hsd.sample(frames, *grid(center, radius, step))
     if not np.isfinite(t).any():
         parser.error("窗口没有有效亮温")
-    report = None
-    if args.pattern != "embc":
+    if mw and band != 13:
+        parser.error("--mw-fix 仅支持 B13")
+
+    def try_eye(field, origin, search, circular=False):
+        point = find_eye(field, step, search)
+        if point is not None:
+            dy, dx = (point-np.array(field.shape)//2)*step*NMI_KM
+            if not circular or np.hypot(dx, dy) <= search*NMI_KM:
+                candidate = xy_to_latlon(dx, -dy, *origin)
+                check = hsd.sample(frames, *grid(candidate, radius, step))
+                result = eye(check, step)
+                if result is not None:
+                    return result, candidate, check
+        return None, origin, field
+
+    def sample_target(target):
+        if not args.local:
+            required = hsd.required_segments(*grid(target, radius+15, 1))
+            for seg in required:
+                if seg not in segments:
+                    path = hsd.fetch(hsd.segment_url(time, band, seg), args.cache)
+                    frames.append(hsd.read_hsd(path))
+                    paths.append(path)
+        field = hsd.sample(frames, *grid(target, radius, step))
+        if not np.isfinite(field[tuple(np.array(field.shape)//2)]):
+            raise ValueError("缺少中心亮温")
+        return field
+
+    report = info = None
+    if mw or args.pattern != "embc":
         if auto:
-            point = find_eye(t, step, args.search)
-            if point is not None:
-                dy, dx = (point-np.array(t.shape)//2)*step*NMI_KM
-                center = xy_to_latlon(dx, -dy, *args.center)
-                t = hsd.sample(frames, *grid(center, radius, step))
-                report = eye(t, step)
+            report, center, t = try_eye(t, center, args.search)
         else:
             report = eye(t, step)
+    if mw:
+        info = dict(used=False, reason="infrared_eye") if report else microwave_fix(args, utc)
+        if info["used"]:
+            target = info["advected_center"]
+            try:
+                field = sample_target(target)
+            except (ValueError, OSError, HTTPException, EOFError, struct.error):
+                info = mw_fallback("infrared_unavailable")
+            else:
+                report, center, t = try_eye(field, target, 15, circular=True)
     if report is None:
         if args.pattern == "eye":
             parser.error("未找到合格闭合眼")
-        if center is not args.center:
-            center = args.center
-            t = hsd.sample(frames, *grid(center, radius, step))
         report = embc(t, step)
+    if mw:
+        report["mw_fix"] = info
     stamp = utc.replace(":", "").replace(" ", "_").replace("-", "")
     folder = base / ("出图" if interactive or args.storm else "出图/测试")
     if interactive or args.storm:
@@ -449,8 +542,11 @@ def measure(args, parser, interactive=False):
 def frame_inputs(report):
     report.pop("note", None)
     report.pop("prerequisite", None)
-    return dict(utc=report["utc"], center=list(map(float, report["center"])),
-                pattern=report["pattern"], CF=report["CF"])
+    inputs = dict(utc=report["utc"], center=list(map(float, report["center"])),
+                  pattern=report["pattern"], CF=report["CF"])
+    if "mw_fix" in report:
+        inputs["mw_fix"] = report["mw_fix"]
+    return inputs
 
 
 def last_fix(rows, now):
@@ -559,7 +655,7 @@ def interactive_args(entry):
             anchor = last_fix(rows, now)
             if anchor and now - rules.instant(anchor["utc"]) > 7.5 * rules.HOUR:
                 prompt = "检测到距上次定位已超 6h，可选规则参数（加 --catchup 自动补齐中间整点，如 --catchup --trend D）："
-        args.extend(shlex.split(input(prompt)))
+        args.extend(shlex.split(input(prompt[:-1] + "，可加 --mw-fix 辅助定心：")))
     return args
 
 
@@ -573,6 +669,8 @@ def main():
     parser.add_argument("--preview", action="store_true")
     parser.add_argument("--storm")
     parser.add_argument("--catchup", action="store_true", help="自动回补缺失的 UTC 整 6 小时帧")
+    parser.add_argument("--mw-fix", action="store_true", help="无闭合红外眼时尝试微波定心")
+    parser.add_argument("--mw-hours", type=float, default=6., help="微波过境前后搜索小时数")
     parser.add_argument("--seed", nargs="*", type=float, metavar="FT",
                         help="半途起报，留空按人工 DT 或当帧 BDO CF 冷启动，也可提供 1、2 或 4 个历史 FT 值")
     parser.add_argument("--trend", choices=["D", "S", "W"])
@@ -593,6 +691,16 @@ def main():
     parser.add_argument("--search", type=float, default=45, help="搜眼半宽 nmi")
     def parse_args(options=None):
         args = parser.parse_args(options)
+        if args.mw_fix:
+            if args.band != 13 or not np.isfinite(args.mw_hours) or args.mw_hours <= 0:
+                parser.error("--mw-fix 需 B13 和正数 --mw-hours")
+            if args.local:
+                try:
+                    rules.instant(args.utc)
+                    if len(args.utc) <= 10:
+                        raise ValueError
+                except ValueError:
+                    parser.error("--local 与 --mw-fix 同用须指定 ISO --utc 日期和时间")
         if args.catchup and (not args.storm or args.local or args.init):
             parser.error("--catchup 必须配合 --storm 使用，且不能与 --local 或 --init 同用")
         try:

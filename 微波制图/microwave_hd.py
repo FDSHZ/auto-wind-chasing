@@ -5,7 +5,7 @@ import argparse
 import json
 import math
 import sys
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
@@ -560,6 +560,7 @@ def main():
     parser.add_argument("--channel", choices=["H", "V", "PCT"])
     parser.add_argument("--list-storms", action="store_true")
     parser.add_argument("--nrt", action="store_true")
+    parser.add_argument("--auto-center", action="store_true", help="refine the map center using PCT and H")
     parser.add_argument("--utc", default="latest")
     parser.add_argument("--lookback-hours", type=float, help="latest: 12 hours back, ISO: ±3 hours")
     parser.add_argument("--cache", type=Path, default=CACHE)
@@ -606,24 +607,37 @@ def main():
     if args.center is not None and not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180):
         parser.error("--center latitude must be within ±90 and longitude within ±180 degrees.")
     try:
-        scene = None
+        scene = fix = None
         if args.demo:
             instrument = INSTRUMENTS["amsr2"]
             swaths, center, center_source = simulate(), (0, 0), "simulation"
         else:
+            read_channel = "PCT" if args.auto_center else args.channel
             if args.nrt:
                 result = fetch_overpass(args.center, utc=args.utc, sensor=args.sensor,
                                         window_hours=args.lookback_hours, width_km=args.width_km,
-                                        channel=args.channel, cache=args.cache)
+                                        channel=read_channel, cache=args.cache)
                 scene = result.scene
                 if not args.label:
                     args.label = "  /  ".join(filter(None, [args.storm_name, result.overpass_utc]))
                 args.out.parent.mkdir(parents=True, exist_ok=True)
             else:
-                scene = read_scene(args.input, args.channel, args.sensor)
+                scene = read_scene(args.input, read_channel, args.sensor)
             instrument = scene.instrument
+            if args.auto_center:
+                from mw_center import find_mw_center
+                guess = args.center or scene.center
+                if guess is None:
+                    guess = scan_midpoint({k: horn_coordinates_and_brightness(f, k, "PCT", .818)
+                                           for k, f in scene.horns.items()})
+                fix = find_mw_center(scene, guess,
+                                     overpass_utc=result.overpass_utc if args.nrt else None,
+                                     files=[p.name for p in result.paths] if args.nrt else [args.input.name])
+            refined = fix is not None and fix.confidence != "low"
             swaths, center, center_source = project_scene(
-                scene.horns, scene.center, args.center, args.channel, args.pct_theta)
+                scene.horns, scene.center, fix.center if refined else args.center, args.channel, args.pct_theta)
+            if refined:
+                center_source = "mw_fix"
         band = instrument.band(args.channel)
         instrument_label = f"{instrument.title} {band}"
         if center_source == "scan_midpoint":
@@ -644,6 +658,8 @@ def main():
             "nominal_footprint_km": instrument.footprint,
             "source_time_utc": scene.time_utc if scene else None,
         }
+        if fix is not None:
+            stats["mw_fix"] = asdict(fix)
         if args.nrt:
             stats.update(files=[p.name for p in result.paths], overpass_utc=result.overpass_utc,
                          distance_km=result.distance_km)

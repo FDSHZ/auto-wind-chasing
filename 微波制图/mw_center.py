@@ -1,0 +1,177 @@
+"""Objective microwave fixes from dual-polarization swaths (distances in km)."""
+from dataclasses import dataclass
+
+import numpy as np
+
+EARTH = 6371.0088
+STEP = 2.0
+
+
+@dataclass(frozen=True)
+class MwFix:
+    center: tuple[float, float]
+    overpass_utc: str | None
+    sensor: str
+    shift_km: float
+    ring_detected: bool
+    score: float
+    confidence: str
+    files: tuple[str, ...]
+
+
+def _project(lat, lon, origin):
+    p, p0 = np.radians(lat), np.radians(origin[0])
+    d = np.radians(lon - origin[1])
+    east = np.cos(p)*np.sin(d)
+    north = np.cos(p0)*np.sin(p) - np.sin(p0)*np.cos(p)*np.cos(d)
+    up = np.sin(p0)*np.sin(p) + np.cos(p0)*np.cos(p)*np.cos(d)
+    length = np.hypot(east, north)
+    scale = EARTH*np.arctan2(length, up)/np.maximum(length, 1e-15)
+    return east*scale, north*scale
+
+
+def _inverse(x, y, origin):
+    p = np.radians(origin[0])
+    angle = np.hypot(x, y)/EARTH
+    s = np.sinc(angle/np.pi)/EARTH
+    lat = np.arcsin(np.clip(np.cos(angle)*np.sin(p)+y*s*np.cos(p), -1, 1))
+    lon = np.arctan2(x*s, np.cos(angle)*np.cos(p)-y*s*np.sin(p))
+    return float(np.degrees(lat)), float((origin[1]+np.degrees(lon)+180) % 360-180)
+
+
+def _fields(scene, origin, half):
+    n = 2*half+1
+    sums = np.zeros((3, n*n))
+    nearest, scan_time = np.inf, None
+    for horn in scene.horns.values():
+        lat, lon = horn["lat"], horn["lon"]
+        # Cull distant scans before doing spherical trigonometry on full orbits.
+        ok = (abs(lat-origin[0]) <= half*STEP*1.5/110) & (abs(lat) <= 90)
+        ok &= (lon >= -180) & (lon <= 360) & horn.get("valid", True)
+        ok &= np.isfinite(horn["V"]) & np.isfinite(horn["H"])
+        x, y = _project(lat[ok], lon[ok], origin)
+        if "scan_utc" in horn and x.size:
+            times = horn["scan_utc"][np.nonzero(ok)[0]]
+            distance2 = np.where(np.isnat(times), np.inf, x*x+y*y)
+            closest = distance2.argmin()
+            if distance2[closest] < nearest:
+                nearest = distance2[closest]
+                scan_time = str(np.datetime_as_string(times[closest], unit="ms", timezone="UTC"))
+        i, j = np.rint(np.array([x, y])/STEP).astype(int) + half
+        keep = (i >= 0) & (i < n) & (j >= 0) & (j < n)
+        idx = j[keep]*n+i[keep]
+        v, h = horn["V"][ok][keep], horn["H"][ok][keep]
+        for row, values in zip(sums, (None, 1.818*v-.818*h, h)):
+            row += np.bincount(idx, weights=values, minlength=n*n)
+
+    # Limit observational support separately from the smoothing kernel.
+    count = sums[0].reshape(n, n)
+    reach = int(np.ceil(scene.instrument.sample_gap/(2*STEP)))
+    support = count > 0
+    for axis in (0, 1):
+        padded = np.pad(support, [(reach, reach) if a == axis else (0, 0) for a in (0, 1)])
+        support = np.lib.stride_tricks.sliding_window_view(padded, 2*reach+1, axis).any(-1)
+    r2 = (np.arange(-half, half+1)*STEP)**2
+    if support[r2[:, None]+r2 <= 80**2].mean() < .35:
+        return None, scan_time
+    kernel = np.exp(-.5*(np.arange(-10, 11)*STEP/7)**2)
+    smooth = sums.reshape(3, n, n)
+    for axis in (1, 2):
+        smooth = np.apply_along_axis(np.convolve, axis, smooth, kernel, "same")
+    fields = np.divide(smooth[1:], smooth[0], out=np.full_like(smooth[1:], np.nan),
+                       where=support & (smooth[0] > 0))
+    return fields, scan_time
+
+
+def _gradients(fields):
+    valid = np.isfinite(fields[0])
+    interior = np.lib.stride_tricks.sliding_window_view(valid, (3, 3)).all((-1, -2))
+    y, x = np.nonzero(interior)
+    y, x = y+1, x+1
+    # Double-angle representation makes alignment invariant to gradient sign.
+    weight, real, imag, gx, gy = np.zeros((5, *valid.shape))
+    for channel, field in enumerate(fields):
+        dx = (field[y, x+1]-field[y, x-1])/(2*STEP)
+        dy = (field[y+1, x]-field[y-1, x])/(2*STEP)
+        mag = np.hypot(dx, dy)
+        if not mag.size:
+            continue
+        cap = max(.1, np.percentile(mag, 95))
+        w = np.minimum(mag, cap)
+        scale = .5*w/np.maximum(mag**2, 1e-12)
+        real[y, x] += scale*(dx**2-dy**2)
+        imag[y, x] += scale*2*dx*dy
+        weight[y, x] += w
+        if channel == 0:
+            gx[y, x], gy[y, x] = -dx, -dy
+    return weight, real, imag, gx, gy
+
+
+def _search(fields, lat, search):
+    half = len(fields[0])//2
+    # Pad so even the outer 110 km annulus never wraps to another scan row.
+    pct, weight, real, imag, gx, gy = [
+        np.pad(a, 12, constant_values=fill).ravel()
+        for a, fill in zip((fields[0], *_gradients(fields)), (np.nan, 0, 0, 0, 0, 0))]
+    stride = 2*(half+12)+1
+    axis = np.arange(-54, 55, 3)
+    u, v = np.meshgrid(axis, axis)
+    radius = STEP*np.hypot(u, v)
+    mask = (radius >= 15) & (radius <= 110)
+    offsets = (u+v*stride)[mask]
+    angle = 2*np.arctan2(v[mask], u[mask])
+    # CCW inward tangent = -sin(pitch)*radial + cos(pitch)*azimuthal.
+    signs = (1,) if lat >= 2 else (-1,) if lat <= -2 else (1, -1)
+    normals = [(np.cos(angle+s*np.radians(20)), np.sin(angle+s*np.radians(20))) for s in signs]
+    theta = np.arange(24)*np.pi/12
+    cos, sin = np.cos(theta), np.sin(theta)
+    radii = np.arange(8, 77, 4)[:, None]/STEP
+    rays = (np.rint(radii*cos)+stride*np.rint(radii*sin)).astype(int)
+
+    def peak(axis, x0=0, y0=0):
+        x, y = np.meshgrid(axis+x0, axis+y0)
+        dist = np.hypot(x, y)*STEP
+        ok = dist <= search
+        x, y, dist = x[ok], y[ok], dist[ok]
+        centers = len(pct)//2+x+y*stride
+        idx = centers[:, None]+offsets
+        total = weight[idx].sum(1)
+        a, b = real[idx], imag[idx]
+        spiral = np.maximum.reduce([(a*c+b*s).sum(1) for c, s in normals])/np.maximum(total, 1e-9)
+        spiral *= np.minimum(1, total/(.25*len(offsets)))
+
+        idx = centers[:, None, None]+rays
+        outward = gx[idx]*cos+gy[idx]*sin
+        # Compare the inner slope with the colder wall 8 km farther out.
+        contrast = pct[centers, None, None]-pct[idx[:, 2:]]
+        slope = outward[:, :-2]
+        good = (slope > .25) & (contrast > 5)
+        sectors = good.reshape(len(x), -1, 8, 3).sum(-1) >= 2
+        closed = sectors.sum(-1) >= 5
+        strength = np.where(good, np.minimum(slope, 4)*np.minimum(contrast/30, 1), 0)
+        ring = (closed*strength.mean(-1)).max(1)
+        score = spiral + .16*ring - .000008*dist**2
+        score[~np.isfinite(pct[centers])] = -np.inf
+        best = score.argmax()
+        if not np.isfinite(score[best]):
+            return 0, 0, 0., False
+        return x[best], y[best], float(score[best]), bool(ring[best] > 0)
+
+    limit = int(search/STEP)//3*3
+    x, y, _, _ = peak(np.arange(-limit, limit+1, 3))
+    return peak(np.arange(-4, 5), x, y)
+
+
+def find_mw_center(scene, guess_center, *, search_km=100.0, overpass_utc=None, files=()) -> MwFix:
+    if not np.isfinite(search_km) or search_km < 0:
+        raise ValueError("search_km must be finite and nonnegative")
+    origin = tuple(map(float, guess_center))
+    fields, scan_time = _fields(scene, origin, int(np.ceil((search_km+90)/STEP)))
+    x, y, score, ring = (0, 0, 0., False) if fields is None else _search(fields, origin[0], search_km)
+    confidence = "high" if ring and score >= .22 else "medium" if score >= .12 else "low"
+    if confidence == "low":
+        x = y = 0
+    shift = float(STEP*np.hypot(x, y))
+    center = _inverse(x*STEP, y*STEP, origin) if shift else origin
+    return MwFix(center, overpass_utc or scan_time or scene.time_utc, scene.instrument.key, shift, ring,
+                 score, confidence, tuple(map(str, files)))
