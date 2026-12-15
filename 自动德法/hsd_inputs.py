@@ -1,4 +1,4 @@
-"""Himawari FLDK infrared HSD segments. Public pixel coordinates are one-based."""
+"""Himawari FLDK HSD segments. Public pixel coordinates are one-based."""
 import bz2
 import json
 import re
@@ -19,13 +19,14 @@ NOMINAL = dict(sub_lon=140.7, CFAC=20466275, LFAC=20466275,
 
 
 def segment_url(time, band, seg):
-    if not 7 <= band <= 16 or not 1 <= seg <= 10:
-        raise ValueError("需要 B07–16 和分段 1–10")
+    if not 1 <= band <= 16 or not 1 <= seg <= 10:
+        raise ValueError("需要 B01–16 和分段 1–10")
+    resolution = "05" if band == 3 else "10" if band <= 4 else "20"
     time = time.astimezone(UTC)
     sat = 9 if time >= SWITCH else 8
     return (f"https://noaa-himawari{sat}.s3.amazonaws.com/AHI-L1b-FLDK/"
             f"{time:%Y/%m/%d/%H%M}/HS_H0{sat}_{time:%Y%m%d_%H%M}_"
-            f"B{band:02d}_FLDK_R20_S{seg:02d}10.DAT.bz2")
+            f"B{band:02d}_FLDK_R{resolution}_S{seg:02d}10.DAT.bz2")
 
 
 def fetch(url, cache, refresh=False):
@@ -124,12 +125,16 @@ def parse_hsd(data):
 
     read(2, 3, "3H", "bits columns lines")
     read(3, 3, "dIIff3d", "sub_lon CFAC LFAC COFF LOFF rs req rpol")
-    read(5, 3, "HdHHH5d", "band_num central_wavelength valid_bits count_error "
-         "count_outside gain constant c0 c1 c2")
-    read(5, 83, "3d", "c h k")
+    read(5, 3, "HdHHH2d", "band_num central_wavelength valid_bits count_error "
+         "count_outside gain constant")
+    if meta["band_num"] <= 6:
+        read(5, 35, "d", "albedo_coeff")
+    else:
+        read(5, 35, "3d", "c0 c1 c2")
+        read(5, 83, "3d", "c h k")
     read(7, 3, "BBH", "total_segments segment_num first_line")
-    if meta["bits"] != 16 or not 7 <= meta["band_num"] <= 16:
-        raise ValueError("仅支持 16 bit HSD 红外通道")
+    if meta["bits"] != 16 or not 1 <= meta["band_num"] <= 16:
+        raise ValueError("仅支持 16 bit HSD B01–16")
     shape = meta["lines"], meta["columns"]
     counts = np.frombuffer(data, "<u2", offset=pos).reshape(shape)
     return meta, counts
@@ -141,9 +146,13 @@ def read_hsd(path):
 
 
 def calibrate(counts, m):
-    radiance = (counts.astype(float) * m["gain"] + m["constant"]) * 1e6
+    radiance = counts.astype(float) * m["gain"] + m["constant"]
     ok = ((counts < 65534) & (counts != m["count_error"])
-          & (counts != m["count_outside"]) & (radiance > 0))
+          & (counts != m["count_outside"]))
+    if m["band_num"] <= 6:
+        return np.where(ok & (radiance >= 0), radiance*m["albedo_coeff"], np.nan)
+    radiance *= 1e6
+    ok &= radiance > 0
     wave = m["central_wavelength"] * 1e-6
     c, h, k = m["c"], m["h"], m["k"]
     eff = h*c / (k*wave*np.log1p(2*h*c*c / (wave**5 * np.where(ok, radiance, np.nan))))

@@ -17,7 +17,7 @@ import hsd_inputs as h
 from dvorak_dt import local_xy, xy_to_latlon
 
 
-def fixture():
+def fixture(band=13):
     data = bytearray()
     for i, size in enumerate([282, 50, 127, 139, 147, 259, 47, 61, 49, 65550, 259], 1):
         block = bytearray(size)
@@ -28,7 +28,7 @@ def fixture():
             struct.pack_into("<dIIffddd", block, 3, 140.7, 20466275, 20466275,
                              1.6, 551.6, 42164, 6378.137, 6356.7523)
         if i == 5:
-            struct.pack_into("<HdHHH", block, 3, 13, 10, 12, 65535, 65534)
+            struct.pack_into("<HdHHH", block, 3, band, 10, 12, 65535, 65534)
             struct.pack_into("<5d", block, 19, .01, -1., .1, .999, 1e-6)
             struct.pack_into("<3d", block, 83, 299792458., 6.62607015e-34, 1.380649e-23)
         if i == 7:
@@ -38,6 +38,17 @@ def fixture():
 
 
 class TestInputs(unittest.TestCase):
+    def test_visible(self):
+        m, raw = h.parse_hsd(fixture(4))
+        self.assertEqual(m["albedo_coeff"], .1)
+        np.testing.assert_allclose(h.calibrate(raw, m),
+                                   [[np.nan, np.nan, 0], [np.nan, 1, .1]])
+        for band in range(1, 17):
+            res = "05" if band == 3 else "10" if band in (1, 2, 4) else "20"
+            self.assertIn(f"B{band:02}_FLDK_R{res}_S0110", h.segment_url(h.SWITCH, band, 1))
+        m.update(CFAC=40932550, LFAC=40932550, COFF=2., LOFF=1102., first_line=1101)
+        self.assertAlmostEqual(float(h.sample([(m, raw)], 0., 140.7)), 1.)
+
     def test_projection(self):
         lat = np.array([-12., -9., -15., 50.])
         lon = np.array([179., -179., 174., 12.])

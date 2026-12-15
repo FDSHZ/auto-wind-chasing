@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 import hsd_inputs as hsd
 import dvorak_rules as rules
+from circulation_center import solve_center
 
 EARTH_KM = 6371.0088
 NMI_KM = 1.852
@@ -445,15 +446,156 @@ def microwave_fix(args, utc):
     return advect_fix(fix, rules.instant(utc), rows)
 
 
+VIS_STEP = 1.6  # km
+VIS_RADIUS = 150.  # Exclude peripheral steering flow beyond twice the search radius.
+
+
+def solar_zenith(utc, lat, lon):
+    """Approximate solar zenith using fractional year and equation of time."""
+    dt = rules.instant(utc)
+    hour = dt.hour + dt.minute/60 + dt.second/3600
+    g = 2*np.pi/365*(dt.timetuple().tm_yday-1+(hour-12)/24)
+    eq = 229.18*(.000075+.001868*np.cos(g)-.032077*np.sin(g)
+                 -.014615*np.cos(2*g)-.040849*np.sin(2*g))
+    dec = (.006918-.399912*np.cos(g)+.070257*np.sin(g)-.006758*np.cos(2*g)
+           +.000907*np.sin(2*g)-.002697*np.cos(3*g)+.00148*np.sin(3*g))
+    ha = np.radians(hour*15+lon+eq/4-180)
+    p = np.radians(lat)
+    cosine = np.sin(p)*np.sin(dec)+np.cos(p)*np.cos(dec)*np.cos(ha)
+    return float(np.degrees(np.arccos(np.clip(cosine, -1, 1))))
+
+
+def low_cloud(signal, ir, day):
+    bad = ~np.isfinite(ir) | (ir < -35)
+    # Two pixels of clearance around cold anvils and missing B13.
+    mask = np.lib.stride_tricks.sliding_window_view(np.pad(bad, 2), (5, 5)).any((-1, -2))
+    return np.where(mask, np.nan, signal if day else signal-ir)
+
+
+def phase_motion(first, second, before, after):
+    """Batched window spectra to east/north m/s and peak prominence."""
+    cross = second*first.conj()
+    # Soft whitening limits phase noise in weak spectral components.
+    mag = np.abs(cross)
+    cross /= mag + .01*mag.mean(axis=(-1, -2), keepdims=True) + 1e-15
+    corr = np.fft.irfft2(cross)
+    n, size, _ = corr.shape
+    rows = np.arange(n)
+    y, x = np.divmod(corr.reshape(n, -1).argmax(1), size)
+    peak = corr[rows, y, x]
+    quality = peak / np.maximum(corr.std(axis=(-1, -2)), 1e-12)
+
+    def offset(index, dy, dx):
+        lo = corr[rows, y-dy, x-dx]
+        hi = corr[rows, (y+dy)%size, (x+dx)%size]
+        fraction = .5*(hi-lo)/np.maximum(2*peak-lo-hi, 1e-12)
+        return (np.where(index >= size//2, index-size, index)+fraction)*VIS_STEP*1000/600
+
+    # Check texture agreement over the actual overlap, excluding FFT padding.
+    side = before.shape[-1]
+    index = np.arange(side)
+    row = index[None, :, None]+np.where(y >= side, y-size, y)[:, None, None]
+    col = index[None, None, :]+np.where(x >= side, x-size, x)[:, None, None]
+    overlap = (row >= 0) & (row < side) & (col >= 0) & (col < side)
+    shifted = after[rows[:, None, None], row % side, col % side]
+    left, right = before*overlap, shifted*overlap
+    norm = np.sqrt((left**2).sum((1, 2))*(right**2).sum((1, 2)))
+    quality[(left*right).sum((1, 2)) < .45*norm] = 0
+    return offset(x, 0, 1), -offset(y, 1, 0), quality
+
+
+def cloud_vectors(images, day):
+    """Three north-up frames, co-located about the middle observation."""
+    size, stride = 24, 8
+    blocks = np.lib.stride_tricks.sliding_window_view(
+        np.asarray(images), (size, size), axis=(-2, -1))[:, ::stride, ::stride]
+    valid = np.isfinite(blocks)
+    count = valid.sum(axis=(-1, -2), keepdims=True)
+    values = np.where(valid, blocks, 0.)
+    mean = values.sum(axis=(-1, -2), keepdims=True)/np.maximum(count, 1)
+    values = np.where(valid, values-mean, 0.)
+    textured = values.std(axis=(-1, -2)) > (.012 if day else .25)
+    keep = (textured & (count[..., 0, 0] >= .95*size**2)).all(axis=0)
+    iy, ix = np.nonzero(keep)
+    if not len(ix):
+        return np.empty((5, 0))
+    window = np.outer(np.hanning(size), np.hanning(size))
+    patches = values[:, keep]
+    spectra = np.fft.rfft2(patches*window, s=(2*size, 2*size), axes=(-2, -1))
+    u, v, p = phase_motion(spectra[0], spectra[1], patches[0], patches[1])
+    a, b, q = phase_motion(spectra[1], spectra[2], patches[1], patches[2])
+    s, t = np.hypot(u, v), np.hypot(a, b)
+    peak = np.minimum(p, q)
+    good = ((np.minimum(s, t) >= 3) & (np.maximum(s, t) <= 35)
+            & (peak >= 7) & (u*a+v*b >= np.cos(np.radians(35))*s*t)
+            & (np.minimum(s, t) >= .6*np.maximum(s, t)))
+    x = (ix*stride+(size-images[0].shape[1])/2)*VIS_STEP
+    y = -(iy*stride+(size-images[0].shape[0])/2)*VIS_STEP
+    radius = np.hypot(x, y)
+    good &= radius <= VIS_RADIUS
+    # Peripheral cloud motion can follow the environmental flow.
+    weight = np.minimum(peak, 20)*np.exp(-.5*(radius/(VIS_RADIUS/2))**2)
+    return np.array([x, y, (u+a)/2, (v+b)/2, weight])[:, good]
+
+
+def cloud_frames(args, utc, frames, day):
+    # 108 samples on either side, including a half-window beyond the fit disk.
+    coords = grid(args.center, 108*VIS_STEP/NMI_KM, VIS_STEP/NMI_KM)
+    segments = hsd.required_segments(*coords)
+
+    def read_band(dt, band):
+        out = np.full(coords[0].shape, np.nan)
+        for seg in segments:
+            path = hsd.fetch(hsd.segment_url(dt, band, seg), args.cache)
+            # No list of full-width segments. Only the sampled grid survives.
+            part = hsd.sample([hsd.read_hsd(path)], *coords)
+            np.copyto(out, part, where=np.isfinite(part))
+        return out
+
+    images = []
+    for minutes in (20, 10, 0):
+        dt = rules.instant(utc)-timedelta(minutes=minutes)
+        ir = read_band(dt, 13) if minutes else hsd.sample(frames, *coords)
+        images.append(low_cloud(read_band(dt, 4 if day else 7), ir, day))
+    return images
+
+
+def vis_fallback(reason):
+    messages = {"unavailable": "缺帧或读取失败", "insufficient_vectors": "遮蔽或有效矢量不足",
+                "low_confidence": "环流定心置信度低", "infrared_unavailable": "新中心红外数据不足"}
+    print(f"低云导风定心未采用，{messages[reason]}，保留原中心", file=sys.stderr)
+    return dict(used=False, reason=reason)
+
+
+def vis_fix(args, utc, frames):
+    zenith = solar_zenith(utc, *args.center)
+    day = zenith <= 80
+    try:
+        images = cloud_frames(args, utc, frames, day)
+    except (ValueError, OSError, HTTPException, EOFError, struct.error):
+        return vis_fallback("unavailable")
+    vectors = cloud_vectors(images, day)
+    fit = solve_center(*vectors, lat=args.center[0])
+    if fit.confidence == "low":
+        return vis_fallback("insufficient_vectors" if fit.n_vectors < 8 else "low_confidence")
+    target = xy_to_latlon(*fit.center, *args.center)
+    return dict(used=True, mode="day_b04" if day else "night_b07_b13",
+                solar_zenith_deg=zenith, raw_center=list(map(float, target)),
+                confidence=fit.confidence, score=fit.score, shift_km=fit.shift_km,
+                n_vectors=fit.n_vectors, quadrants=fit.quadrants)
+
+
 def measure(args, parser, interactive=False):
     base = Path(__file__).resolve().parent
     center = args.center
     step, radius = .5, 150
     mw = getattr(args, "mw_fix", False)
-    auto = not args.no_auto_eye and (mw or args.pattern != "embc") and args.search > 0
+    vis = getattr(args, "vis_fix", False)
+    check_eye = mw or vis or args.pattern != "embc"
+    auto = not args.no_auto_eye and check_eye and args.search > 0
     segments = []
     if args.local:
-        paths = args.local
+        paths = list(args.local)
         utc = "LOCAL" if args.utc == "latest" else args.utc
     else:
         extent = radius + (args.search if auto else 0)
@@ -474,6 +616,11 @@ def measure(args, parser, interactive=False):
     if len(bands) != 1:
         parser.error("不能混合通道")
     band = bands.pop()
+    if args.local and vis:
+        time = rules.instant(utc)
+        segments = [m["segment_num"] for m, _ in frames]
+    if band < 7 or (vis and band != 13):
+        parser.error("德法仅支持红外通道，--vis-fix 仅支持 B13")
     t = hsd.sample(frames, *grid(center, radius, step))
     if not np.isfinite(t).any():
         parser.error("窗口没有有效亮温")
@@ -493,20 +640,21 @@ def measure(args, parser, interactive=False):
         return None, origin, field
 
     def sample_target(target):
-        if not args.local:
+        if not args.local or vis:
             required = hsd.required_segments(*grid(target, radius+15, 1))
             for seg in required:
                 if seg not in segments:
                     path = hsd.fetch(hsd.segment_url(time, band, seg), args.cache)
                     frames.append(hsd.read_hsd(path))
                     paths.append(path)
+                    segments.append(seg)
         field = hsd.sample(frames, *grid(target, radius, step))
         if not np.isfinite(field[tuple(np.array(field.shape)//2)]):
             raise ValueError("缺少中心亮温")
         return field
 
     report = info = None
-    if mw or args.pattern != "embc":
+    if check_eye:
         if auto:
             report, center, t = try_eye(t, center, args.search)
         else:
@@ -521,12 +669,28 @@ def measure(args, parser, interactive=False):
                 info = mw_fallback("infrared_unavailable")
             else:
                 report, center, t = try_eye(field, target, 15, circular=True)
+    if vis:
+        if info and info["used"]:
+            wind = dict(used=False, reason="microwave_fix")
+        elif report:
+            wind = dict(used=False, reason="infrared_eye")
+        else:
+            wind = vis_fix(args, utc, frames)
+            if wind["used"]:
+                target = wind["raw_center"]
+                try:
+                    field = sample_target(target)
+                    report, center, t = try_eye(field, target, 15, circular=True)
+                except (ValueError, OSError, HTTPException, EOFError, struct.error):
+                    wind = vis_fallback("infrared_unavailable")
     if report is None:
         if args.pattern == "eye":
             parser.error("未找到合格闭合眼")
         report = embc(t, step)
     if mw:
         report["mw_fix"] = info
+    if vis:
+        report["vis_fix"] = wind
     stamp = utc.replace(":", "").replace(" ", "_").replace("-", "")
     folder = base / ("出图" if interactive or args.storm else "出图/测试")
     if interactive or args.storm:
@@ -546,6 +710,8 @@ def frame_inputs(report):
                   pattern=report["pattern"], CF=report["CF"])
     if "mw_fix" in report:
         inputs["mw_fix"] = report["mw_fix"]
+    if "vis_fix" in report:
+        inputs["vis_fix"] = report["vis_fix"]
     return inputs
 
 
@@ -655,7 +821,7 @@ def interactive_args(entry):
             anchor = last_fix(rows, now)
             if anchor and now - rules.instant(anchor["utc"]) > 7.5 * rules.HOUR:
                 prompt = "检测到距上次定位已超 6h，可选规则参数（加 --catchup 自动补齐中间整点，如 --catchup --trend D）："
-        args.extend(shlex.split(input(prompt[:-1] + "，可加 --mw-fix 辅助定心：")))
+        args.extend(shlex.split(input(prompt[:-1] + "，可加 --mw-fix 或 --vis-fix 辅助定心：")))
     return args
 
 
@@ -670,6 +836,7 @@ def main():
     parser.add_argument("--storm")
     parser.add_argument("--catchup", action="store_true", help="自动回补缺失的 UTC 整 6 小时帧")
     parser.add_argument("--mw-fix", action="store_true", help="无闭合红外眼时尝试微波定心")
+    parser.add_argument("--vis-fix", action="store_true", help="尝试昼夜三帧低云导风定心")
     parser.add_argument("--mw-hours", type=float, default=6., help="微波过境前后搜索小时数")
     parser.add_argument("--seed", nargs="*", type=float, metavar="FT",
                         help="半途起报，留空按人工 DT 或当帧 BDO CF 冷启动，也可提供 1、2 或 4 个历史 FT 值")
@@ -691,6 +858,16 @@ def main():
     parser.add_argument("--search", type=float, default=45, help="搜眼半宽 nmi")
     def parse_args(options=None):
         args = parser.parse_args(options)
+        if args.vis_fix:
+            if args.band != 13:
+                parser.error("--vis-fix 仅支持 B13")
+            if args.local:
+                try:
+                    dt = rules.instant(args.utc)
+                    if len(args.utc) < 16 or dt.minute % 10 or dt.second or dt.microsecond:
+                        raise ValueError
+                except ValueError:
+                    parser.error("--local 与 --vis-fix 同用须指定整十分钟 ISO --utc 日期和时间")
         if args.mw_fix:
             if args.band != 13 or not np.isfinite(args.mw_hours) or args.mw_hours <= 0:
                 parser.error("--mw-fix 需 B13 和正数 --mw-hours")

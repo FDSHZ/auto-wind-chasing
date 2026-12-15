@@ -1,0 +1,141 @@
+import argparse
+from contextlib import redirect_stderr
+from io import StringIO
+from pathlib import Path
+import sys
+import unittest
+from unittest.mock import patch
+import weakref
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import dvorak_dt as dt
+from circulation_center import solve_center
+
+
+class Circulation(unittest.TestCase):
+    def test_stream_segments(self):
+        args = argparse.Namespace(center=[0., 140.], cache=None)
+        references = []
+        times = []
+
+        def read(path):
+            self.assertTrue(all(ref() is None for ref in references))
+            raw = np.zeros((2, 2))
+            references.append(weakref.ref(raw))
+            times.append(path.split("/")[-2])
+            return {}, raw
+
+        with patch.object(dt.hsd, "fetch", side_effect=lambda url, cache: url), patch.object(
+                dt.hsd, "read_hsd", side_effect=read), patch.object(
+                dt.hsd, "sample", new=lambda frames, lat, lon: np.zeros_like(lat)):
+            dt.cloud_frames(args, "2024-01-01T00:00Z", [], True)
+        self.assertEqual(times, ["2340"]*4+["2350"]*4+["0000"]*2)
+        self.assertTrue(all(ref() is None for ref in references))
+
+    def test_both_hemispheres(self):
+        angle = np.arange(72)*np.pi/36
+        radius = np.repeat([30, 65, 100], 24).reshape(3, 24).T.ravel()
+        x, y = radius*np.cos(angle)+24, radius*np.sin(angle)-17
+        for sign in (1, -1):
+            direction = angle+sign*np.radians(107)
+            speed = np.where(x > 24, 30, 6)
+            result = solve_center(x, y, speed*np.cos(direction), speed*np.sin(direction),
+                                  lat=sign*18, guess_center=(5, -5))
+            self.assertLessEqual(np.linalg.norm(np.array(result.center)-[24, -17]), 4)
+            self.assertEqual(result.confidence, "high")
+            self.assertEqual(result.quadrants, 4)
+
+    def test_trades(self):
+        x, y = np.mgrid[10:120:5, -100:100:10]
+        self.assertEqual(solve_center(x, y, -10, 1, lat=12).confidence, "low")
+
+    def test_mask(self):
+        ir = np.full((15, 15), 10.)
+        ir[7, 7] = -36
+        for day in (True, False):
+            field = dt.low_cloud(np.ones_like(ir), ir, day)
+            self.assertTrue(np.isnan(field[5:10, 5:10]).all())
+            self.assertEqual(field[0, 0], 1 if day else -9)
+
+    def test_phase(self):
+        rng = np.random.default_rng(25)
+        a = rng.normal(size=(96, 96))
+        b, c = [np.roll(a, (-i, 2*i), axis=(0, 1)) for i in (1, 2)]
+        vec = dt.cloud_vectors([a, b, c], True)
+        self.assertGreater(vec.shape[1], 80)
+        np.testing.assert_allclose(np.median(vec[2:4], axis=1), [16/3, 8/3], atol=.2)
+        for bad in (a, rng.normal(size=a.shape), np.zeros_like(a)):
+            self.assertLess(dt.cloud_vectors([a, b, bad], True).shape[1], 3)
+
+
+class Waterfall(unittest.TestCase):
+    def setUp(self):
+        self.args = argparse.Namespace(center=[15., 140.], local=["B13"], utc="2024-03-20T03:00Z",
+                                       pattern="auto", no_auto_eye=False, search=45, storm=None,
+                                       output=None, vis_fix=True, mw_fix=False)
+        self.err = StringIO()
+        self.enterContext(redirect_stderr(self.err))
+        meta = {"band_num": 13, "segment_num": 4}
+        self.enterContext(patch.object(dt.hsd, "read_hsd", return_value=(meta, None)))
+        self.segments = self.enterContext(patch.object(dt.hsd, "required_segments", return_value=[4]))
+        self.enterContext(patch.object(dt.hsd, "sample", return_value=np.full((61, 61), -65.)))
+        self.enterContext(patch.object(dt, "grid", return_value=(None, None)))
+        self.find = self.enterContext(patch.object(dt, "find_eye", return_value=None))
+        self.frames = self.enterContext(patch.object(dt, "cloud_frames"))
+
+    def measure(self):
+        return dt.measure(self.args, argparse.ArgumentParser())[0]
+
+    def test_eye_first(self):
+        self.find.return_value = (30, 30)
+        with patch.object(dt, "eye", return_value=dict(pattern="eye", CF=5.)):
+            self.assertEqual(self.measure()["vis_fix"], dict(used=False, reason="infrared_eye"))
+        self.frames.assert_not_called()
+
+    def test_microwave(self):
+        self.args.mw_fix = True
+        with patch.object(dt, "microwave_fix", return_value=dict(used=True, advected_center=[15, 141])):
+            self.assertEqual(self.measure()["vis_fix"], dict(used=False, reason="microwave_fix"))
+        self.frames.assert_not_called()
+
+    def test_supplement_failure(self):
+        self.args.cache = None
+        self.segments.return_value = [3, 4]
+        with patch.object(dt.hsd, "fetch", side_effect=TimeoutError()), patch.object(
+                dt, "vis_fix", return_value=dict(used=True, raw_center=[15.5, 140.])):
+            report = self.measure()
+        self.assertEqual(report["center"], self.args.center)
+        self.assertEqual(report["vis_fix"]["reason"], "infrared_unavailable")
+
+    def test_invalid_cli(self):
+        for options in (["--band", "7"], ["--local", "file"],
+                        ["--local", "file", "--utc", "2024-01-01"]):
+            with patch.object(sys, "argv", ["dt", "--vis-fix", "--center", "12", "140", *options]):
+                with self.assertRaises(SystemExit):
+                    dt.main()
+        self.assertEqual(self.err.getvalue().count("error: --"), 3)
+
+    def test_cdo_and_failure(self):
+        self.frames.return_value = [np.full((64, 64), np.nan)]*3
+        report = self.measure()
+        self.assertEqual(report["center"], self.args.center)
+        self.assertEqual(report["vis_fix"]["reason"], "insufficient_vectors")
+        self.frames.side_effect = TimeoutError()
+        self.assertEqual(self.measure()["vis_fix"]["reason"], "unavailable")
+        self.assertEqual(len(self.err.getvalue().splitlines()), 2)
+
+    def test_sun_and_history(self):
+        self.assertLess(dt.solar_zenith("2024-03-20T12:00Z", 0, 0), 5)
+        self.assertGreater(dt.solar_zenith("2024-03-20T00:00Z", 0, 0), 175)
+        theta = np.arange(36)*np.pi/18
+        vec = [50*np.cos(theta)+20, 50*np.sin(theta), -np.sin(theta+.3), np.cos(theta+.3)]
+        for z, mode in [(80., "day_b04"), (80.01, "night_b07_b13")]:
+            with patch.object(dt, "solar_zenith", return_value=z), patch.object(
+                    dt, "cloud_vectors", return_value=vec):
+                report = self.measure()
+            self.assertEqual(report["vis_fix"]["mode"], mode)
+            self.assertEqual(report["center"], report["vis_fix"]["raw_center"])
+            self.assertEqual(dt.frame_inputs(report)["vis_fix"], report["vis_fix"])
+            self.assertEqual(self.find.call_args.args[2], 15)
