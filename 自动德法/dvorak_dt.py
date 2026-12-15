@@ -467,10 +467,10 @@ def low_cloud(signal, ir, day):
     # The warm tail is a local sea-surface proxy only with enough warm samples.
     minimum = -10.
     if np.count_nonzero(valid & (ir > 0)) >= max(16, .1*ir.size):
-        minimum = np.clip(np.percentile(ir[valid], 90) - 16., -10., 6.)
+        minimum = np.clip(np.percentile(ir[valid], 90) - 22., -12., -2.)
     bad = ~valid | (ir < minimum)
-    # Two pixels of clearance around cold anvils and missing B13.
-    mask = np.lib.stride_tricks.sliding_window_view(np.pad(bad, 2), (5, 5)).any((-1, -2))
+    # One pixel of clearance around cold anvils and missing B13.
+    mask = np.lib.stride_tricks.sliding_window_view(np.pad(bad, 1), (3, 3)).any((-1, -2))
     return np.where(mask, np.nan, signal if day else signal-ir)
 
 
@@ -510,10 +510,10 @@ def cloud_vectors(images, day):
     """Three north-up frames, co-located about the middle observation."""
     size, stride = 16, 6
     if day:
-        # Suppress fine B04 sampling noise. Never smooth across a masked pixel.
-        padded = np.pad(images, ((0, 0), (1, 1), (1, 1)), mode="edge")
-        images = np.lib.stride_tricks.sliding_window_view(
-            padded, (3, 3), axis=(-2, -1)).mean(axis=(-1, -2))
+        # Light along-row smoothing only on complete triples. Keep mask edges intact.
+        padded = np.pad(images, ((0, 0), (0, 0), (1, 1)), mode="edge")
+        smooth = (padded[..., :-2] + 8*padded[..., 1:-1] + padded[..., 2:])/10
+        images = np.where(np.isfinite(smooth), smooth, images)
     blocks = np.lib.stride_tricks.sliding_window_view(
         np.asarray(images), (size, size), axis=(-2, -1))[:, ::stride, ::stride]
     valid = np.isfinite(blocks)
@@ -522,7 +522,7 @@ def cloud_vectors(images, day):
     mean = values.sum(axis=(-1, -2), keepdims=True)/np.maximum(count, 1)
     values = np.where(valid, values-mean, 0.)
     textured = values.std(axis=(-1, -2)) > (.012 if day else .25)
-    keep = (textured & (count[..., 0, 0] >= .95*size**2)).all(axis=0)
+    keep = (textured & (count[..., 0, 0] >= .75*size**2)).all(axis=0)
     iy, ix = np.nonzero(keep)
     if not len(ix):
         return np.empty((5, 0))

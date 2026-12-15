@@ -72,12 +72,12 @@ class Circulation(unittest.TestCase):
             for day in (True, False):
                 with self.subTest(cold=cold, day=day):
                     field = dt.low_cloud(np.ones_like(ir), ir, day)
-                    self.assertTrue(np.isnan(field[5:10, 5:10]).all())
-                    self.assertEqual(np.isnan(field).sum(), 25)
+                    self.assertTrue(np.isnan(field[6:9, 6:9]).all())
+                    self.assertEqual(np.isnan(field).sum(), 9)
                     self.assertEqual(field[0, 0], 1 if day else -9)
 
     def test_warm_background(self):
-        for background, minimum in ((21., 5.), (28., 6.), (3., -10.), (-8., -10.)):
+        for background, minimum in ((16., -6.), (28., -2.), (3., -12.), (-8., -10.)):
             with self.subTest(background=background):
                 ir = np.full((16, 16), background)
                 ir[0, 0] = 30.  # A lone warm pixel cannot establish a background.
@@ -90,6 +90,15 @@ class Circulation(unittest.TestCase):
         ir[3:8, 3:8] = -8.
         ir[10:13, 10:13] = 25.
         self.assertEqual(dt.low_cloud(np.ones_like(ir), ir, False)[5, 5], 9.)
+
+    def test_day_motion_with_isolated_mask_holes(self):
+        texture = np.random.default_rng(25).normal(size=(16, 16))
+        images = [np.roll(texture, (-i, 2*i), axis=(0, 1)) for i in range(3)]
+        for frame in images:
+            frame[1::2, 1::4] = np.nan  # 32 isolated holes (12.5%).
+        vec = dt.cloud_vectors(images, True)
+        self.assertEqual(vec.shape, (5, 1))
+        np.testing.assert_allclose(vec[2:4, 0], [16/3, 8/3], atol=.2)
 
     def test_phase(self):
         rng = np.random.default_rng(25)
