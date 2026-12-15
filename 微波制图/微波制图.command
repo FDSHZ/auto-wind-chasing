@@ -4,6 +4,7 @@ setopt EXTENDED_GLOB
 root="${0:A:h}"
 python="$root/.venv/bin/python"
 run_demo=0
+auto_center=1
 skip_preview=0
 layout=native
 sensor=auto
@@ -12,6 +13,8 @@ center=()
 while (( $# )); do
   case "$1" in
     --demo) run_demo=1 ;;
+    --no-auto-center) auto_center=0 ;;
+    --auto-center) auto_center=1 ;;
     --no-preview) skip_preview=1 ;;
     --comparison) layout=comparison ;;
     --sensor)
@@ -132,8 +135,18 @@ else
   printf '画面宽度，单位 km（回车默认 %s）：' "$default_width"
   IFS= read -r width || exit 0
   if (( ${#center[@]} == 0 )); then
-    printf '裁图中心（纬度 经度，空格分隔。南纬、西经用负数。直接回车使用文件内置中心，无内置中心则使用扫描带中部）：'
-    IFS=$' \t' read -r center_lat center_lon || exit 0
+    if (( auto_center )); then
+      printf '回车优先使用文件内置中心，无内置中心则整轨搜索台风并精确定心。输入纬度 经度可在附近自动吸附微波中心。\n末尾加「固定」或 lock 可锁定坐标，例如 12.5 130.2 固定。\n'
+    else
+      printf '自动定心已关闭。回车使用文件内置中心，无内置中心则使用扫描带中部。\n'
+    fi
+    printf '裁图中心（纬度 经度，南纬、西经用负数）：'
+    IFS=$' \t' read -r center_lat center_lon suffix || exit 0
+    case "$suffix" in
+      固定|lock) auto_center=0 ;;
+      '') ;;
+      *) print -u2 '坐标后只能追加「固定」或 lock。'; finish; exit 2 ;;
+    esac
     if [[ -n "$center_lat" && -z "$center_lon" ]]; then
       print -u2 -r -- '裁图中心需要两个数字，例如 -9.45 -163.8。'
       finish
@@ -149,6 +162,9 @@ else
         --channel "$channel" --label "$label" "${center[@]}")
 fi
 
+if [[ -n "$input" ]] && (( auto_center )); then
+  args+=(--auto-center)
+fi
 if [[ "$layout" == native ]]; then
   name='单幅色块'
 else

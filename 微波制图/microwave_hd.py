@@ -560,7 +560,8 @@ def main():
     parser.add_argument("--channel", choices=["H", "V", "PCT"])
     parser.add_argument("--list-storms", action="store_true")
     parser.add_argument("--nrt", action="store_true")
-    parser.add_argument("--auto-center", action="store_true", help="refine the map center using PCT and H")
+    parser.add_argument("--auto-center", action=argparse.BooleanOptionalAction, default=False,
+                        help="refine a supplied center or search the swath using PCT and H")
     parser.add_argument("--utc", default="latest")
     parser.add_argument("--lookback-hours", type=float, help="latest: 12 hours back, ISO: ±3 hours")
     parser.add_argument("--cache", type=Path, default=CACHE)
@@ -627,9 +628,6 @@ def main():
             if args.auto_center:
                 from mw_center import find_mw_center
                 guess = args.center or scene.center
-                if guess is None:
-                    guess = scan_midpoint({k: horn_coordinates_and_brightness(f, k, "PCT", .818)
-                                           for k, f in scene.horns.items()})
                 fix = find_mw_center(scene, guess,
                                      overpass_utc=result.overpass_utc if args.nrt else None,
                                      files=[p.name for p in result.paths] if args.nrt else [args.input.name])
@@ -640,7 +638,9 @@ def main():
                 center_source = "mw_fix"
         band = instrument.band(args.channel)
         instrument_label = f"{instrument.title} {band}"
-        if center_source == "scan_midpoint":
+        if center_source == "scan_midpoint" and fix is not None:
+            print("整轨未检出达标热带气旋结构，已按扫描带中部出图", file=sys.stderr)
+        elif center_source == "scan_midpoint":
             print("文件未带风暴中心，已按扫描带中部出图。完整轨道可用 --center 指定风暴附近。"
                   if args.zh else "No storm center in the file. Using the scan midpoint. Use --center to crop.",
                   file=sys.stderr)

@@ -1,5 +1,5 @@
 """Objective microwave fixes from dual-polarization swaths (distances in km)."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -162,9 +162,90 @@ def _search(fields, lat, search):
     return peak(np.arange(-4, 5), x, y)
 
 
-def find_mw_center(scene, guess_center, *, search_km=100.0, overpass_utc=None, files=()) -> MwFix:
+def _window_sum(grid, radius):
+    # Leading zero for prefix differences. Only longitude is periodic.
+    width = 2*radius+1
+    padded = np.pad(grid, ((0, 0), (radius, radius)), mode="wrap")
+    prefix = np.pad(padded, ((0, 0), (1, 0))).cumsum(axis=1)
+    rows = prefix[:, width:] - prefix[:, :-width]
+    prefix = np.pad(rows, ((radius+1, radius), (0, 0))).cumsum(axis=0)
+    return prefix[width:] - prefix[:-width]
+
+
+def _orbit_blocks(scene):
+    # Bound temporary arrays for multi-million-pixel swaths.
+    for horn in scene.horns.values():
+        lat, lon = horn["lat"], horn["lon"]
+        valid = np.broadcast_to(horn.get("valid", True), lat.shape)
+        rows = max(1, 160000 // max(1, lat.shape[-1])) if lat.ndim > 1 else 160000
+        for start in range(0, len(lat), rows):
+            part = slice(start, start+rows)
+            yield lat[part], lon[part], horn["V"][part], horn["H"][part], valid[part]
+
+
+def _orbit_seeds(scene):
+    count, ocean, signal = np.zeros((3, 180, 720))
+    for lat, lon, v, h, valid in _orbit_blocks(scene):
+        ok = (np.abs(lat) <= 45) & (lon >= -180) & (lon <= 360)
+        ok &= valid & np.isfinite(v) & np.isfinite(h)
+        if not ok.any():
+            continue
+        # Include the north boundary in the last cell. Shift [180,360] by one turn.
+        row = np.minimum(np.floor(lat[ok]*2).astype(int)+90, 179)
+        col = np.floor(lon[ok]*2).astype(int)+360
+        col[col >= 720] -= 720
+        idx = row*720+col
+        v, h = v[ok], h[ok]
+        pct = 1.818*v - .818*h
+        diff = v - h
+        # Open ocean: mid-lat specular (V-H>=25 & V>=245) or warm moist tropical ocean at 89/91 GHz.
+        water = ((diff >= 25) & (v >= 245)) | ((diff >= 7) & (v >= 272) & (v <= 286) & (pct >= 275) & (pct <= 292))
+        warm = np.where((pct < 275) & (v <= 285), .1*np.maximum(0, h-225), 0.)
+        score = np.maximum(0, 250-pct) + warm
+        for grid, weights in ((count, None), (ocean, water), (signal, score)):
+            grid += np.bincount(idx, weights=weights, minlength=grid.size).reshape(grid.shape)
+
+    total = _window_sum(count, 6)
+    eligible = (count > 0) & (total > 0) & (_window_sum(ocean, 6) >= .15*total)
+    mean = np.divide(signal, count, out=np.zeros_like(signal), where=eligible)
+    # Fixed 3x3 stencil avoids cancellation from floating-point prefix sums.
+    rows = mean + np.roll(mean, 1, 1) + np.roll(mean, -1, 1)
+    smooth = rows.copy()
+    smooth[1:] += rows[:-1]
+    smooth[:-1] += rows[1:]
+    smooth[~eligible] = 0
+    # Break ties toward the first cell of a flat peak so a long cold ridge
+    # cannot fill the shortlist with equally scored cells spaced 250 km apart.
+    west, east = np.roll(smooth, 1, 1), np.roll(smooth, -1, 1)
+    peaks = np.maximum(np.maximum(west, east), smooth)
+    local = (smooth > west) & (smooth >= east)
+    local[1:] &= smooth[1:] > peaks[:-1]
+    local[:-1] &= smooth[:-1] >= peaks[1:]
+    i, j = np.nonzero(local)
+    order = np.argsort(-smooth[i, j])
+    lat, lon = i[order]*.5-44.75, j[order]*.5-179.75
+    seeds = []
+    while lat.size and len(seeds) < 5:
+        origin = float(lat[0]), float(lon[0])
+        seeds.append(origin)
+        x, y = _project(lat, lon, origin)
+        keep = np.hypot(x, y) >= 250
+        lat, lon = lat[keep], lon[keep]
+    return seeds
+
+
+def find_mw_center(scene, guess_center=None, *, search_km=100.0, overpass_utc=None, files=()) -> MwFix:
     if not np.isfinite(search_km) or search_km < 0:
         raise ValueError("search_km must be finite and nonnegative")
+    if guess_center is None:
+        files = tuple(map(str, files))
+        fixes = (find_mw_center(scene, seed, search_km=120., overpass_utc=overpass_utc, files=files)
+                 for seed in _orbit_seeds(scene))
+        best = max(fixes, key=lambda fix: fix.score, default=None)
+        if best is None:
+            return MwFix((0., 0.), overpass_utc or scene.time_utc, scene.instrument.key,
+                         0., False, 0., "low", files)
+        return replace(best, ring_detected=False) if best.confidence == "low" else best
     origin = tuple(map(float, guess_center))
     fields, scan_time = _fields(scene, origin, int(np.ceil((search_km+90)/STEP)))
     x, y, score, ring = (0, 0, 0., False) if fields is None else _search(fields, origin[0], search_km)
