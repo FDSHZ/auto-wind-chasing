@@ -158,7 +158,8 @@ class Physics(unittest.TestCase):
         args = argparse.Namespace(center=[15, 140], cache=None)
         field = np.ones((7, 7))
         with patch.object(dt, "grid", return_value=(field, field)), patch.object(
-                dt.hsd, "required_segments", return_value=[4]), patch.object(dt.hsd, "fetch"), patch.object(
+                dt.hsd, "required_segments", return_value=[4]), patch.object(
+                dt.hsd, "fetch_many", side_effect=lambda urls, *a, **kw: urls), patch.object(
                 dt.hsd, "read_hsd"), patch.object(dt.hsd, "sample", return_value=field), patch.object(
                 dt, "solar_zenith", side_effect=[84, 80, 77]) as sun:
             images = dt.cloud_frames(args, "2024-09-06T00:00Z", [], True)

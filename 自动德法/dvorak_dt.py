@@ -1,7 +1,10 @@
 """Single-frame BD diagnostics. Arrays have north at the top and odd side length."""
 import argparse
 from collections import namedtuple
-from contextlib import redirect_stdout, ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout, ExitStack
+from threading import Lock
+from time import monotonic
 from tempfile import TemporaryDirectory
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
@@ -1110,6 +1113,46 @@ def advect_fix(fix, now, rows, motion=None):
     return result
 
 
+_PPS_CACHE = {}
+_PPS_LOCK = Lock()
+
+
+@contextmanager
+def _pps_listings(pps):
+    folders = getattr(pps, "HALF_WIDTH", None)
+    if (not isinstance(folders, dict) or not folders
+            or not callable(getattr(pps, "listing", None))
+            or not callable(getattr(pps, "pps_email", None))):
+        yield
+        return
+
+    # Serialize temporary module overrides across concurrent fixes.
+    with _PPS_LOCK:
+        original = pps.listing
+        email = pps.pps_email()
+        expires, listings = _PPS_CACHE.get(email, (0, None))
+        if listings is None or monotonic() >= expires:
+            listings = {}
+            with ThreadPoolExecutor(max_workers=min(5, len(folders))) as pool:
+                jobs = {f"{folder}/": pool.submit(original, f"{folder}/") for folder in folders}
+                for path, job in jobs.items():
+                    try:
+                        listings[path] = job.result()
+                    except (OSError, HTTPException, ValueError, RuntimeError):
+                        # Retry failed directories through the normal search error handling.
+                        continue
+            _PPS_CACHE[email] = monotonic() + 180, listings
+
+        def listing(path):
+            return listings[path].copy() if path in listings else original(path)
+
+        pps.listing = listing
+        try:
+            yield
+        finally:
+            pps.listing = original
+
+
 def microwave_fix(args, utc, panel=None):
     now = rules.instant(utc)
     rows = fix_history(args)
@@ -1119,27 +1162,28 @@ def microwave_fix(args, utc, panel=None):
     try:
         import pps_nrt
         import mw_center
-        orbit = None
-        for ref, center, half in search_windows(now, args.center, motion, args.mw_hours):
-            if orbit and abs(ref-now)-half*rules.HOUR > abs(when-now):
-                break
-            try:
-                candidate = pps_nrt.fetch_overpass(center, utc=utc if ref == now else ref.isoformat(),
-                                                   window_hours=half, channel="PCT")
-            except ValueError as exc:
-                if "PPS_EMAIL" in str(exc):
-                    raise
-                continue
-            if candidate is None:
-                continue
-            time = rules.instant(candidate.overpass_utc)
-            if orbit is None or abs(time-now) < abs(when-now):
-                orbit, when = candidate, time
-        if orbit is None:
-            return dict(used=False, reason="no_overpass")
-        center = pass_center(args.center, motion, (when-now)/rules.HOUR)
-        fix = mw_center.find_mw_center(orbit.scene, center, overpass_utc=orbit.overpass_utc,
-                                        files=[p.name for p in orbit.paths])
+        with _pps_listings(pps_nrt):
+            orbit = None
+            for ref, center, half in search_windows(now, args.center, motion, args.mw_hours):
+                if orbit and abs(ref-now)-half*rules.HOUR > abs(when-now):
+                    break
+                try:
+                    candidate = pps_nrt.fetch_overpass(center, utc=utc if ref == now else ref.isoformat(),
+                                                       window_hours=half, channel="PCT")
+                except ValueError as exc:
+                    if "PPS_EMAIL" in str(exc):
+                        raise
+                    continue
+                if candidate is None:
+                    continue
+                time = rules.instant(candidate.overpass_utc)
+                if orbit is None or abs(time-now) < abs(when-now):
+                    orbit, when = candidate, time
+            if orbit is None:
+                return dict(used=False, reason="no_overpass")
+            center = pass_center(args.center, motion, (when-now)/rules.HOUR)
+            fix = mw_center.find_mw_center(orbit.scene, center, overpass_utc=orbit.overpass_utc,
+                                            files=[p.name for p in orbit.paths])
     except ValueError as exc:
         return dict(used=False, reason="missing_credentials" if "PPS_EMAIL" in str(exc) else "no_overpass")
     except (OSError, HTTPException, ImportError, KeyError, EOFError, RuntimeError, OverflowError):
@@ -1286,6 +1330,15 @@ def cloud_frames(args, utc, frames, day, panel=None):
     # 108 samples on either side, including a half-window beyond the fit disk.
     coords = grid(args.center, 108*VIS_STEP/NMI_KM, VIS_STEP/NMI_KM)
     segments = hsd.required_segments(*coords)
+    signal_band = 4 if day else 7
+    now = rules.instant(utc)
+    slots = [(minutes, now-timedelta(minutes=minutes)) for minutes in (20, 10, 0)]
+    urls = list(dict.fromkeys(
+        hsd.segment_url(dt, band, seg)
+        for minutes, dt in slots
+        for band in ((13, signal_band) if minutes else (signal_band,))
+        for seg in segments))
+    paths = dict(zip(urls, hsd.fetch_many(urls, args.cache, max_workers=4), strict=True))
 
     def read_band(dt, band):
         out = np.full(coords[0].shape, np.nan)
@@ -1293,7 +1346,7 @@ def cloud_frames(args, utc, frames, day, panel=None):
             url = hsd.segment_url(dt, band, seg)
             # No list of full-width segments. Only the sampled grid survives.
             try:
-                path = hsd.fetch(url, args.cache)
+                path = paths[url]
                 part = hsd.sample([hsd.read_hsd(path)], *coords)
             except (OSError, EOFError, ValueError, struct.error):
                 path = hsd.fetch(url, args.cache, refresh=True)
@@ -1302,10 +1355,9 @@ def cloud_frames(args, utc, frames, day, panel=None):
         return out
 
     images = []
-    for minutes in (20, 10, 0):
-        dt = rules.instant(utc)-timedelta(minutes=minutes)
+    for minutes, dt in slots:
         ir = read_band(dt, 13) if minutes else hsd.sample(frames, *coords)
-        signal = read_band(dt, 4 if day else 7)
+        signal = read_band(dt, signal_band)
         if minutes == 10 and panel is not None:
             panel.update(origin=args.center, field=(signal if day else signal-ir).astype("float32"))
         if day:
@@ -2059,6 +2111,7 @@ def interactive_args(entry, tracks=None):
         else:
             print("默认范围内无有效帧，可指定 --start 或 --end")
         storm = input(f"风暴 ID（回车使用 {track['storm']}）：").strip() or track["storm"]
+        print("最佳路径复盘加 --no-auto-fix 可省去极轨与三帧可见光下载，仅下载 B13，保留红外搜眼，速度最快。")
         options = shlex.split(input("规则/复盘参数（回车每 6 小时自动定心，可加 --step、--start、--end、--no-auto-fix）："))
         if not any(f in options for f in ("--no-auto-fix", "--ascat-fix", "--mw-fix", "--vis-fix")):
             options.append("--auto-fix")

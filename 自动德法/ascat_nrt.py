@@ -13,6 +13,7 @@ import re
 import shlex
 import struct
 import tempfile
+import time
 from urllib.parse import quote, urlencode
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -27,6 +28,7 @@ BASE = Path(__file__).resolve().parent
 CACHE = BASE / "缓存/ascat"
 API = "https://api.eumetsat.int"
 PRODUCT = "EO:EUM:DAT:METOP:OSI-104"
+_TOKEN_CACHE = {}
 
 
 def credentials():
@@ -59,10 +61,18 @@ def request(req, timeout=30):
 
 
 def authorize(pair):
+    now = time.monotonic()
+    cached = _TOKEN_CACHE.get(pair)
+    if cached and now < cached[1]:
+        return cached[0]
     basic = base64.b64encode(":".join(pair).encode()).decode()
     req = Request(API+"/token", b"grant_type=client_credentials")
     req.add_unredirected_header("Authorization", "Basic "+basic)
-    return json.loads(request(req))["access_token"]
+    payload = json.loads(request(req))
+    token = payload["access_token"]
+    ttl = max(0., float(payload["expires_in"]) - 60) if "expires_in" in payload else 600
+    _TOKEN_CACHE[pair] = token, now + ttl
+    return token
 
 
 def boxes(center):
@@ -314,7 +324,18 @@ def retrieve(now, center, hours=5., search_km=75., guard=True, *, motion=None):
             if best and max(start-now, now-end) > abs(best["when"]-now):
                 continue
             try:
-                fields = read_nc(download(identifier, token))
+                for attempt in range(2):
+                    try:
+                        data = download(identifier, token)
+                        break
+                    except HTTPError as exc:
+                        if exc.code != 401:
+                            raise
+                        _TOKEN_CACHE.pop(pair, None)
+                        if attempt:
+                            raise
+                        token = authorize(pair)
+                fields = read_nc(data)
                 scene = analyze(fields, center, search_km, mid)
                 if scene and motion is not None:
                     from dvorak_dt import pass_center

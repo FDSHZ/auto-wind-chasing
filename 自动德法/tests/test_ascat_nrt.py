@@ -6,6 +6,7 @@ import struct
 import sys
 from types import SimpleNamespace
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import Mock, patch
 import zipfile
 
@@ -93,6 +94,35 @@ class Retrieval(unittest.TestCase):
         self.now = dt.rules.instant("2024-09-06T00:00Z")
         self.args = SimpleNamespace(storm="test", history_file=None, center=[15, 140],
                                     search=50, ascat_hours=5.)
+
+    def test_token_lifetime(self):
+        pair, other = ("key", "secret"), ("key", "other")
+        with patch.dict(a._TOKEN_CACHE, clear=True), patch.object(
+                a.time, "monotonic", return_value=10) as clock, patch.object(
+                a, "request", side_effect=['{"access_token":"one","expires_in":120}',
+                                          '{"access_token":"two"}', '{"access_token":"new"}']) as req:
+            self.assertEqual(a.authorize(pair), "one")
+            self.assertEqual(a.authorize(other), "two")
+            self.assertEqual(a._TOKEN_CACHE[other], ("two", 610))
+            clock.return_value = 69
+            self.assertEqual(a.authorize(pair), "one")
+            clock.return_value = 70
+            self.assertEqual(a.authorize(pair), "new")
+            self.assertEqual(req.call_count, 3)
+
+    def test_unauthorized_retry_once(self):
+        pair = ("key", "secret")
+        denied = HTTPError("", 401, "", {}, None)
+        for second, reason in [(b"data", "insufficient_coverage"), (denied, "network_or_data_error")]:
+            with self.subTest(reason=reason), patch.dict(a._TOKEN_CACHE, clear=True), patch.object(
+                    a, "credentials", return_value=pair), patch.object(
+                    a, "request", side_effect=['{"access_token":"old"}', '{"access_token":"new"}']), patch.object(
+                    a, "candidates", return_value=[("metopb", (self.now,)*3)]), patch.object(
+                    a, "download", side_effect=[denied, second]) as get, patch.object(
+                    a, "read_nc"), patch.object(a, "analyze", return_value=None):
+                self.assertEqual(a.retrieve(self.now, self.args.center), (None, reason))
+                self.assertEqual([c.args[1] for c in get.call_args_list], ["old", "new"])
+                self.assertEqual(pair in a._TOKEN_CACHE, second is not denied)
 
     def test_shifted_ocean_core_with_missing_winds(self):
         theta = np.arange(96)*360/96

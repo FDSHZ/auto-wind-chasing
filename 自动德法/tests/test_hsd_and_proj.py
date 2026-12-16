@@ -6,6 +6,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
@@ -81,20 +82,54 @@ class TestInputs(unittest.TestCase):
             self.assertEqual(files, ["ok"])
             self.assertEqual(f.call_args_list[0].args[0], h.segment_url(time+timedelta(minutes=10), 13, 4))
 
+    def test_fetch_many(self):
+        barrier = threading.Barrier(2, timeout=5)
+
+        def get(url, cache):
+            barrier.wait()
+            return Path(cache)/Path(url).name
+
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b, c = ["https://example.org/"+name for name in "abc"]
+            (Path(tmp)/"c").write_bytes(b"cached")
+            with patch.object(h, "fetch", side_effect=get) as fetch:
+                paths = h.fetch_many([b, c, a, b], tmp)
+            self.assertEqual([p.name for p in paths], list("bcab"))
+            self.assertCountEqual([call.args[0] for call in fetch.call_args_list], [a, b])
+            with patch.object(h, "ThreadPoolExecutor", side_effect=AssertionError), patch.object(
+                    h, "fetch") as fetch:
+                h.fetch_many([c, c], tmp, refresh=True)
+                fetch.assert_called_once_with(c, tmp, refresh=True)
+
+    def test_fetch_many_error(self):
+        error = HTTPError("", 404, "", {}, None)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(h, "fetch", side_effect=error):
+            with self.assertRaises(HTTPError) as caught:
+                h.fetch_many(["https://example.org/a", "https://example.org/b"], tmp)
+            self.assertIs(caught.exception, error)
+
+    def test_missing_length(self):
+        response = io.BytesIO(b"abc")
+        response.status, response.headers = 200, {}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(h, "urlopen", return_value=response):
+            with self.assertRaisesRegex(OSError, "缺少有效 Content-Length"):
+                h.fetch("https://example.org/seg", tmp)
+
     def test_auto_resume(self):
         for failure in (None, IncompleteRead(b"bc", 5), TimeoutError()):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as tmp:
-                head, first, rest = io.BytesIO(), io.BytesIO(b"abc"), io.BytesIO(b"def")
-                head.headers = first.headers = {"Content-Length": "6"}
+                first, rest = io.BytesIO(b"abc"), io.BytesIO(b"def")
+                first.headers = {"Content-Length": "6"}
                 first.status = 200
                 if failure:
                     prefix = b"a" if isinstance(failure, IncompleteRead) else b"abc"
                     first.read = unittest.mock.Mock(side_effect=[prefix, failure])
                 rest.status = 206
                 rest.headers = {"Content-Length": "3", "Content-Range": "bytes 3-5/6"}
-                with patch.object(h, "urlopen", side_effect=[head, first, rest]) as open_url:
+                with patch.object(h, "urlopen", side_effect=[first, rest]) as open_url:
                     path = h.fetch("https://example.org/seg", tmp)
-                self.assertEqual(open_url.call_count, 3)
+                self.assertEqual(open_url.call_count, 2)
+                self.assertEqual(open_url.call_args_list[0].args[0].get_method(), "GET")
                 self.assertEqual(open_url.call_args.args[0].get_header("Range"), "bytes=3-")
                 self.assertEqual(path.read_bytes(), b"abcdef")
                 self.assertFalse((Path(tmp)/"seg.part").exists())
@@ -103,16 +138,30 @@ class TestInputs(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             other = Path(tmp)/"seg.part.123"
             other.write_bytes(b"unrelated")
-            head, get = io.BytesIO(), io.BytesIO(b"abcdef")
-            head.headers = get.headers = {"Content-Length": "6"}
+            get = io.BytesIO(b"abcdef")
+            get.headers = {"Content-Length": "6"}
             get.status = 200
             with patch.object(h.os, "getpid", return_value=456), patch.object(
-                    h, "urlopen", side_effect=[head, get]), patch.object(
+                    h, "urlopen", side_effect=[get]) as opened, patch.object(
                     h.os, "replace", wraps=h.os.replace) as publish:
                 dest = h.fetch("https://example.org/seg", tmp)
+            self.assertEqual(opened.call_count, 1)
+            self.assertEqual(opened.call_args.args[0].get_method(), "GET")
             publish.assert_called_once_with(Path(tmp)/"seg.part.456", dest)
             self.assertEqual(dest.read_bytes(), b"abcdef")
             self.assertEqual(other.read_bytes(), b"unrelated")
+
+    def test_resume_rejects_inconsistent_response(self):
+        for status in (200, 206):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp)/"seg.part").write_bytes(b"abc")
+                head, get = io.BytesIO(), io.BytesIO(b"def")
+                head.headers = {"Content-Length": "6"}
+                get.status = status
+                get.headers = {"Content-Length": "3", "Content-Range": "bytes 2-4/6"}
+                with patch.object(h, "urlopen", side_effect=[head, get]), self.assertRaises(OSError):
+                    h.fetch("https://example.org/seg", tmp)
+                self.assertFalse((Path(tmp)/"seg").exists())
 
     def test_resume(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -125,6 +174,8 @@ class TestInputs(unittest.TestCase):
             with patch.object(h, "urlopen", side_effect=[head, get]) as open_url:
                 path = h.fetch("https://example.org/seg", tmp)
                 self.assertEqual(open_url.call_args.args[0].get_header("Range"), "bytes=3-")
+                self.assertEqual(open_url.call_args_list[0].args[0].get_method(), "HEAD")
                 self.assertFalse(part.exists())
                 self.assertEqual(path.read_bytes(), b"abcdef")
                 self.assertEqual(h.fetch("https://example.org/seg", tmp), path)
+                self.assertEqual(open_url.call_count, 2)

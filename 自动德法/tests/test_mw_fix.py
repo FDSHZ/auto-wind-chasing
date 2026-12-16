@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -34,6 +35,48 @@ class Microwave(unittest.TestCase):
         self.find = self.enterContext(patch.object(dt, "find_eye", return_value=None))
         self.fixed_eye = dt.eye
         self.eye = self.enterContext(patch.object(dt, "eye", return_value=None))
+
+    def test_listing_cache(self):
+        pps = self.pps
+        pps.HALF_WIDTH = dict.fromkeys("ABCDE")
+        barrier = threading.Barrier(5, timeout=5)
+
+        def load(path):
+            barrier.wait()
+            return [path]
+
+        original = pps.listing = Mock(side_effect=load)
+
+        def search(*args, **kwargs):
+            for folder in pps.HALF_WIDTH:
+                lines = pps.listing(folder+"/")
+                self.assertEqual(lines, [folder+"/"])
+                lines.clear()
+
+        pps.fetch_overpass.side_effect = search
+        with patch.dict(dt._PPS_CACHE, clear=True), patch.object(dt, "monotonic") as clock, patch.object(
+                dt, "search_windows", side_effect=lambda now, center, *_: [(now, center, 1)]*2):
+            for stamp, email, expected in [(0, "a", 5), (10, "b", 10), (179, "a", 10), (180, "a", 15)]:
+                clock.return_value = stamp
+                pps.pps_email.return_value = email
+                utc = (dt.rules.instant(self.args.utc) + stamp*dt.rules.HOUR).isoformat()
+                self.assertEqual(dt.microwave_fix(self.args, utc)["reason"], "no_overpass")
+                self.assertIs(pps.listing, original)
+                self.assertEqual(original.call_count, expected)
+            self.assertEqual(pps.fetch_overpass.call_count, 8)
+            pps.fetch_overpass.side_effect = TimeoutError()
+            self.assertEqual(dt.microwave_fix(self.args, utc)["reason"], "network_or_data_error")
+            self.assertIs(pps.listing, original)
+
+    def test_failed_directory_retries_original(self):
+        self.pps.HALF_WIDTH = {"GMI": 693}
+        original = self.pps.listing = Mock(side_effect=TimeoutError())
+        self.pps.fetch_overpass.side_effect = lambda *a, **kw: self.pps.listing("GMI/")
+        with patch.dict(dt._PPS_CACHE, clear=True):
+            result = dt.microwave_fix(self.args, self.args.utc)
+        self.assertEqual(result["reason"], "network_or_data_error")
+        self.assertEqual(original.call_count, 2)
+        self.assertIs(self.pps.listing, original)
 
     def run_frame(self):
         return dt.measure(self.args, argparse.ArgumentParser())[0]

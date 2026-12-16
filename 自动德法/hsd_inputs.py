@@ -1,5 +1,6 @@
 """Himawari FLDK HSD segments. Public pixel coordinates are one-based."""
 import bz2
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from html.parser import HTMLParser
 from io import BytesIO
 import zipfile
@@ -33,8 +34,15 @@ def segment_url(time, band, seg):
             f"B{band:02d}_FLDK_R{resolution}_S{seg:02d}10.DAT.bz2")
 
 
+def _content_length(response):
+    size = int(response.headers.get("Content-Length", 0))
+    if size <= 0:
+        raise OSError("缺少有效 Content-Length")
+    return size
+
+
 def fetch(url, cache, refresh=False):
-    dest = Path(cache) / url.rsplit("/", 1)[1]
+    dest = Path(cache) / url.rsplit("/", 1)[-1]
     dest.parent.mkdir(parents=True, exist_ok=True)
     if not refresh and dest.is_file() and dest.stat().st_size:
         return dest
@@ -45,13 +53,13 @@ def fetch(url, cache, refresh=False):
             dest.with_name(dest.name + ".part").rename(part)
         except FileNotFoundError:
             pass
-    with urlopen(Request(url, method="HEAD"), timeout=25) as response:
-        size = int(response.headers.get("Content-Length", 0))
-    if size <= 0:
-        raise OSError("缺少有效 Content-Length")
-    start = part.stat().st_size if part.exists() and not refresh else 0
-    if start > size:
-        start = 0
+    start = part.stat().st_size if not refresh and part.exists() else 0
+    size = None
+    if start:
+        with urlopen(Request(url, method="HEAD"), timeout=25) as response:
+            size = _content_length(response)
+        if start > size:
+            start = 0
     for attempt in range(5):  # Initial GET plus at most four retries.
         if start == size:
             break
@@ -68,11 +76,15 @@ def fetch(url, cache, refresh=False):
             continue
         with response:
             if response.status == 200:
+                length = _content_length(response)
+                if start and length != size:
+                    raise OSError("响应长度与分段不符")
                 start = 0
-            elif (response.status != 206 or response.headers.get("Content-Range")
+                size = length
+            elif (not start or response.status != 206 or response.headers.get("Content-Range")
                   != f"bytes {start}-{size-1}/{size}"):
                 raise OSError("无效 Content-Range")
-            if int(response.headers.get("Content-Length", 0)) != size - start:
+            elif int(response.headers.get("Content-Length", 0)) != size - start:
                 raise OSError("响应长度与分段不符")
             with part.open("ab" if start else "wb") as stream:
                 while True:
@@ -97,6 +109,36 @@ def fetch(url, cache, refresh=False):
     return dest
 
 
+def fetch_many(urls, cache, max_workers=4, refresh=False):
+    """Download compressed segments only. Preserve input order and duplicates."""
+    urls = list(urls)
+    paths = {}
+    pending = []
+    for url in dict.fromkeys(urls):
+        path = Path(cache) / url.rsplit("/", 1)[-1]
+        if not refresh and path.is_file() and path.stat().st_size:
+            paths[url] = path
+        else:
+            pending.append(url)
+
+    def get(url):
+        return fetch(url, cache, refresh=True) if refresh else fetch(url, cache)
+
+    if len(pending) <= 1:
+        for url in pending:
+            paths[url] = get(url)
+    else:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(pending))) as pool:
+            jobs = {pool.submit(get, url): url for url in pending}
+            try:
+                for job in as_completed(jobs):
+                    paths[jobs[job]] = job.result()
+            finally:
+                for job in jobs:
+                    job.cancel()
+    return [paths[url] for url in urls]
+
+
 def download(utc, band, segments, cache="缓存"):
     latest = utc == "latest"
     if latest:
@@ -109,7 +151,7 @@ def download(utc, band, segments, cache="缓存"):
             raise ValueError("UTC 须为整十分钟")
     for _ in range(36):
         try:
-            return time, [fetch(segment_url(time, band, s), cache) for s in segments]
+            return time, fetch_many([segment_url(time, band, s) for s in segments], cache)
         except HTTPError as exc:
             if not latest or exc.code not in (403, 404):
                 raise

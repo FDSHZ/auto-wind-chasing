@@ -22,15 +22,20 @@ class Circulation(unittest.TestCase):
 
         def read(path):
             self.assertTrue(all(ref() is None for ref in references))
+            batch.assert_called_once()
             raw = np.zeros((2, 2))
             references.append(weakref.ref(raw))
             times.append(path.split("/")[-2])
             return {}, raw
 
-        with patch.object(dt.hsd, "fetch", side_effect=lambda url, cache: url), patch.object(
+        with patch.object(dt.hsd, "fetch_many", side_effect=lambda urls, *a, **kw: urls) as batch, patch.object(
                 dt.hsd, "read_hsd", side_effect=read), patch.object(
                 dt.hsd, "sample", new=lambda frames, lat, lon: np.zeros_like(lat)):
             dt.cloud_frames(args, "2024-01-01T00:00Z", [], True)
+        expected = [dt.hsd.segment_url(dt.rules.instant(utc), band, seg)
+                    for utc in ("2023-12-31T23:40Z", "2023-12-31T23:50Z", "2024-01-01T00:00Z")
+                    for band in ((4,) if "T00:" in utc else (13, 4)) for seg in (5, 6)]
+        batch.assert_called_once_with(expected, args.cache, max_workers=4)
         self.assertEqual(times, ["2340"]*4+["2350"]*4+["0000"]*2)
         self.assertTrue(all(ref() is None for ref in references))
 
@@ -69,13 +74,15 @@ class Circulation(unittest.TestCase):
         args = argparse.Namespace(center=[15, 140], cache=None)
         field = np.ones((7, 7))
         with patch.object(dt, "grid", return_value=(field, field)), patch.object(
-                dt.hsd, "required_segments", return_value=[4]), patch.object(dt.hsd, "fetch") as fetch, patch.object(
+                dt.hsd, "required_segments", return_value=[4]), patch.object(
+                dt.hsd, "fetch_many", side_effect=lambda urls, *a, **kw: urls) as batch, patch.object(
+                dt.hsd, "fetch") as fetch, patch.object(
                 dt.hsd, "read_hsd", side_effect=[EOFError(), *range(5)]), patch.object(
                 dt.hsd, "sample", return_value=field):
             self.assertEqual(len(dt.cloud_frames(args, "2024-09-06T00:00Z", [], False)), 3)
-            self.assertEqual(fetch.call_count, 6)
-            self.assertEqual(fetch.call_args_list[0].args, fetch.call_args_list[1].args)
-            self.assertEqual(fetch.call_args_list[1].kwargs, dict(refresh=True))
+            urls = batch.call_args.args[0]
+            self.assertEqual(sum("_B07_" in url for url in urls), 3)
+            fetch.assert_called_once_with(urls[0], args.cache, refresh=True)
 
     def test_trades(self):
         x, y = np.mgrid[10:120:5, -100:100:10]
