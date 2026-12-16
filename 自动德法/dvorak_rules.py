@@ -315,32 +315,25 @@ def analyze(history, data):
         if mature and (cf is None or baseline - cf >= 1):
             suspect = True
             trend, rate, met = candidate, candidate_rate, baseline
-    if trend_source == "auto":
-        triggers.append("自动趋势 " + trend)
-    if prev and not old and age >= 24:
-        triggers.append("缺少 24h 记录，MET 暂取前次 FT")
-    if suspect:
-        triggers.append("无物理定心且深对流维持，DT 存疑回退")
 
-    triggers.extend(pattern_triggers)
     bf = data.get("bf") or 0.
     if bf not in (0., .5, 1.):
         raise ValueError("BF 仅支持 0.5 或 1.0")
     if data.get("pattern") in ("curved_band", "shear"):
         if bf:
-            triggers.append("曲带型和风切型不计外带 BF，已忽略人工 BF")
+            pattern_triggers.append("曲带型和风切型不计外带 BF，已忽略人工 BF")
         bf = 0.
     elif (data.get("bf") is None and data.get("pattern") in ("eye", "embc")
           and not ccc and dt is None and cf is not None and 4 <= cf < met
           and data.get("auto_bf", 0) > 0):
         bf = min(data["auto_bf"], met-cf)
-        triggers.append(f"自动外带 BF +{bf:.1f}")
+        pattern_triggers.append(f"自动外带 BF +{bf:.1f}")
     elif bf and (ccc or cf is None or cf < 4 or cf >= met):
-        triggers.append("BF 未计入，须非 CCC 且 4.0 ≤ CF < MET")
+        pattern_triggers.append("BF 未计入，须非 CCC 且 4.0 ≤ CF < MET")
         bf = 0.
     elif bf and cf + bf > met:
         bf = min(bf, met - cf)
-        triggers.append("BF 截断至 CF + BF = MET")
+        pattern_triggers.append("BF 截断至 CF + BF = MET")
     if dt is None and cf is not None:
         dt = bounded(cf + bf)
     pt = data.get("pt")
@@ -349,6 +342,20 @@ def analyze(history, data):
     if dt is not None:
         dt = grade(dt)
     clear = dt is not None and not data.get("unclear_dt") and not ccc and not suspect
+    # Rule 8 can leave FT far above a rebounding DT. Compare after BF:
+    # even rapid W gives MET >= old FT - 1.5 >= DT, so BF still fits.
+    if (clear and old and data.get("trend") is None and trend != "W"
+            and data.get("manual_dt") is None and cf is not None and old["FT"] - dt >= 1.5):
+        trend, trend_source = "W", "auto"
+        rate, met = forecast(trend)
+    if trend_source == "auto":
+        triggers.append("自动趋势 " + trend)
+    if prev and not old and age >= 24:
+        triggers.append("缺少 24h 记录，MET 暂取前次 FT")
+    if suspect:
+        triggers.append("无物理定心且深对流维持，DT 存疑回退")
+    triggers.extend(pattern_triggers)
+
     if ccc:
         dt = pt = None
         base = next((row for row in reversed(history) if not row.get("ccc")), None)

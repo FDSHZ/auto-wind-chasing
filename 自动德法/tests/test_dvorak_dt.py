@@ -72,6 +72,49 @@ class TestDT(unittest.TestCase):
             self.assertFalse(d.eye(field, .5)["cold_start_ok"])
         self.assertTrue(d.eye(ellipse(10, 10, wall=-55), .5)["cold_start_ok"])
 
+    def test_thick_mg_stadium_recenter(self):
+        y, x = np.mgrid[-110:110.5:.5, -110:110.5:.5]
+        centered = np.select([(x/35)**2 + (y/28)**2 < 1, np.hypot(x, y) < 92],
+                             [14., -45.], 20.)
+        field = np.roll(centered, 16, axis=1)
+        self.assertEqual(d.find_eye(field, .5, with_stage=True), ((220, 236), False))
+        report = measure_fields(field, centered)
+        self.assertEqual((report["center_source"], report["pattern"], report["CF"]),
+                         ("ir_eye", "eye", 4.5))
+        np.testing.assert_allclose(report["center"], hsd.xy_to_latlon(8*hsd.NMI_KM, 0, 15, 140))
+        self.assertEqual((report["eye_c"], report["E_level"]), (14., "MG"))
+        self.assertGreaterEqual(report["widths_nmi"]["MG"], 55)
+        self.assertAlmostEqual(report["major_nmi"], 70, delta=1)
+        self.assertAlmostEqual(report["minor_nmi"], 56, delta=1)
+        self.assertFalse(report["cold_start_ok"])
+
+    def test_reject_thin_or_oversized_stadium(self):
+        for field in (ellipse(30, 30, wall=-45), ellipse(43, 43),
+                      ellipse(32, 20, wall=-45, outer=78),
+                      ellipse(30, 30, temp=-32, wall=-45, outer=78)):
+            self.assertIsNone(d.eye(field, .5))
+            self.assertIsNone(d.find_eye(field, .5))
+            self.assertNotEqual(measure_fields(field)["pattern"], "eye")
+
+    def test_warm_wall_priority_and_retry(self):
+        field = np.full_like(R, -45.)
+        left, right = np.hypot(X+34, Y), np.hypot(X-34, Y)
+        field[left < 33] = -60.
+        field[left < 6] = 10.
+        field[right < 6] = 14.
+        self.assertEqual(list(d.find_eye(field, .5, all_candidates=True)),
+                         [(160, 92), (160, 228)])
+        thin = ellipse(30, 30, wall=-45)
+        report = measure_fields(field, thin, ellipse(6, 6, temp=14, wall=-45))
+        self.assertEqual((report["center_source"], report["E_level"]), ("ir_eye", "MG"))
+        self.assertGreater(report["center"][1], 140.)
+        field[left < 40] = -72.
+        field[left < 3] = -46.
+        self.assertEqual(list(d.find_eye(field, .5, all_candidates=True, with_stage=True)),
+                         [((160, 228), False), ((160, 92), True)])
+        report = measure_fields(field, thin, ellipse(3, 3, temp=-46, wall=-72))
+        self.assertEqual((report["center_source"], report["eye_c"]), ("ir_eye", -46.))
+
     def test_stadium_eye_and_inner_low_cloud(self):
         result = d.eye(ellipse(33, 31, wall=-72, outer=70), .5)
         self.assertEqual((result["E_level"], result["ring"], result["EA"]), ("W", "W", 0))
@@ -111,6 +154,39 @@ class TestDT(unittest.TestCase):
         result = d.shear(t, .5)
         self.assertAlmostEqual(result["distance_nmi"], 30, delta=.5)
         self.assertEqual(result["CF"], 2.5)
+
+    def test_shear_measures_lg_core_under_anvil(self):
+        anvil = np.where(R < 70, -35., 18.)
+        anvil[R < 55] = -48.
+        for offset, radius, temp, distance, cf in [(55, 15, -57., 40, 2.5),
+                                                    (35, 15, -53.5, 20, 3.),
+                                                    (15, 25, -57., -10, 3.),
+                                                    (5, 30, -57., -25, 3.5)]:
+            with self.subTest(distance=distance):
+                field = np.where(np.hypot(X-offset, Y) < radius, temp, anvil)
+                result = d.shear(field, .5)
+                self.assertEqual(result["CF"], cf)
+                self.assertAlmostEqual(result["distance_nmi"], distance, delta=.5)
+                ruler = result["ruler"]
+                self.assertAlmostEqual(np.hypot(ruler["dx_nmi"], ruler["dy_nmi"]),
+                                       abs(result["distance_nmi"]))
+        for field in (anvil, np.where(R < 10, -72., anvil)):
+            result = d.shear(field, .5)
+            self.assertEqual(result["CF"], 2.5)
+            self.assertAlmostEqual(result["distance_nmi"], -70, delta=.5)
+
+    def test_shear_lg_area_and_pixel_edge_limits(self):
+        field = np.full((101, 101), -45.)
+        field[43:57, 38:63] = -53.5  # 14 x 25 nmi
+        self.assertEqual(d.shear(field, 1)["CF"], 3.)
+        field[43, 38] = -45.
+        self.assertEqual(d.shear(field, 1)["CF"], 2.5)
+        for step, col, edge in [(8, 48, -20), (4, 58, 30)]:
+            field.fill(-45.)
+            field[:, col:] = -57.
+            result = d.shear(field, step)
+            self.assertEqual((result["distance_nmi"], result["CF"]), (edge, 3.))
+            self.assertEqual(result["ruler"], dict(dx_nmi=edge, dy_nmi=0.))
 
     def test_embedded(self):
         for offset, expected in [(10, 5), (18, 4.5), (24, 4), (30, None)]:

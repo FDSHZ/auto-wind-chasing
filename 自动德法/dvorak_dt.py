@@ -93,13 +93,26 @@ def _eye_candidates(t, step, search, core, *, with_stage=False):
 
 
 def _eye_centers(t, step, search, core, filled):
+    # Exhaust both warm thresholds at LG before trying an MG wall. A failed
+    # resampling can resume this iterator without retrying the same center.
+    yielded = set()
+    for cut in ((-63.5,) if filled else (-53.5, -41.5)):
+        for center in _wall_centers(t, step, search, core, filled, cut):
+            if center in yielded:
+                continue
+            if cut == -41.5 and eye(t, step, center, require_warm=True) is None:
+                continue
+            yielded.add(center)
+            yield center
+
+
+def _wall_centers(t, step, search, core, filled, cut):
     mid = np.array(t.shape)//2
     half = min(int((search+42)/step), min(mid))
     y, x = mid-half
     window = t[y:y+2*half+1, x:x+2*half+1]
     enclosed = None
-    cut = -63.5 if filled else -53.5
-    if filled and not (window < cut).any():
+    if not (window < cut).any():
         return
     checked = set()
     ray_offsets = None
@@ -165,7 +178,12 @@ def _eye_centers(t, step, search, core, filled):
                 cold = polar < cut
             if not (cold[:-1] & cold[1:]).any(axis=1).all():
                 continue
-            if closed_run(cold) is None:
+            wall = closed_run(cold, with_inner=True)
+            if wall is None:
+                continue
+            # Use the innermost closed boundary, even with multiple walls.
+            _, _, inner = wall
+            if not filled and diameters(inner*(step/2))[0] > 80:
                 continue
             if filled and _cloud_eye(t, step, center) is None:
                 continue
@@ -372,7 +390,7 @@ def eye(t, step, center=None, *, require_warm=False):
                     widths[level] = provider.width
                     break
         e_level, number = eye_number(widths)
-        if number is None or (major > 56 and (number < 5 or minor/major < .60 or cv > .30)):
+        if number is None:
             continue
         # OW includes warm cavities in its thickness. Do not fall back to
         # that thickness when the enclosing convective wall was rejected.
@@ -385,6 +403,12 @@ def eye(t, step, center=None, *, require_warm=False):
         peak = float(np.nanmax(inside))
         if require_warm and peak < -30.5:
             continue
+        if major > 56:
+            cold_wall = number >= 5 and minor/major >= .60 and cv <= .30
+            thick_mg = (number == 4.5 and widths.get("MG", 0) >= 42 and peak >= -30.5
+                        and minor/major >= .65 and cv <= .25)
+            if not (cold_wall or thick_mg):
+                continue
         column = int(np.searchsorted(plot.CUTS, peak, side="right"))
         if 8-column >= len(EA[ring]):
             continue
@@ -452,11 +476,10 @@ def embc(t, step):
     return dict(pattern="embc", depths_nmi=depths, level=selected, CF=cf, ruler=ruler,
                 prerequisite="需满足 12h 前 FT ≥ 3.5，未核验")
 
-def shear(t, step):
+
+def _shear_clouds(t, step, mask):
     cy, cx = np.array(t.shape)//2
-    best = dict(pattern="shear", distance_nmi=None, CF=None)
-    clouds = []
-    for runs in components(t < -30.5):
+    for runs in components(mask):
         area = sum(b-a for _, a, b in runs)*step**2
         if area < 350:
             continue
@@ -481,24 +504,30 @@ def shear(t, step):
             else:
                 i = distances.argmin()
                 ruler = edge_offset(x[i]-cx, cy-y[i], step)
-            clouds.append((d, area, peak, ruler))
+            yield d, area, peak, ruler
+
+
+def shear(t, step):
+    # Measure high grades against a contiguous LG core, never its warmer anvil.
+    core = min(_shear_clouds(t, step, t <= -53.5), key=lambda cloud: cloud[0], default=None)
+    if core and core[0] <= 45:
+        d, _, _, ruler = core
+        cf = 3.5 if d < -20 else 3. if d <= 30 else 2.5
+        return dict(pattern="shear", distance_nmi=d, CF=cf, ruler=ruler)
+
+    clouds = list(_shear_clouds(t, step, t < -30.5))
     main = max((area for _, area, peak, _ in clouds if peak <= -53.5), default=0)
     for d, area, peak, ruler in sorted(clouds, key=lambda cloud: cloud[0]):
         if main >= 2500 and area < .2*main and peak > -53.5:
             continue
-        if d < -20:
-            cf = 3.5
-        elif d <= 30:
-            cf = 3.
-        elif d <= 45:
+        if d <= 45:
             cf = 2.5
         elif d > 75 or peak > -48:
             cf = 1.
         else:
             cf = 2. if area >= 3000 and peak <= -63.5 else 1.5
-        best.update(distance_nmi=d, CF=cf, ruler=ruler)
-        break
-    return best
+        return dict(pattern="shear", distance_nmi=d, CF=cf, ruler=ruler)
+    return dict(pattern="shear", distance_nmi=None, CF=None)
 
 
 def longest_arc(mask, *, with_start=False):

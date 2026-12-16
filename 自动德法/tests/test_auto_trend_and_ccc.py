@@ -108,6 +108,46 @@ class Structure(unittest.TestCase):
         history = [row(frame(0, 3, -60)), row(frame(12, 5, -60))]
         self.assertEqual(rules.analyze(history, frame(30, 4, -60))["trend"], "S")
 
+    def test_weakening_while_ft_catches_up(self):
+        history = [dict(row(frame(hour, raw, -50)), FT=ft)
+                   for hour, raw, ft in [(0, 7.5, 7.5), (12, 2., 6.5), (24, 1.5, 5.5)]]
+        for hour, raw, met, ft in [(30, 2.5, 6., 5.), (36, 3., 5., 4.),
+                                   (42, 2.5, 4.5, 3.5), (48, 3., 4., 3.)]:
+            data = frame(hour, raw, -50)
+            if hour == 36:
+                manual = rules.analyze(history, dict(data, trend="D"))
+                self.assertEqual((manual["trend_source"], manual["trend"], manual["MET"]),
+                                 ("manual", "D", 7.5))
+                self.assertNotIn("自动趋势 W", manual["triggers"])
+            result = rules.analyze(history, data)
+            self.assertEqual((result["trend_source"], result["trend"]), ("auto", "W"))
+            self.assertEqual([t for t in result["triggers"] if t.startswith("自动趋势")],
+                             ["自动趋势 W"])
+            self.assertEqual((result["DT"], result["MET"], result["FT"]), (raw, met, ft))
+            history.append(result)
+
+    def test_weakening_needs_clear_objective_dt(self):
+        history = [dict(row(frame(0, 2., -50)), FT=4.5)]
+        data = frame(24, 3., -50)
+        self.assertEqual(rules.analyze(history, data)["trend"], "W")
+        for flags in (dict(ccc=True), dict(unclear_dt=True), dict(manual_dt=2.),
+                      dict(CF=None), dict(CF=3.5)):
+            with self.subTest(flags=flags):
+                self.assertEqual(rules.analyze(history, dict(data, **flags))["trend"], "D")
+        result = rules.analyze([dict(utc=at(0), FT=4.5)], data)
+        self.assertEqual((result["trend_source"], result["trend"], result["MET"]),
+                         ("auto", "W", 3.5))
+
+    def test_weakening_uses_dt_including_band(self):
+        data = dict(frame(24, 4., -50, "eye"), auto_bf=1.)
+        for old, expected in [(6., ("S", 6.)), (6.5, ("W", 5.))]:
+            history = [dict(row(frame(0, 4., -50, "eye")), FT=old)]
+            result = rules.analyze(history, dict(data, rate="rapid"))
+            self.assertEqual((result["trend"], result["MET"]), expected)
+            self.assertEqual((result["BF"], result["DT"]), (1., 5.))
+            self.assertLessEqual(result["DT"], result["MET"])
+            self.assertEqual(result["triggers"].count("自动外带 BF +1.0"), 1)
+
     def test_no_ft_comparison(self):
         for ft, expected in [(1, "D"), (4.5, "S")]:
             history = [dict(utc=at(0), FT=ft)]
