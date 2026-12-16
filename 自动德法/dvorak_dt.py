@@ -172,8 +172,19 @@ def _eye_centers(t, step, search, core, filled):
             yield center
 
 
-def closed_run(mask, floor=None, *, with_inner=False):
-    """Track radial runs that overlap across adjacent azimuths, including 359→0."""
+def closed_run(mask, floor=None, *, with_inner=False, with_fallback=False):
+    """Track overlapping runs through 359→0. Only independent runs define a boundary.
+
+    Optionally append the independent boundary and/or the innermost thickness
+    path (which may use the existing floor) to the widest start/end pair.
+    """
+    def result(best, inner, nearest):
+        if with_inner:
+            best = (*best, inner)
+        if with_fallback:
+            best = (*best, nearest)
+        return best
+
     if not mask.any(axis=1).all():
         return None
     edges = np.diff(mask.astype(np.int8), axis=1, prepend=np.int8(0), append=np.int8(0))
@@ -190,24 +201,24 @@ def closed_run(mask, floor=None, *, with_inner=False):
     if len(az) == 360 and np.all(np.diff(offsets) == 1):
         if np.any(starts >= np.roll(ends, 1)) or np.any(ends <= np.roll(starts, 1)):
             return None
-        if with_inner:
-            return starts, ends, starts if independent.all() else None
-        return starts, ends
+        pair = starts, ends
+        return result(pair, starts if independent.all() else None, pair)
     # Start on the ray with fewest possible runs.
     pivot = np.argmin(np.diff(offsets))
-    best = inner = None
+    best = inner = nearest = None
     best_width = 0
     for seed in range(offsets[pivot], offsets[pivot+1]):
         paths = {seed: ends[seed]-starts[seed]}
         # Runs can split and rejoin even for one seed. Track the innermost
         # independent predecessor separately from the widest path.
         near = {seed: seed} if independent[seed] and inner is None and with_inner else {}
-        wide_parents, near_parents = [], []
+        wide_parents, near_parents, floor_parents = [], [], []
         for k in range(1, 360):
             a = (pivot+k) % 360
             links = {}
             outward = {}
             inward = {}
+            closest_any = {}
             for idx in range(offsets[a], offsets[a+1]):
                 options = [(width, prev) for prev, width in paths.items()
                            if starts[idx] < ends[prev] and ends[idx] > starts[prev]]
@@ -215,6 +226,10 @@ def closed_run(mask, floor=None, *, with_inner=False):
                     width, prev = max(options)
                     links[idx] = min(width, ends[idx]-starts[idx])
                     outward[idx] = prev
+                    if with_fallback and nearest is None:
+                        # Runs on each ray are ordered by radius. Every option
+                        # is reachable from this seed, including clipped runs.
+                        closest_any[idx] = min(p for _, p in options)
                     if near and independent[idx]:
                         closest = min((p for _, p in options if p in near), default=None)
                         if closest is not None:
@@ -223,6 +238,7 @@ def closed_run(mask, floor=None, *, with_inner=False):
                 break
             wide_parents.append(outward)
             near_parents.append(inward)
+            floor_parents.append(closest_any)
             near = inward
             paths = links
         else:
@@ -245,9 +261,10 @@ def closed_run(mask, floor=None, *, with_inner=False):
                 closest = min((i for _, i in closed if i in near), default=None)
                 if closest is not None:
                     inner = starts[trace(closest, near_parents)]
-    if best is None or not with_inner:
-        return best
-    return (*best, inner)
+                if with_fallback and nearest is None:
+                    chosen = trace(min(i for _, i in closed), floor_parents)
+                    nearest = starts[chosen], ends[chosen]
+    return None if best is None else result(best, inner, nearest)
 
 
 def diameters(inner):
@@ -291,30 +308,34 @@ def eye(t, step, center=None, *, require_warm=False):
     floor = None
     for level in EYE:
         cut = plot.CUTS[plot.LEVELS.index(level)]
-        run = closed_run(polar < cut, floor, with_inner=True)
+        run = closed_run(polar < cut, floor, with_inner=True, with_fallback=True)
         if run is None:
             continue
-        start, end, inner = run
+        start, end, inner, nearest = run
         if inner is not None:
             floor = inner
             boundaries[level] = inner
-        runs[level] = start, end
+        runs[level] = [(start, end)]
+        if not np.array_equal(start, nearest[0]):
+            runs[level].append(nearest)
     if not boundaries:
         return None
 
     # A small OW patch inside a failed convective wall cannot replace it.
     convective = any(level != "OW" and (end-start).min()*dr >= EYE[level][0]
-                     for level, (start, end) in runs.items())
+                     for level, paths in runs.items() for start, end in paths)
     providers = {}
-    for level, (start, end) in runs.items():
-        shape = _wall_geometry(start*dr, max_major=None)
-        if shape is None:
-            continue
-        width = end-start
-        i = int(width.argmin())
-        chord = [i, float(start[i]*dr), float(end[i]*dr)]
-        lower = np.all(end[width == width[i]] == polar.shape[1])
-        providers[level] = _WallRun(start, float(width[i]*dr), chord, lower, shape[0])
+    for level, paths in runs.items():
+        for start, end in paths:
+            shape = _wall_geometry(start*dr, max_major=None)
+            if shape is None:
+                continue
+            width = end-start
+            i = int(width.argmin())
+            chord = [i, float(start[i]*dr), float(end[i]*dr)]
+            lower = np.all(end[width == width[i]] == polar.shape[1])
+            providers.setdefault(level, []).append(
+                _WallRun(start, float(width[i]*dr), chord, lower, shape[0]))
     if not providers:
         return None
 
@@ -343,10 +364,13 @@ def eye(t, step, center=None, *, require_warm=False):
             continue
         major, minor, cv = shape
         widths = dict.fromkeys(EYE, 0.)
-        for level, provider in providers.items():
-            if np.count_nonzero(latest[bearings, provider.start] >= boundary) >= 36:
-                continue
-            widths[level] = provider.width
+        attached = {}
+        for level, candidates in providers.items():
+            for provider in candidates:  # Widest first, then the inner wall.
+                if np.count_nonzero(latest[bearings, provider.start] >= boundary) < 36:
+                    attached[level] = provider
+                    widths[level] = provider.width
+                    break
         e_level, number = eye_number(widths)
         if number is None or (major > 56 and (number < 5 or minor/major < .60 or cv > .30)):
             continue
@@ -354,7 +378,7 @@ def eye(t, step, center=None, *, require_warm=False):
         # that thickness when the enclosing convective wall was rejected.
         if (ring == "OW" and e_level != "OW") or (e_level == "OW" and convective):
             continue
-        lower_bounds = [level for level in providers if widths[level] and providers[level].lower_bound]
+        lower_bounds = [level for level, provider in attached.items() if provider.lower_bound]
         inside = t[box][radius < inner[az]]
         if not np.isfinite(inside).any():
             continue
@@ -384,9 +408,8 @@ def eye(t, step, center=None, *, require_warm=False):
                         major_nmi=major, minor_nmi=minor, ratio=minor/major,
                         cold_start_ok=number >= 5 and major <= 45 and not narrow,
                         EA=adjusted, CF=number+adjusted)
-    if best:
-        best["ruler"] = dict(inner_nmi=(boundaries[best["ring"]][::5]*dr).tolist(),
-                             chord_deg_nmi=providers[best["E_level"]].chord)
+            best["ruler"] = dict(inner_nmi=inner[::5].tolist(),
+                                 chord_deg_nmi=attached[e_level].chord)
     return best
 
 
@@ -756,7 +779,7 @@ def structure(t, step, report):
     features = dict(core_p10_c=float(np.percentile(core, 10)) if core.size else None,
                     dg_frac=float(np.mean(core <= -30.5)) if core.size else 0.,
                     mg_frac=float(np.mean(core <= -41.5)) if core.size else 0.,
-                    symmetry=float(1 - np.ptp(sectors)),
+                    symmetry=float(1 - np.ptp(sectors)) if sectors.max() else 0.,
                     cdo_radius_nmi=float(np.sqrt(np.mean(radius**2))),
                     cdo_ratio=float(low/high) if high else 0.,
                     cdo_flatness=float(np.std(core)) if core.size else None)
@@ -1159,15 +1182,18 @@ def replay(args, parser, track):
     total = len(points)
     summary = dict(source=track["source"], storm=args.storm, total_frames=total,
                    processed_frames=0, skipped_frames=0, failed_frames=0, last_frame=None)
-    _, rows = rules.load_history(args.storm, args.history_file)
+    _, rows = rules.load_history(args.storm, args.history_file, reset=args.init)
     completed = [rules.instant(row["utc"]) for row in rows if not row.get("seeded")]
     with ExitStack() as stack:
         directory = None
-        # Give read-only simulations a private, cumulative history for measure and record.
-        if args.dry_run or args.history_file:
-            directory = Path(stack.enter_context(TemporaryDirectory()))
-            history = directory / (args.storm + ".json")
+        # Keep the old archive intact until the first successful measurement.
+        # Read-only replays keep using the private history for every frame.
+        if args.dry_run or args.history_file or args.init:
+            scratch = Path(stack.enter_context(TemporaryDirectory()))
+            history = scratch / (args.storm + ".json")
             history.write_text(json.dumps(rows, allow_nan=False), encoding="utf-8")
+            if args.dry_run or args.history_file:
+                directory = scratch
         for index, point in enumerate(points, 1):
             target = rules.instant(point["utc"])
             progress = f"[{index}/{total}]"
@@ -1179,10 +1205,10 @@ def replay(args, parser, track):
             frame.center = [point["lat"], point["lon"]]
             if args.output and total > 1:
                 frame.output = args.output.with_name(f"{args.output.stem}_{target:%Y%m%d_%H%M}{args.output.suffix}")
-            if directory:
-                frame.history_file = history
             if summary["processed_frames"]:
                 frame.init, frame.seed = False, None
+            if directory or frame.init:
+                frame.history_file = history
             wind = point.get("wind_kt")
             auto_seed = (not rows and not summary["processed_frames"] and not frame.init
                          and frame.seed is None and wind is not None and wind >= 35)
@@ -1203,9 +1229,9 @@ def replay(args, parser, track):
                     and not (frame.ccc or frame.unclear_dt)
                     and (frame.manual_dt is not None or report.get("CF") is not None)):
                 frame.seed = None
-            if directory:
+            if directory or frame.init:
                 frame.history_file, frame.dry_run = None, False
-            finish_frame(frame, parser, report, field, directory)
+            finish_frame(frame, parser, report, field, directory, reset_history=frame.init)
             summary["processed_frames"] += 1
             last = {key: report[key] for key in ("FT", "CI", "pattern", "png")}
             last["center_source"] = report.get("center_source", "initial_guess")
@@ -1558,7 +1584,7 @@ def main():
         subprocess.run(["/usr/bin/open", report["png"]], check=True)
 
 
-def finish_frame(args, parser, report, t, directory=None):
+def finish_frame(args, parser, report, t, directory=None, *, reset_history=False):
     panel = report.pop("_panel", None)
     if args.storm:
         inputs = {k: vars(args)[k] for k in ("trend", "rate", "bf", "pt", "manual_dt",
@@ -1572,7 +1598,8 @@ def finish_frame(args, parser, report, t, directory=None):
             plot.render(Path(frame["png"]), field, frame["center"], .5, frame)
 
         row = rules.record(args.storm, inputs, seed=args.seed, dry_run=args.dry_run, directory=directory,
-                           history_file=args.history_file, backfills=fills, on_backfill=draw_fill)
+                           history_file=args.history_file, backfills=fills, on_backfill=draw_fill,
+                           reset_history=reset_history)
         apply_row(report, row, args.storm)
         if args.catchup:
             report["backfilled"] = [rules.stamp(item["utc"]) for item in fills]

@@ -13,7 +13,8 @@ KOBA_MSLP = [1005, 1002, 998, 993, 987, 981, 973, 965, 956, 947, 937, 926, 914, 
 RATES = {"slow": .5, "normal": 1., "rapid": 1.5}
 HOUR = timedelta(hours=1)
 RECORDS = Path(__file__).resolve().parent / "记录"
-GEOMETRY = ("wraps", "distance_nmi", "major_nmi", "minor_nmi", "level", "depths_nmi")
+GEOMETRY = ("wraps", "distance_nmi", "major_nmi", "minor_nmi", "level", "depths_nmi",
+            "E_level", "E", "widths_nmi", "ring", "eye_level", "eye_c", "raw_EA", "EA")
 
 
 def instant(value):
@@ -186,6 +187,11 @@ def auto_trend(current, frames, *, ignore_raw=False):
     base = trend_baseline(frames)
     if not base:
         return None
+    if (current.get("raw_dt") is None and current.get("mg_frac", 1) < .05
+            and current.get("dg_frac", 1) < .10
+            and ((not ignore_raw and base.get("raw_dt") is not None and base["raw_dt"] >= 2)
+                 or base.get("mg_frac", 0) >= .2)):
+        return "W"
 
     def change(old, key):
         if ignore_raw and key == "raw_dt":
@@ -490,6 +496,15 @@ def format_bulletin(report, history=None):
         geometry = f" 距边缘 {number(r.get('distance_nmi'))} nmi"
     elif pattern == "eye":
         geometry = f" 眼径 {number(r.get('major_nmi'))} × {number(r.get('minor_nmi'))} nmi"
+        level = r.get("E_level")
+        width = (r.get("widths_nmi") or {}).get(level)
+        if (width is not None and all(r.get(k) is not None for k in
+                                      ("E_level", "E", "ring", "eye_level", "eye_c", "EA"))):
+            geometry += (f" (E: {level} {width:.1f} nmi = {r['E']:.1f}, "
+                         f"EA: {r['ring']}/{r['eye_level']} {r['eye_c']:+.1f}°C = {r['EA']:+.1f}")
+            if r.get("raw_EA") is not None and r["raw_EA"] != r["EA"]:
+                geometry += f" [查表{r['raw_EA']:+.1f}]"
+            geometry += ")"
     elif pattern == "embc":
         level = r.get("level")
         if level:
@@ -524,18 +539,20 @@ def _atomic_write(path, body):
         Path(f.name).unlink(missing_ok=True)
 
 
-def load_history(storm, history_file=None, directory=None):
+def load_history(storm, history_file=None, directory=None, *, reset=False):
     if not re.fullmatch(r"[\w-][\w.-]*", storm):
         raise ValueError("风暴 ID 只能包含文字、数字、下划线、点和连字符")
     path = Path(history_file) if history_file else (directory or RECORDS) / (storm + ".json")
+    if reset:
+        return path, []
     rows = json.loads(path.read_text(encoding="utf-8")) if history_file or path.exists() else []
     return path, rows
 
 
 def record(storm, data, *, seed=None, dry_run=False, history_file=None, directory=None,
-           backfills=(), on_backfill=None):
+           backfills=(), on_backfill=None, reset_history=False):
     seed = validate_seed(storm, data.get("init"), seed)
-    path, rows = load_history(storm, history_file, directory)
+    path, rows = load_history(storm, history_file, directory, reset=reset_history)
     keyed = {}
     key = stamp(data["utc"])
     has_other = any(not row.get("seeded") and stamp(row["utc"]) != key for row in rows)

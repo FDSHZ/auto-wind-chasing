@@ -337,6 +337,10 @@ def render(path, t, center, step, report):
     if "CI" in r:
         dt = "—" if r["DT"] is None else f"{r['DT']:.1f}"
         kind = storm_kind(r)
+        if kind == "眼型":
+            e, ea = (r.get(k, r["inputs"].get(k)) for k in ("E", "EA"))
+            if e is not None and ea is not None:
+                kind += f" (E {e:.1f} / EA {ea:+.1f})"
         line1 = (f"{kind}      DT {dt}      MET {r['MET']:.1f}      "
                  f"FT {r['FT']:.1f}      CI {r['CI']:.1f}")
         trend = ("自动 " if r.get("trend_source") == "auto" else "") + r["trend"]

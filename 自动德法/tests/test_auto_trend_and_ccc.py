@@ -30,6 +30,22 @@ def row(data):
 
 
 class Structure(unittest.TestCase):
+    def test_clear_core_and_dissipation(self):
+        current = frame(24, None, 15)
+        current["structure"] = dt.structure(np.full((301, 301), 15.), 1, current)
+        features = current["structure"]
+        self.assertEqual(features["symmetry"], 0.)
+        self.assertIsNone(features["raw_dt"])
+        prior = row(frame(0, 2., 15, mg_frac=.01))
+        result = rules.analyze([prior], current)
+        self.assertEqual((result["trend"], result["trend_source"]), ("W", "auto"))
+        for raw, mg, expected in [(None, .2, "W"), (1.5, .19, "S"), (None, 0., "S")]:
+            base = dict(raw_dt=raw, mg_frac=mg)
+            self.assertEqual(rules.auto_trend(features, [(24, base, {})]), expected)
+        for changes in (dict(mg_frac=.05), dict(dg_frac=.1), dict(raw_dt=2.)):
+            self.assertEqual(rules.auto_trend(dict(features, **changes),
+                                              [(24, prior["inputs"]["structure"], prior)]), "S")
+
     def test_flat_anvil_and_small_spiral(self):
         y, x = np.mgrid[150:-150.5:-.5, -150:150.5:.5]
         angle = np.arctan2(y, x) % (2*np.pi)

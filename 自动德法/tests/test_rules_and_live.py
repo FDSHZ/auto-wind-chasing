@@ -25,6 +25,32 @@ def rows(*pairs):
 
 
 class Bulletin(unittest.TestCase):
+    def test_eye_breakdown(self):
+        frame = dict(utc=at(0), center=[15, 140], pattern="eye", major_nmi=21.7, minor_nmi=16.9,
+                     E_level="B", widths_nmi={"B": 39.}, E=5.5, ring="CMG", eye_level="OW",
+                     eye_c=-16.3, EA=.5, raw_EA=.5, CF=6.)
+
+        def pattern_line(**changes):
+            inputs = dt.frame_inputs(dict(frame, **changes))
+            row = r.record("测试", inputs, directory=directory, dry_run=True)
+            return row["bulletin"].splitlines()[2]
+
+        with tempfile.TemporaryDirectory() as folder:
+            directory = Path(folder)
+            self.assertEqual(pattern_line(),
+                             "PATTERN: eye 眼径 21.7 × 16.9 nmi (E: B 39.0 nmi = 5.5, "
+                             "EA: CMG/OW -16.3°C = +0.5) → CF 6.0 / BF 0.0 / DT 6.0")
+            self.assertEqual(pattern_line(major_nmi=70.5, minor_nmi=62.2, E_level="CMG",
+                                          widths_nmi={"CMG": 41.8}, E=6.5, eye_level="WMG",
+                                          eye_c=22.3, EA=0., raw_EA=1., CF=6.5),
+                             "PATTERN: eye 眼径 70.5 × 62.2 nmi (E: CMG 41.8 nmi = 6.5, "
+                             "EA: CMG/WMG +22.3°C = +0.0 [查表+1.0]) → CF 6.5 / BF 0.0 / DT 6.5")
+            self.assertIn("= -0.5 [查表+0.0])", pattern_line(EA=-.5, raw_EA=0., CF=5.))
+            self.assertIn("= +0.5) →", pattern_line(raw_EA=None))
+            for missing in (dict(widths_nmi={}), dict(E=None), dict(eye_c=None), dict(EA=None)):
+                self.assertEqual(pattern_line(**missing),
+                                 "PATTERN: eye 眼径 21.7 × 16.9 nmi → CF 6.0 / BF 0.0 / DT 6.0")
+
     def test_pressure_grades(self):
         pressures = [1005, 1002, 998, 993, 987, 981, 973, 965, 956, 947, 937, 926, 914, 901, 888]
         self.assertEqual(r.KOBA_MSLP, pressures)
@@ -457,17 +483,22 @@ class Seed(unittest.TestCase):
         self.assertEqual(len(r.load_history("测试", directory=self.directory)[1]), 1)
 
     def test_replay_eye_gate(self):
-        patterns = dict(eye=dict(pattern="eye", CF=5, cold_start_ok=True),
+        details = dict(E_level="B", widths_nmi={"B": 32}, E=5.5, ring="CMG",
+                       eye_level="B", eye_c=-65., raw_EA=-.5, EA=-.5)
+        patterns = dict(eye=dict(pattern="eye", CF=5, cold_start_ok=True, **details),
                         fallback=dict(pattern="shear", CF=2))
         data = dict(patterns["eye"], utc=at(6), auto_patterns=patterns,
                     structure=dict(has_eye=True))
         self.path.write_text(json.dumps(rows((-6, 2), (0, 1.5))), encoding="utf-8")
         result = r.record("测试", data, directory=self.directory)
         self.assertEqual(result["pattern"], "shear")
+        self.assertTrue(details.keys().isdisjoint(result["inputs"]))
         self.assertFalse(result["inputs"]["structure"]["has_eye"])
         r.record("测试", dict(utc=at(0), CF=3, pattern="shear"), directory=self.directory)
         saved = r.load_history("测试", directory=self.directory)[1]
         self.assertEqual(saved[-1]["pattern"], "eye")
+        self.assertEqual({k: saved[-1]["inputs"][k] for k in details}, details)
+        self.assertIn("EA: CMG/B -65.0°C = -0.5", saved[-1]["bulletin"])
         self.assertTrue(saved[-1]["inputs"]["structure"]["has_eye"])
 
     def test_init_prunes_seeds_with_later_real_frame(self):

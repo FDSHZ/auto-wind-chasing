@@ -237,6 +237,43 @@ class Replay(unittest.TestCase):
         self.assertTrue(first["inputs"]["init"])
         self.assertFalse(second["inputs"]["init"])
 
+    def test_init_replaces_archive_at_first_success_then_resumes(self):
+        path = self.folder / "ReplayTest.json"
+        old = [dict(utc=point(hour)["utc"], FT=3.) for hour in (-8760, 0, 6, 12, 8760)]
+        path.write_text(json.dumps(old), encoding="utf-8")
+        seen = []
+
+        def inspect(args, parser):
+            seen.append([r["utc"] for r in center_fix.fix_history(args)])
+            if rules.instant(args.utc) == BASE:
+                raise OSError("missing")
+            return self.frame(args, parser)
+
+        self.measure.side_effect = inspect
+        data = track(point(0), point(6), point(12))
+        result = self.execute(data, "--replay", "2630", "--init")
+        self.assertEqual((result["failed_frames"], result["processed_frames"]), (1, 2))
+        self.assertEqual(seen, [[], [], [point(6)["utc"]]])
+        saved = rules.load_history("ReplayTest")[1]
+        self.assertEqual([r["utc"] for r in saved], [point(6)["utc"], point(12)["utc"]])
+        self.assertEqual([r["inputs"]["init"] for r in saved], [True, False])
+        timeline = (self.folder / "ReplayTest_报文.md").read_text(encoding="utf-8")
+        self.assertEqual(timeline.count("SATFIX ReplayTest"), 2)
+        result = self.execute(track(point(6), point(12), point(18)), "--replay", "2630")
+        self.assertEqual((result["skipped_frames"], result["processed_frames"]), (2, 1))
+        self.assertEqual(rules.load_history("ReplayTest")[1][:2], saved)
+
+    def test_init_preserves_archive_without_a_committed_frame(self):
+        path = self.folder / "ReplayTest.json"
+        old = json.dumps([dict(utc=point(-6)["utc"], FT=3.)])
+        path.write_text(old, encoding="utf-8")
+        self.execute(track(point(0)), "--replay", "2630", "--init", "--dry-run")
+        self.assertEqual(path.read_text(encoding="utf-8"), old)
+        self.measure.side_effect = OSError("missing")
+        result = self.execute(track(point(0)), "--replay", "2630", "--init")
+        self.assertEqual(result["processed_frames"], 0)
+        self.assertEqual(path.read_text(encoding="utf-8"), old)
+
     def test_dry_run(self):
         data = track(point(0, 55), point(6, 55))
         with patch.object(rules, "analyze", wraps=rules.analyze) as analyze:

@@ -174,6 +174,46 @@ class TestDT(unittest.TestCase):
         mask[180, :10] = True
         self.assertIsNone(d.closed_run(mask))
 
+    def test_floor_can_supply_width_but_not_a_boundary(self):
+        mask = np.zeros((360, 80), bool)
+        mask[:, 5:20] = True
+        mask[30:60, :5] = True
+        mask[:, 35:70] = True
+        floor = np.full(360, 5)
+        start, end, boundary = d.closed_run(mask, floor, with_inner=True)
+        np.testing.assert_array_equal(boundary, 35)
+        np.testing.assert_array_equal(end-start, 35)
+        _, _, (near, far) = d.closed_run(mask, floor, with_fallback=True)
+        np.testing.assert_array_equal(near, floor)
+        np.testing.assert_array_equal(far, 20)
+        mask[:, 35:] = False
+        self.assertIsNone(d.closed_run(mask, floor, with_inner=True)[2])
+
+    def test_spiral_width_falls_back_to_inner_wall(self):
+        y, x = np.mgrid[-130:130.5:.5, -130:130.5:.5]
+        radius = np.hypot(x, y)
+        angle = np.arctan2(y, x) % (2*np.pi)
+        spiral = 52 + 2*angle
+        # A broad bridge distorts the widest path. A narrow one leaves it
+        # regular, but only a cold gap lets it supply the inner ring's E.
+        for bridge, gap, fallback in [(240, -58, True), (10, 15, True), (10, -58, False)]:
+            with self.subTest(bridge=bridge, gap=gap):
+                field = np.select([radius < 10, radius < 39, radius < 43,
+                                   (radius < spiral) & (angle > np.deg2rad(bridge)),
+                                   radius < spiral+42], [15, -78, -72, gap, -72], 20)
+                polar, dr = d.rays(field, (260, 260), .5, 130)
+                start, end = d.closed_run(polar < -69.5)
+                self.assertGreater((end-start).min()*dr, 40)
+                self.assertEqual(d._wall_geometry(start*dr, max_major=None) is None, bridge == 240)
+                result = d.eye(field, .5)
+                self.assertEqual((result["ring"], result["E_level"], result["E"]), ("CMG", "W", 6))
+                widths = result["widths_nmi"]
+                self.assertAlmostEqual(widths["CMG"], 29, delta=1)
+                self.assertAlmostEqual(widths["W"], 33 if fallback else 42, delta=1)
+                _, left, right = result["ruler"]["chord_deg_nmi"]
+                self.assertEqual(right-left, widths["W"])
+                self.assertEqual(left < 11, fallback)
+
     def test_cdg(self):
         result = d.eye(ellipse(12, 12, wall=-85), .5)
         self.assertEqual((result["ring"], result["CF"]), ("CMG", 7.5))

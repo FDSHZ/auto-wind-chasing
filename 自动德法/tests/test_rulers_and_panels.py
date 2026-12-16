@@ -21,6 +21,28 @@ import hsd_inputs as hsd
 
 
 class Rulers(unittest.TestCase):
+    def test_eye_tracking_footer(self):
+        draw_text = ImageDraw.ImageDraw.text
+        labels = []
+
+        def capture(draw, xy, text, *args, **kwargs):
+            if xy == (60, 1061):
+                bounds = draw.textbbox(xy, text, font=kwargs["font"], anchor=kwargs["anchor"])
+                labels.append((text, bounds))
+            return draw_text(draw, xy, text, *args, **kwargs)
+
+        with TemporaryDirectory() as folder, patch.object(ImageDraw.ImageDraw, "text", capture):
+            for ea in (.5, 0., -.5, None):
+                data = dict(utc=UTC, center=[15, 130], pattern="eye", CF=5.5+(ea or 0), E=5.5, EA=ea)
+                report = dict(band=13, center_source="ir_eye")
+                dt.apply_row(report, rules.analyze([], data), "S1")
+                plot.render(Path(folder)/"eye.png", R, data["center"], .5, report)
+                text, bounds = labels.pop()
+                kind = "眼型" if ea is None else f"眼型 (E 5.5 / EA {ea:+.1f})"
+                self.assertEqual(" ".join(text.split()), kind + f" DT {report['DT']:.1f} "
+                                 f"MET {report['MET']:.1f} FT {report['FT']:.1f} CI {report['CI']:.1f}")
+                self.assertLessEqual(bounds[2], 1245)
+
     def assert_ruler_draws(self, result):
         tile = Image.new("RGB", (900, 900))
         plot.draw_ruler(ImageDraw.Draw(tile, "RGBA"), result, [15, 130], 3)
