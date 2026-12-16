@@ -88,6 +88,66 @@ class TestDT(unittest.TestCase):
         self.assertAlmostEqual(report["minor_nmi"], 56, delta=1)
         self.assertFalse(report["cold_start_ok"])
 
+    def test_sloped_mg_stadium_uses_dg_inner_wall(self):
+        y, x = np.mgrid[-110:110.5:.5, -110:110.5:.5]
+        centered = np.select([(x/37)**2 + (y/30)**2 < 1, (x/46)**2 + (y/38)**2 < 1,
+                              np.hypot(x, y) < 94], [10., -36., -45.], 20.)
+        field = np.roll(centered, 16, axis=1)
+        self.assertEqual(d.find_eye(field, .5, with_stage=True), ((220, 236), False))
+        polar, dr = d.rays(centered, (220, 220), .5, 75)
+        outer = d.closed_run(polar < -41.5, with_inner=True)[2]
+        self.assertAlmostEqual(d.diameters(outer*dr)[0], 92, delta=1)
+        report = measure_fields(field, centered)
+        self.assertEqual((report["center_source"], report["ring"], report["E_level"],
+                          report["eye_c"], report["CF"]), ("ir_eye", "DG", "MG", 10., 4.5))
+        self.assertAlmostEqual(report["major_nmi"], 74, delta=1)
+        self.assertGreaterEqual(report["widths_nmi"]["MG"], 42)
+        np.testing.assert_allclose(report["center"], hsd.xy_to_latlon(8*hsd.NMI_KM, 0, 15, 140))
+
+    def test_mg_rejects_rainband_gap_and_cold_pit(self):
+        gap = np.select([R < 6, R < 7, R < 56], [-20., -42., -36.], 20.)
+        pit = ellipse(6, 6, temp=-25., wall=-45., outer=38.25)
+        self.assertEqual(d.eye(gap, .5)["E_level"], "DG")
+        self.assertEqual(d.eye(pit, .5)["widths_nmi"]["MG"], 32)
+        for centered in (gap, pit):
+            field = np.roll(centered, 32, axis=1)
+            self.assertIsNone(d.find_eye(field, .5))
+            self.assertEqual(measure_fields(field)["center_source"], "initial_guess")
+
+    def test_mg_limits_before_and_after_resampling(self):
+        valid = ellipse(5, 5, temp=-5., wall=-45., outer=47.5)
+        field = np.roll(valid, 32, axis=1)
+        self.assertEqual(d.eye(valid, .5)["widths_nmi"]["MG"], 42)
+        self.assertEqual(measure_fields(field, valid)["center_source"], "ir_eye")
+        for temp, outer in [(-5.1, 47.5), (-5., 47.)]:
+            with self.subTest(temp=temp, outer=outer):
+                weak = ellipse(5, 5, temp=temp, wall=-45., outer=outer)
+                self.assertEqual(d.eye(weak, .5)["E_level"], "MG")
+                self.assertIsNone(d.find_eye(np.roll(weak, 32, axis=1), .5))
+                self.assertEqual(measure_fields(field, weak)["center_source"], "initial_guess")
+        colder = ellipse(5, 5, temp=-5., wall=-55., outer=47.5)
+        result = d.eye(colder, .5)
+        self.assertEqual((result["E_level"], result["widths_nmi"]["MG"]), ("LG", 42))
+        self.assertEqual(measure_fields(field, colder)["center_source"], "ir_eye")
+
+    def test_thin_lg_filament_only_supports_ow_at_fixed_center(self):
+        square = np.maximum(abs(X), abs(Y))
+        centered = np.select([square < 6, square <= 6, R < 55], [12., -55., 0.], 20.)
+        field = np.roll(centered, 32, axis=1)
+        self.assertEqual(d.find_eye(field, .5, with_stage=True), ((160, 192), False))
+        self.assertEqual(d.eye(centered, .5, require_warm=True)["E_level"], "OW")
+        self.assertEqual(measure_fields(field, centered)["center_source"], "initial_guess")
+
+    def test_single_eye_candidate_formats(self):
+        point = (160, 192)
+        warm = ellipse(6, 6)
+        filled = ellipse(3, 3, temp=-46., wall=-72.)
+        for candidate, centered in [(point, warm), ((point,), warm), ((point, False), warm),
+                                    ((point, True), filled)]:
+            with self.subTest(candidate=candidate), patch.object(d, "find_eye", return_value=candidate):
+                report = measure_fields(np.roll(centered, 32, axis=1), centered)
+                self.assertEqual(report["center_source"], "ir_eye")
+
     def test_reject_thin_or_oversized_stadium(self):
         for field in (ellipse(30, 30, wall=-45), ellipse(43, 43),
                       ellipse(32, 20, wall=-45, outer=78),
@@ -101,11 +161,11 @@ class TestDT(unittest.TestCase):
         left, right = np.hypot(X+34, Y), np.hypot(X-34, Y)
         field[left < 33] = -60.
         field[left < 6] = 10.
-        field[right < 6] = 14.
+        field[right < 4] = 14.  # Leave 42 nmi of MG before the eastern edge.
         self.assertEqual(list(d.find_eye(field, .5, all_candidates=True)),
                          [(160, 92), (160, 228)])
         thin = ellipse(30, 30, wall=-45)
-        report = measure_fields(field, thin, ellipse(6, 6, temp=14, wall=-45))
+        report = measure_fields(field, thin, ellipse(4, 4, temp=14, wall=-45))
         self.assertEqual((report["center_source"], report["E_level"]), ("ir_eye", "MG"))
         self.assertGreater(report["center"][1], 140.)
         field[left < 40] = -72.

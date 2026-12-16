@@ -126,12 +126,24 @@ class Structure(unittest.TestCase):
             self.assertEqual((result["DT"], result["MET"], result["FT"]), (raw, met, ft))
             history.append(result)
 
+    def test_rebound_while_ft_still_lags(self):
+        history = [dict(row(frame(0, 2., -50)), FT=4.5)]
+        for raw, manual, trend, met in [(3.5, None, "S", 4.5), (4., None, "D", 5.5),
+                                        (3.5, "D", "D", 5.5)]:
+            with self.subTest(raw=raw, manual=manual):
+                data = dict(frame(24, raw, -50), trend=manual)
+                result = rules.analyze(history, data)
+                self.assertEqual((result["trend"], result["MET"]), (trend, met))
+                self.assertEqual(result["trend_source"], "manual" if manual else "auto")
+                self.assertEqual([t for t in result["triggers"] if t.startswith("自动趋势")],
+                                 [] if manual else ["自动趋势 " + trend])
+
     def test_weakening_needs_clear_objective_dt(self):
         history = [dict(row(frame(0, 2., -50)), FT=4.5)]
         data = frame(24, 3., -50)
         self.assertEqual(rules.analyze(history, data)["trend"], "W")
         for flags in (dict(ccc=True), dict(unclear_dt=True), dict(manual_dt=2.),
-                      dict(CF=None), dict(CF=3.5)):
+                      dict(CF=None), dict(CF=4.)):
             with self.subTest(flags=flags):
                 self.assertEqual(rules.analyze(history, dict(data, **flags))["trend"], "D")
         result = rules.analyze([dict(utc=at(0), FT=4.5)], data)

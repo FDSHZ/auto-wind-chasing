@@ -75,35 +75,43 @@ def components(mask):
 
 
 def find_eye(t, step, search=45, core=75, *, all_candidates=False, with_stage=False):
-    """Yield warm candidates first. Keep the stage for rechecking resampled fields."""
-    candidates = _eye_candidates(t, step, search, core, with_stage=with_stage)
+    """Return centers in search order. with_stage=True adds a cloud-filled flag."""
+    candidates = _eye_centers(t, step, search, core)
+    if not with_stage:
+        candidates = (center for center, stage in candidates)
+    elif with_stage != "detail":
+        candidates = ((center, stage == "filled") for center, stage in candidates)
     return candidates if all_candidates else next(candidates, None)
 
 
-def _cloud_eye(t, step, center=None):
-    result = eye(t, step, center)
-    if result and result["E"] >= 5.5 and result["EA"] is not None:
+def _valid_eye(t, step, stage, center=None):
+    if stage == "filled":
+        result = eye(t, step, center)
+        if result and result["E"] >= 5.5 and result["EA"] is not None:
+            return result
+        return None
+    result = eye(t, step, center, require_warm=True)
+    if not result:
+        return None
+    if stage == "lg" and result.get("E_level") != "OW":
+        return result
+    if (stage == "mg" and result["E_level"] not in ("OW", "DG")
+            and result["widths_nmi"].get("MG", 0) >= 42 and result["eye_c"] >= -5.):
         return result
 
 
-def _eye_candidates(t, step, search, core, *, with_stage=False):
-    for filled in (False, True):
-        for center in _eye_centers(t, step, search, core, filled):
-            yield (center, filled) if with_stage else center
-
-
-def _eye_centers(t, step, search, core, filled):
-    # Exhaust both warm thresholds at LG before trying an MG wall. A failed
-    # resampling can resume this iterator without retrying the same center.
-    yielded = set()
-    for cut in ((-63.5,) if filled else (-53.5, -41.5)):
-        for center in _wall_centers(t, step, search, core, filled, cut):
-            if center in yielded:
+def _eye_centers(t, step, search, core):
+    # Keep LG nomination cheap and avoid retrying its centers at MG.
+    lg_centers = set()
+    for stage, cut in (("lg", -53.5), ("mg", -41.5), ("filled", -63.5)):
+        for center in _wall_centers(t, step, search, core, stage == "filled", cut):
+            if stage == "lg":
+                lg_centers.add(center)
+            elif stage == "mg" and center in lg_centers:
                 continue
-            if cut == -41.5 and eye(t, step, center, require_warm=True) is None:
+            elif _valid_eye(t, step, stage, center) is None:
                 continue
-            yielded.add(center)
-            yield center
+            yield center, stage
 
 
 def _wall_centers(t, step, search, core, filled, cut):
@@ -183,9 +191,8 @@ def _wall_centers(t, step, search, core, filled, cut):
                 continue
             # Use the innermost closed boundary, even with multiple walls.
             _, _, inner = wall
-            if not filled and diameters(inner*(step/2))[0] > 80:
-                continue
-            if filled and _cloud_eye(t, step, center) is None:
+            # The MG outer slope may extend beyond the paired inner ring.
+            if not filled and cut <= -53.5 and diameters(inner*(step/2))[0] > 80:
                 continue
             yield center
 
@@ -882,15 +889,22 @@ def measure(args, parser, interactive=False):
         parser.error("--mw-fix 仅支持 B13")
 
     def try_eye(field, origin, search, circular=False):
-        points = find_eye(field, step, search, all_candidates=True, with_stage=True)
-        if isinstance(points, tuple):
-            points = ((points, False),)
-        for point, filled in points or ():
+        points = find_eye(field, step, search, all_candidates=True, with_stage="detail")
+        # Also accept a single center or a legacy (center, filled) result.
+        if isinstance(points, tuple) and points:
+            if np.isscalar(points[0]):
+                points = (points, False)
+            elif len(points) == 1:
+                points = (points[0], False)
+            points = (points,)
+        for point, stage in points or ():
+            if isinstance(stage, bool):
+                stage = "filled" if stage else "lg"
             dy, dx = (point-np.array(field.shape)//2)*step*hsd.NMI_KM
             if not circular or np.hypot(dx, dy) <= search*hsd.NMI_KM:
                 candidate = hsd.xy_to_latlon(dx, -dy, *origin)
                 check = hsd.sample(frames, *hsd.grid(candidate, radius, step))
-                result = _cloud_eye(check, step) if filled else eye(check, step, require_warm=True)
+                result = _valid_eye(check, step, stage)
                 if result is not None:
                     return result, candidate, check
         return None, origin, field

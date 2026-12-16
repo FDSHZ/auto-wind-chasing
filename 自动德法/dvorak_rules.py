@@ -344,10 +344,15 @@ def analyze(history, data):
     clear = dt is not None and not data.get("unclear_dt") and not ccc and not suspect
     # Rule 8 can leave FT far above a rebounding DT. Compare after BF:
     # even rapid W gives MET >= old FT - 1.5 >= DT, so BF still fits.
-    if (clear and old and data.get("trend") is None and trend != "W"
-            and data.get("manual_dt") is None and cf is not None and old["FT"] - dt >= 1.5):
-        trend, trend_source = "W", "auto"
-        rate, met = forecast(trend)
+    if (clear and old and data.get("trend") is None
+            and data.get("manual_dt") is None and cf is not None):
+        lag = old["FT"] - dt
+        if lag >= 1.5 and trend != "W":
+            trend, trend_source = "W", "auto"
+            rate, met = forecast(trend)
+        elif 1. <= lag < 1.5 and trend == "D":
+            trend, trend_source = "S", "auto"
+            rate, met = forecast(trend)
     if trend_source == "auto":
         triggers.append("自动趋势 " + trend)
     if prev and not old and age >= 24:
