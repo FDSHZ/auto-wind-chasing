@@ -1,4 +1,5 @@
-from contextlib import redirect_stderr, redirect_stdout
+from argparse import Namespace
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
@@ -78,7 +79,56 @@ class Archive(unittest.TestCase):
             self.assertIn("--live", self.menu("L"))
         self.save(dict(utc=at(-1.5), center=[15, 140]))
         self.assertIn("--live", self.menu())
+        self.assertIn("--auto-fix", self.menu())
         self.assertNotIn("--live", self.menu("R"))
+        self.assertNotIn("--auto-fix", self.menu("R"))
+
+    def test_archive_fix_options(self):
+        for option, outer, enabled in [("", [], False), ("--auto-fix", [], True),
+                                       ("", ["--auto-fix"], True), ("l --no-auto-fix", [], False)]:
+            with (patch("builtins.input", side_effect=["1", "X", option]),
+                  patch.object(dt, "measure", side_effect=RuntimeError("stop")) as measure,
+                  self.assertRaisesRegex(RuntimeError, "stop")):
+                self.cli("--interactive", "1", *outer)
+            self.assertEqual(measure.call_args.args[0].auto_fix, enabled)
+
+    def guesses(self, storm, official=True, start=-18):
+        args = Namespace(storm=storm, official=official, band=13, cache=None, history_file=None,
+                         trend=None, ci_rule=None, dry_run=True)
+        rows = [dict(utc=at(start), center=[10, 130])]
+        def frame(options, parser):
+            return dict(utc=options.utc, center=options.center, pattern="curved", CF=3.), None
+
+        out = StringIO()
+        with (patch.object(rules, "load_history", return_value=(None, rows)),
+              patch.object(dt, "measure", side_effect=frame), redirect_stderr(out), redirect_stdout(out)):
+            fills, _ = dt.catchup(args, None, dict(utc=at(0), center=[16, 142]))
+        self.assertEqual(out.getvalue(), "")
+        return [fill["center"] for fill in fills]
+
+    def test_official_points(self):
+        points = [dict(utc=at(-12.25), lat=11, lon=131), dict(utc=at(-12), lat=12, lon=132),
+                  dict(utc=at(-5.5), lat=13, lon=133)]
+        for token in ("2630", "202629W", "SH072027"):
+            with patch.object(dt.hsd, "replay_track", return_value=dict(points=points)) as fetch:
+                self.assertEqual(self.guesses(token + "-Test"), [[12, 132], [13, 133]])
+                fetch.assert_called_once_with(token)
+
+    def test_track_fallback(self):
+        expected = [dt.interpolate_center([10, 130], [16, 142], f) for f in (1/3, 2/3)]
+        with patch.object(dt.hsd, "replay_track") as fetch:
+            fetch.side_effect = [OSError(), dt.HTTPException(), ValueError(),
+                                 dict(points=[dict(utc=at(-5.4), lat=11, lon=132)])]
+            for _ in range(4):
+                self.assertEqual(self.guesses("2630-Test"), expected)
+            self.assertEqual(fetch.call_count, 4)
+        with patch.object(dt.hsd, "replay_track") as fetch, chdir(self.root):
+            self.assertEqual(self.guesses("2630-Test", official=False), expected)
+            self.assertEqual(self.guesses("2630-Test", start=-6), [])
+            self.assertEqual(self.guesses("JMA-TD01"), expected)
+            (self.root / "2630").touch()
+            self.assertEqual(self.guesses("2630-Test"), expected)
+            fetch.assert_not_called()
 
     def test_official_fallback_and_catchup(self):
         self.save(dict(utc=at(-12), center=[14, 140], FT=3., CI=3., trend="S"))

@@ -1812,6 +1812,21 @@ def missing_slots(rows, start, now):
         slot += 6 * rules.HOUR
 
 
+def official_centers(storm):
+    token = storm.partition("-")[0]
+    if not re.fullmatch(r"T?(?:\d{4}|\d{6})|(?:WP|SH|IO|CP|EP)\d{6}|"
+                        r"(?:\d{2}){1,3}(?:[WSPABCE]|WP|SH|IO|CP|EP)", token, re.I):
+        return {}
+    try:
+        # replay_track 优先读取同名文件，自动回补只接受在线编号。
+        if Path(token).is_file():
+            return {}
+        return {rules.instant(p["utc"]): [p["lat"], p["lon"]]
+                for p in hsd.replay_track(token)["points"]}
+    except (OSError, HTTPException, ValueError, KeyError):
+        return {}
+
+
 def catchup(args, parser, current):
     now = rules.instant(current["utc"])
     _, rows = rules.load_history(args.storm, args.history_file)
@@ -1820,8 +1835,14 @@ def catchup(args, parser, current):
     if not anchor:
         return fills, images
     start = rules.instant(anchor["utc"])
-    for slot in missing_slots(rows, start, now):
-        guess = interpolate_center(anchor["center"], current["center"], (slot-start)/(now-start))
+    slots = list(missing_slots(rows, start, now))
+    centers = official_centers(args.storm) if slots and getattr(args, "official", False) else {}
+    for slot in slots:
+        nearest = min(centers, key=lambda time: abs(time-slot), default=None)
+        if nearest is not None and abs(nearest-slot) <= 0.5 * rules.HOUR:
+            guess = centers[nearest]
+        else:
+            guess = interpolate_center(anchor["center"], current["center"], (slot-start)/(now-start))
         options = argparse.Namespace(center=guess, storm=args.storm, band=args.band,
                                      cache=args.cache, local=None, output=None,
                                      pattern="auto", no_auto_eye=False, search=45, auto_fix=False,
@@ -2095,6 +2116,9 @@ def active_options(fix, storm):
     return ["--utc", utc, *options]
 
 
+FIX_FLAGS = ("--auto-fix", "--no-auto-fix", "--ascat-fix", "--mw-fix", "--vis-fix")
+
+
 def interactive_args(entry, tracks=None):
     if entry == "4":
         return ["--rename", input("旧风暴 ID：").strip(), input("新风暴 ID：").strip()]
@@ -2111,10 +2135,8 @@ def interactive_args(entry, tracks=None):
         else:
             print("默认范围内无有效帧，可指定 --start 或 --end")
         storm = input(f"风暴 ID（回车使用 {track['storm']}）：").strip() or track["storm"]
-        print("最佳路径复盘加 --no-auto-fix 可省去极轨与三帧可见光下载，仅下载 B13，保留红外搜眼，速度最快。")
-        options = shlex.split(input("规则/复盘参数（回车每 6 小时自动定心，可加 --step、--start、--end、--no-auto-fix）："))
-        if not any(f in options for f in ("--no-auto-fix", "--ascat-fix", "--mw-fix", "--vis-fix")):
-            options.append("--auto-fix")
+        print("默认按官方路径或所选文件定位并搜红外眼，需极轨或导风重定心可加 --auto-fix。")
+        options = shlex.split(input("规则/复盘参数（默认每 6 小时，可加 --step、--start、--end）："))
         return ["--replay", value, "--storm", storm, *options]
     utc = "latest"
     args = []
@@ -2159,7 +2181,7 @@ def interactive_args(entry, tracks=None):
             if anchor and now - rules.instant(anchor["utc"]) > 7.5 * rules.HOUR:
                 prompt = "检测到距上次定位已超 6h，可选规则参数（加 --catchup 自动补齐中间整点，如 --catchup --trend D）："
         args.extend(shlex.split(input(prompt[:-1] + "，趋势和 CCC 自动判断，可用 --trend、--ccc 或 --no-ccc 覆写，默认自动定心，可加 --no-auto-fix 或指定 --ascat-fix、--mw-fix、--vis-fix：")))
-    if not any(flag in args for flag in ("--no-auto-fix", "--ascat-fix", "--mw-fix", "--vis-fix")):
+    if (entry != "1" or "--live" in args) and not any(flag in args for flag in FIX_FLAGS):
         args.append("--auto-fix")
     return args
 
@@ -2283,6 +2305,8 @@ def main():
             options.append("--no-catchup")
         if args.no_auto_fix:
             options.append("--no-auto-fix")
+        elif args.auto_fix and not any(flag in options for flag in FIX_FLAGS):
+            options.append("--auto-fix")
         elif args.ascat_fix or args.mw_fix or args.vis_fix:
             options = [option for option in options if option != "--auto-fix"]
             options.extend(flag for flag in ("--ascat-fix", "--mw-fix", "--vis-fix")

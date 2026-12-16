@@ -143,11 +143,15 @@ class Cascade(unittest.TestCase):
     def test_interactive_defaults(self):
         live = dict(status="ok", storms=[dict(source="JMA", id="01", name="A",
                                               utc=self.args.utc, center=self.args.center)])
-        for entry, answers in [("1", ["1", "", ""]), ("2", [self.args.utc+" 15 140", ""]),
+        for entry, answers in [("1", ["1", "", "l"]), ("2", [self.args.utc+" 15 140", ""]),
                                ("file.DAT", ["15 140", "A", ""])]:
             with patch.object(dt.hsd, "active_storms", return_value=live), redirect_stdout(StringIO()), patch(
                     "builtins.input", side_effect=answers):
                 self.assertIn("--auto-fix", dt.interactive_args(entry))
+        with (patch.object(dt.hsd, "active_storms", return_value=live), redirect_stdout(StringIO()),
+              patch.object(dt.rules, "load_history", return_value=(None, [])),
+              patch("builtins.input", side_effect=["1", "", ""])):
+            self.assertNotIn("--auto-fix", dt.interactive_args("1"))
         with patch("builtins.input", side_effect=[self.args.utc+" 15 140", ""]):
             self.cli("--interactive", "file.DAT", "--no-auto-fix")
         self.assertEqual(self.order(), [])

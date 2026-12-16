@@ -262,7 +262,18 @@ class Replay(unittest.TestCase):
         self.assertFalse(self.measure.call_args.args[0].auto_fix)
         self.assertEqual(result["processed_frames"], 2)
         with patch("builtins.input", side_effect=["2630", "", ""]), redirect_stdout(StringIO()):
-            self.assertIn("--auto-fix", dt.interactive_args("3"))
+            self.assertNotIn("--auto-fix", dt.interactive_args("3"))
+
+    def test_fix_overrides(self):
+        data = track(point(0))
+        self.execute(data, "--replay", "2630", "--dry-run")
+        self.assertFalse(self.measure.call_args.args[0].auto_fix)
+        for option, enabled in [("", True), ("--no-auto-fix", False), ("--mw-fix", False)]:
+            with patch("builtins.input", side_effect=["2630", "", "--dry-run " + option]):
+                self.execute(data, "--interactive", "3", "--auto-fix")
+            args = self.measure.call_args.args[0]
+            self.assertEqual(args.auto_fix, enabled)
+            self.assertEqual(args.mw_fix, option == "--mw-fix")
 
     def test_invalid(self):
         for flags in (["--local", "test.dat"], ["--catchup"], ["--step", "nan"],
