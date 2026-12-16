@@ -74,24 +74,41 @@ def components(mask):
     return groups.values()
 
 
-def find_eye(t, step, search=45, core=75, *, all_candidates=False):
-    candidates = _eye_candidates(t, step, search, core)
+def find_eye(t, step, search=45, core=75, *, all_candidates=False, with_stage=False):
+    """Yield warm candidates first. Keep the stage for rechecking resampled fields."""
+    candidates = _eye_candidates(t, step, search, core, with_stage=with_stage)
     return candidates if all_candidates else next(candidates, None)
 
 
-def _eye_candidates(t, step, search, core):
+def _cloud_eye(t, step, center=None):
+    result = eye(t, step, center)
+    if result and result["E"] >= 5.5 and result["EA"] is not None:
+        return result
+
+
+def _eye_candidates(t, step, search, core, *, with_stage=False):
+    for filled in (False, True):
+        for center in _eye_centers(t, step, search, core, filled):
+            yield (center, filled) if with_stage else center
+
+
+def _eye_centers(t, step, search, core, filled):
     mid = np.array(t.shape)//2
     half = min(int((search+42)/step), min(mid))
     y, x = mid-half
     window = t[y:y+2*half+1, x:x+2*half+1]
     enclosed = None
-    cut = -53.5
+    cut = -63.5 if filled else -53.5
+    if filled and not (window < cut).any():
+        return
     checked = set()
     ray_offsets = None
     # Reject components open to the search perimeter, including warm ocean.
     # Group OW and WMG together so isolated hot pixels do not shift the eye.
-    for threshold in (-30.5, 9):
-        warm = np.isfinite(window) & (window >= threshold)
+    thresholds = (-41.5, -53.5, -63.5) if filled else (-30.5, 9)
+    finite = np.isfinite(window)
+    for threshold in thresholds:
+        warm = finite & (window >= threshold)
         if not warm.any() or warm.all():
             continue
         regions = [runs for runs in components(warm)
@@ -99,15 +116,18 @@ def _eye_candidates(t, step, search, core):
         if not regions:
             continue
         # A closed wall must separate its warm interior from the exterior.
-        # Test on the full field since the eyewall can lie beyond the search box.
+        # Warm walls may extend beyond the search box. A cloud-filled cavity
+        # must be isolated even at the B cut within the expanded window.
         if enclosed is None:
-            enclosed = np.zeros_like(t, dtype=bool)
-            for region in components(~(t < cut)):
-                if any(row in (0, len(t)-1) or a == 0 or b == t.shape[1] for row, a, b in region):
+            field = window if filled else t
+            enclosed = np.zeros_like(field, dtype=bool)
+            for region in components(~(field < cut)):
+                if any(row in (0, len(field)-1) or a == 0 or b == field.shape[1] for row, a, b in region):
                     continue
                 for row, a, b in region:
                     enclosed[row, a:b] = True
-            enclosed = enclosed[y:y+len(window), x:x+window.shape[1]]
+            if not filled:
+                enclosed = enclosed[y:y+len(window), x:x+window.shape[1]]
         candidates = []
         for runs in regions:
             if not enclosed[runs[0][0], runs[0][1]]:
@@ -127,7 +147,9 @@ def _eye_candidates(t, step, search, core):
             center = (y+top+dy.mean(), x+left+dx.mean())
             peak = max(window[row, a:b].max() for row, a, b in runs)
             candidates.append((peak, len(dy), center))
-        for _, _, center in sorted(candidates, reverse=True):
+        for peak, _, center in sorted(candidates, reverse=True):
+            if filled and peak >= -30.5:
+                continue
             if center in checked or np.max(np.abs(center-mid)) > search/step:
                 continue
             checked.add(center)
@@ -143,8 +165,11 @@ def _eye_candidates(t, step, search, core):
                 cold = polar < cut
             if not (cold[:-1] & cold[1:]).any(axis=1).all():
                 continue
-            if closed_run(cold) is not None:
-                yield center
+            if closed_run(cold) is None:
+                continue
+            if filled and _cloud_eye(t, step, center) is None:
+                continue
+            yield center
 
 
 def closed_run(mask, floor=None, *, with_inner=False):
@@ -345,8 +370,8 @@ def eye(t, step, center=None, *, require_warm=False):
             outside = np.arange(polar.shape[1])*dr >= inner[:, None]
             breaks = outside & ~(polar <= -53.5)
             edge = np.where(breaks.any(axis=1), breaks.argmax(axis=1), polar.shape[1])*dr
-            near, far = np.percentile(edge, [10, 90])
-            if minor < 8 or (edge-inner).min() < 15 or near < .5*far:
+            near, far = np.percentile(np.minimum(edge, 75), [10, 90])
+            if (number < 5.5 and minor < 8) or (edge-inner).min() < 15 or near < .5*far:
                 continue
         narrow = minor/major < 2/3
         adjusted = min(0, raw) if major > 45 or narrow else raw
@@ -805,15 +830,15 @@ def measure(args, parser, interactive=False):
         parser.error("--mw-fix 仅支持 B13")
 
     def try_eye(field, origin, search, circular=False):
-        points = find_eye(field, step, search, all_candidates=True)
+        points = find_eye(field, step, search, all_candidates=True, with_stage=True)
         if isinstance(points, tuple):
-            points = (points,)
-        for point in points or ():
+            points = ((points, False),)
+        for point, filled in points or ():
             dy, dx = (point-np.array(field.shape)//2)*step*hsd.NMI_KM
             if not circular or np.hypot(dx, dy) <= search*hsd.NMI_KM:
                 candidate = hsd.xy_to_latlon(dx, -dy, *origin)
                 check = hsd.sample(frames, *hsd.grid(candidate, radius, step))
-                result = eye(check, step, require_warm=True)
+                result = _cloud_eye(check, step) if filled else eye(check, step, require_warm=True)
                 if result is not None:
                     return result, candidate, check
         return None, origin, field
@@ -916,7 +941,7 @@ def measure(args, parser, interactive=False):
         skipped = "microwave_fix" if key == "mw_fix" else key
 
     if report is None and check_eye:
-        # Only a fixed center may use a cloud-filled eye.
+        # Only a fixed center may use a cloud-filled eye below E 5.5.
         report = eye(t, step)
     if diagnostics and source == "initial_guess":
         print("辅助定心未采用，保留初猜中心，详见 JSON 中的 reason", file=sys.stderr)

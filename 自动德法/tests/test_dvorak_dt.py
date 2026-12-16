@@ -19,6 +19,16 @@ def ellipse(a, b, temp=15, wall=-66, outer=64):
     return np.where((X/a)**2+(Y/b)**2 < 1, temp, np.where(R < outer, wall, 25))
 
 
+def measure_fields(*fields, **options):
+    args = argparse.Namespace(center=[15., 140.], local=["B13"], utc="latest",
+                              pattern="auto", no_auto_eye=False, search=45,
+                              storm=None, output=None, no_bf=True, **options)
+    with (patch.object(hsd, "read_hsd", return_value=({"band_num": 13}, None)),
+          patch.object(hsd, "grid", return_value=(None, None)),
+          patch.object(hsd, "sample", side_effect=fields)):
+        return d.measure(args, argparse.ArgumentParser())[0]
+
+
 class TestDT(unittest.TestCase):
     def test_bd(self):
         t = [-81, -80.5, -75.5, -69.5, -63.5, -53.5, -41.5, -30.5, 8.99, 9, 30, 35]
@@ -206,12 +216,82 @@ class TestDT(unittest.TestCase):
                 self.assertEqual((result["ring"], result["EA"]), ("W", 1))
                 self.assertAlmostEqual(result["major_nmi"], 20, delta=1)
 
+    def test_offset_cloud_filled_pinhole(self):
+        for peak, level, wall, number, ea in [(-46., "MG", -72., 6., 0.),
+                                              (-58., "LG", -78., 6.5, 0.),
+                                              (-38., "DG", -66., 5.5, 0.),
+                                              (-58., "LG", -66., 5.5, -.5)]:
+            with self.subTest(peak=peak, wall=wall):
+                centered = ellipse(3, 3, temp=peak, wall=wall, outer=45)
+                field = np.roll(centered, 16, axis=1)
+                self.assertIsNone(d.find_eye(field, .5, search=7))
+                self.assertEqual(d.find_eye(field, .5), (160, 176))
+                report = measure_fields(field, centered)
+                self.assertEqual((report["center_source"], report["pattern"]), ("ir_eye", "eye"))
+                np.testing.assert_allclose(report["center"], hsd.xy_to_latlon(8*hsd.NMI_KM, 0, 15, 140))
+                self.assertAlmostEqual(report["minor_nmi"], 6, delta=1)
+                self.assertGreaterEqual(report["widths_nmi"][report["E_level"]], 30)
+                self.assertEqual((report["eye_level"], report["E"], report["EA"], report["CF"]),
+                                 (level, number, ea, number+ea))
+
+    def test_warm_eye_precedes_cloud_filled_eye(self):
+        field = np.full_like(R, -72.)
+        field[np.hypot(X-22, Y) < 3] = -46.
+        field[np.hypot(X+22, Y) < 5] = 12.
+        np.testing.assert_allclose(d.find_eye(field, .5), (160, 116))
+        report = measure_fields(field, np.roll(field, 44, axis=1))
+        self.assertEqual(report["eye_level"], "WMG")
+        self.assertLess(report["center"][1], 140.)
+
+        # A single hot pixel fails the warm recheck. Continue to the MG eye.
+        field[np.hypot(X+22, Y) < 5] = -72.
+        field[160, 116] = 12.
+        self.assertEqual(list(d.find_eye(field, .5, all_candidates=True)), [(160, 116), (160, 204)])
+        report = measure_fields(field, np.roll(field, 44, axis=1), np.roll(field, -44, axis=1))
+        self.assertEqual((report["center_source"], report["eye_level"]), ("ir_eye", "MG"))
+        self.assertGreater(report["center"][1], 140.)
+
+    def test_cloud_filled_eye_must_still_be_strong_after_resampling(self):
+        initial = np.roll(ellipse(6, 6, temp=-46., wall=-72., outer=45), 16, axis=1)
+        weak = ellipse(6, 6, temp=-46., wall=-72., outer=32)
+        self.assertEqual(d.find_eye(initial, .5), (160, 176))
+        self.assertEqual(d.eye(weak, .5)["E"], 5.)
+        report = measure_fields(initial, weak)
+        self.assertEqual(report["center_source"], "initial_guess")
+        self.assertNotEqual(report["pattern"], "eye")
+
+    def test_cloud_filled_eye_after_auxiliary_fix(self):
+        centered = ellipse(3, 3, temp=-58, wall=-78, outer=45)
+        target = [15., 141.]
+        with patch.object(d.center_fix, "microwave_fix", return_value=dict(used=True, advected_center=target)):
+            report = measure_fields(np.full_like(R, 18.), np.roll(centered, 16, axis=1),
+                                    centered, mw_fix=True)
+            outside = np.roll(centered, (24, 24), axis=(0, 1))
+            rejected = measure_fields(np.full_like(R, 18.), outside, mw_fix=True)
+        self.assertEqual((report["center_source"], report["pattern"], report["CF"]),
+                         ("mw_archer", "eye", 6.5))
+        np.testing.assert_allclose(report["center"], hsd.xy_to_latlon(8*hsd.NMI_KM, 0, *target))
+        self.assertEqual(rejected["center"], target)
+        self.assertNotEqual(rejected["pattern"], "eye")
+
+    def test_open_spiral_in_cold_wall(self):
+        radius = np.hypot(X-8, Y)
+        angle = np.arctan2(Y, X-8)
+        field = np.select([radius < 3, radius < 50], [-46., -78.], 18.)
+        channel = (radius >= 2) & (radius < 51) & (abs(angle-radius/20) < .15)
+        field[channel] = -58.
+        self.assertIsNone(d.find_eye(field, .5))
+        report = measure_fields(field)
+        self.assertEqual(report["center_source"], "initial_guess")
+        self.assertNotEqual(report["pattern"], "eye")
+
     def test_cold_pit_near_open_ocean(self):
         for offset, half_width in ((0, 20), (12, 24)):
             band = np.where(abs(X-offset) < half_width, -67., 18.)
             band[np.hypot(X-offset, Y) < 7] = -46.7
             self.assertIsNone(d.find_eye(band, .5))
             self.assertIsNone(d.eye(band, .5, (160, 160+2*offset)))
+            self.assertNotEqual(measure_fields(band)["pattern"], "eye")
         self.assertIsNone(d.eye(ellipse(2, 1.5, temp=-46.7), .5))
         filled = ellipse(15, 15, temp=-60, wall=-67, outer=34)
         self.assertIsNone(d.find_eye(filled, .5))
@@ -222,3 +302,32 @@ class TestDT(unittest.TestCase):
         result = d.eye(t, .5)
         self.assertEqual(result["E_level"], "DG")
         self.assertLess(result["widths_nmi"]["LG"], 20)
+
+    def test_weak_cloud_filled_eye_only_at_fixed_center(self):
+        for peak, outer, number in [(-60., 34, 4.5), (-46., 42, 5.)]:
+            filled = ellipse(15, 15, temp=peak, wall=-67, outer=outer)
+            fixed = measure_fields(filled)
+            self.assertEqual((fixed["center_source"], fixed["E"]), ("initial_guess", number))
+            field = np.roll(filled, 40, axis=1)
+            self.assertIsNone(d.find_eye(field, .5))
+            self.assertNotEqual(measure_fields(field)["pattern"], "eye")
+        self.assertIsNone(d.eye(ellipse(3, 3, temp=-46., wall=-67, outer=30), .5))
+
+    def test_asymmetric_cold_cap_rejects_pinhole(self):
+        field = ellipse(3, 3, temp=-46., wall=-72., outer=np.where(X > 0, 36, 78))
+        self.assertIsNone(d.eye(field, .5))
+        self.assertIsNone(d.find_eye(field, .5))
+
+    def test_one_sided_outflow_anvil_keeps_pinhole(self):
+        xs = np.arange(-150, 150.5, .5)
+        gx, gy = np.meshgrid(xs, xs)
+        radius = np.hypot(gx, gy)
+        for peak in (-46., -58.):
+            with self.subTest(peak=peak):
+                cold = (gx <= 0) | (radius < 58)
+                centered = np.select([radius < 3, cold], [peak, -78.], 18.)
+                field = np.roll(centered, 14, axis=1)
+                self.assertEqual(d.find_eye(field, .5), (300, 314))
+                report = measure_fields(field, centered)
+                self.assertEqual((report["center_source"], report["pattern"], report["CF"]),
+                                 ("ir_eye", "eye", 6.5))
