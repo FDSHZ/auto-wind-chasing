@@ -373,6 +373,10 @@ def analyze(history, data):
         elif not prev:
             ft = min(ft, 1.5)
             triggers.append("首评 FT ≤ 1.5")
+            if current and current.get("raw_dt") is not None and current["raw_dt"] > ft:
+                # Keep measured CF/DT for display, but align trend baseline with the capped FT.
+                current = dict(current, raw_dt=ft)
+                data = dict(data, structure=current)
         else:
             limits = []
             windows = {6: 1., 12: 1.5, 18: 2., 24: 2.5}

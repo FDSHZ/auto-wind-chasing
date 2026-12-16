@@ -126,6 +126,35 @@ class Structure(unittest.TestCase):
         self.assertIsNone(fills[0]["trend"])
         self.assertEqual(rules.analyze([anchor], fills[0])["trend"], "D")
 
+    def test_first_assessment_cap_aligns_trend_baseline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            first = frame(0, 3.0, -77, mg_frac=.67, dg_frac=.78, symmetry=.55)
+            first["auto_patterns"] = dict(fallback=dict(pattern="shear", CF=3.0))
+            r0 = rules.record("S1", first, directory=directory)
+            self.assertEqual((r0["CF"], r0["DT"], r0["FT"]), (3.0, 3.0, 1.5))
+            self.assertEqual(r0["inputs"]["structure"]["raw_dt"], 1.5)
+
+            r6 = rules.record("S1", frame(6, 2.0, -68, mg_frac=.42, dg_frac=.58, symmetry=.55), directory=directory)
+            self.assertNotEqual(r6["trend"], "W")
+            self.assertEqual(r6["FT"], 2.0)
+
+            rules.record("S1", frame(12, 2.5, -69, mg_frac=.45, dg_frac=.60, symmetry=.60), directory=directory)
+            rules.record("S1", frame(18, 2.5, -70, mg_frac=.40, dg_frac=.56, symmetry=.60), directory=directory)
+            r24 = rules.record("S1", frame(24, 3.0, -68, mg_frac=.30, dg_frac=.48, symmetry=.62), directory=directory)
+            self.assertNotEqual(r24["trend"], "W")
+            self.assertEqual(r24["FT"], 3.0)
+
+            # Replaying the storm archive from frame 0 is idempotent.
+            replay_r0 = rules.record("S1", first, directory=directory)
+            self.assertEqual((replay_r0["FT"], replay_r0["inputs"]["structure"]["raw_dt"]), (1.5, 1.5))
+            _, rows = rules.load_history("S1", directory=directory)
+            self.assertEqual([r["FT"] for r in rows], [1.5, 2.0, 2.5, 2.5, 3.0])
+
+            # Genuine convective collapse at +24h still triggers weakening trend W.
+            collapsed = rules.analyze(rows[:4], frame(24, 1.0, -35, mg_frac=.02, dg_frac=.08, symmetry=.10))
+            self.assertEqual((collapsed["trend"], collapsed["trend_source"]), ("W", "auto"))
+
 
 class CloudCover(unittest.TestCase):
     def setUp(self):
