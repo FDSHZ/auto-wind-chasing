@@ -11,6 +11,7 @@ BASE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BASE))
 import ascat_nrt as ascat
 import dvorak_dt as dt
+import center_fix
 import dvorak_rules as rules
 import hsd_inputs as hsd
 
@@ -69,9 +70,9 @@ class CachedBenchmark(unittest.TestCase):
 
     def setUp(self):
         self._read_hsd = hsd.read_hsd
-        self._vis_fix = dt.vis_fix
+        self._vis_fix = center_fix.vis_fix
         for target in ("socket.socket.connect", "urllib.request.urlopen", "hsd_inputs.fetch",
-                       "ascat_nrt.request", "dvorak_dt.microwave_fix", "dvorak_dt.vis_fix"):
+                       "ascat_nrt.request", "center_fix.microwave_fix", "center_fix.vis_fix"):
             self.enterContext(patch(target, side_effect=AssertionError(target)))
         self.enterContext(patch.object(hsd, "read_hsd",
                                        lambda path: self.frames[path].result() if path in self.frames else self._read_hsd(path)))
@@ -84,7 +85,7 @@ class CachedBenchmark(unittest.TestCase):
                                   pattern=pattern, no_auto_eye=False, search=45, output=None,
                                   storm="T2421" if tracking else None, seed=seed, no_panel=True,
                                   ascat_fix=tracking, ascat_hours=5., vis_fix=vis_fix)
-        with patch.object(dt, "fix_history", return_value=history):
+        with patch.object(center_fix, "fix_history", return_value=history):
             return dt.measure(args, argparse.ArgumentParser())[0]
 
     def test_surigae(self):
@@ -105,7 +106,7 @@ class CachedBenchmark(unittest.TestCase):
         self.assertIsNotNone(curved["CF"])
 
     def test_vis_cloud_motion_day_and_night(self):
-        with (patch.object(dt, "vis_fix", self._vis_fix),
+        with (patch.object(center_fix, "vis_fix", self._vis_fix),
               patch.object(hsd, "fetch", lambda url, cache, **_: required(Path(cache) / Path(url).name))):
             for utc, center, mode, _ in VIS_CASES:
                 with self.subTest(mode=mode):

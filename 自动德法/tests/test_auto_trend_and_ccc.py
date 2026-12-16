@@ -12,6 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dvorak_dt as dt
+import dvorak_plot as plot
 import dvorak_rules as rules
 
 
@@ -156,7 +157,7 @@ class CloudCover(unittest.TestCase):
             path.write_text(json.dumps([self.eye]), encoding="utf-8")
             argv = ["dt", "--storm", "X", "--center", "15", "120", "--history-file",
                     str(path), "--no-ccc", "--trend", "D"]
-            with (patch.object(sys, "argv", argv), patch.object(dt, "render"),
+            with (patch.object(sys, "argv", argv), patch.object(plot, "render"),
                   patch.object(dt, "measure", return_value=(self.disk, None)),
                   patch.object(sys, "stdout", StringIO()) as stdout):
                 dt.main()

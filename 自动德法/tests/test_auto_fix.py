@@ -11,6 +11,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dvorak_dt as dt
+import ascat_nrt
+import center_fix
+import dvorak_plot as plot
+import dvorak_rules as rules
+import hsd_inputs as hsd
 
 
 class Cascade(unittest.TestCase):
@@ -20,17 +25,17 @@ class Cascade(unittest.TestCase):
                                        history_file=None, output=None, auto_fix=True, cache=None)
         self.meta = dict(band_num=13, segment_num=4)
         self.err = self.enterContext(redirect_stderr(StringIO()))
-        self.enterContext(patch.object(dt.hsd, "read_hsd", return_value=(self.meta, None)))
-        self.enterContext(patch.object(dt.hsd, "required_segments", return_value=[4]))
-        self.enterContext(patch.object(dt.hsd, "sample", return_value=np.full((61, 61), -65.)))
-        self.enterContext(patch.object(dt, "grid", return_value=(None, None)))
+        self.enterContext(patch.object(hsd, "read_hsd", return_value=(self.meta, None)))
+        self.enterContext(patch.object(hsd, "required_segments", return_value=[4]))
+        self.enterContext(patch.object(hsd, "sample", return_value=np.full((61, 61), -65.)))
+        self.enterContext(patch.object(hsd, "grid", return_value=(None, None)))
         self.find = self.enterContext(patch.object(dt, "find_eye", return_value=None))
         self.enterContext(patch.object(dt, "eye", return_value=dict(pattern="eye", CF=5.)))
         self.rows = []
-        self.enterContext(patch.object(dt.rules, "load_history", return_value=(None, self.rows)))
+        self.enterContext(patch.object(rules, "load_history", return_value=(None, self.rows)))
         self.calls = Mock()
         for name in ("ascat_fix", "microwave_fix", "vis_fix"):
-            sensor = self.enterContext(patch.object(dt, name, return_value=dict(used=False, reason="miss")))
+            sensor = self.enterContext(patch.object(center_fix, name, return_value=dict(used=False, reason="miss")))
             self.calls.attach_mock(sensor, name)
 
     def measure(self):
@@ -94,8 +99,8 @@ class Cascade(unittest.TestCase):
     def test_failed_supplement_continues(self):
         self.calls.ascat_fix.return_value = dict(used=True, advected_center=[15, 141])
         self.calls.microwave_fix.return_value = dict(used=True, advected_center=[15, 142])
-        with patch.object(dt.hsd, "required_segments", side_effect=[[3, 4], [4]]), patch.object(
-                dt.hsd, "fetch", side_effect=TimeoutError()):
+        with patch.object(hsd, "required_segments", side_effect=[[3, 4], [4]]), patch.object(
+                hsd, "fetch", side_effect=TimeoutError()):
             report = self.measure()
         self.assertEqual(report["ascat_fix"]["reason"], "infrared_unavailable")
         self.assertEqual(report["center_source"], "mw_archer")
@@ -112,16 +117,16 @@ class Cascade(unittest.TestCase):
         self.calls.ascat_fix.return_value = dict(used=True, advected_center=[15, 141])
 
         def download(utc, *args):
-            return dt.rules.instant(utc), ["B13"]
+            return rules.instant(utc), ["B13"]
 
-        with patch.object(dt.hsd, "download", side_effect=download):
+        with patch.object(hsd, "download", side_effect=download):
             current = self.measure()
             fills, _ = dt.catchup(self.args, argparse.ArgumentParser(), current)
         self.assertEqual(self.order(), ["ascat_fix"])
         self.assertEqual([f["center_source"] for f in fills], ["initial_guess"] * 2)
 
     def cli(self, *flags):
-        with patch.object(sys, "argv", ["dt", *flags]), patch.object(dt, "render"), redirect_stdout(StringIO()) as out:
+        with patch.object(sys, "argv", ["dt", *flags]), patch.object(plot, "render"), redirect_stdout(StringIO()) as out:
             dt.main()
             return json.loads(out.getvalue())
 
@@ -145,11 +150,11 @@ class Cascade(unittest.TestCase):
                                               utc=self.args.utc, center=self.args.center)])
         for entry, answers in [("1", ["1", "", "l"]), ("2", [self.args.utc+" 15 140", ""]),
                                ("file.DAT", ["15 140", "A", ""])]:
-            with patch.object(dt.hsd, "active_storms", return_value=live), redirect_stdout(StringIO()), patch(
+            with patch.object(hsd, "active_storms", return_value=live), redirect_stdout(StringIO()), patch(
                     "builtins.input", side_effect=answers):
                 self.assertIn("--auto-fix", dt.interactive_args(entry))
-        with (patch.object(dt.hsd, "active_storms", return_value=live), redirect_stdout(StringIO()),
-              patch.object(dt.rules, "load_history", return_value=(None, [])),
+        with (patch.object(hsd, "active_storms", return_value=live), redirect_stdout(StringIO()),
+              patch.object(rules, "load_history", return_value=(None, [])),
               patch("builtins.input", side_effect=["1", "", ""])):
             self.assertNotIn("--auto-fix", dt.interactive_args("1"))
         with patch("builtins.input", side_effect=[self.args.utc+" 15 140", ""]):
@@ -161,27 +166,27 @@ class Physics(unittest.TestCase):
     def test_twilight_normalization(self):
         args = argparse.Namespace(center=[15, 140], cache=None)
         field = np.ones((7, 7))
-        with patch.object(dt, "grid", return_value=(field, field)), patch.object(
-                dt.hsd, "required_segments", return_value=[4]), patch.object(
-                dt.hsd, "fetch_many", side_effect=lambda urls, *a, **kw: urls), patch.object(
-                dt.hsd, "read_hsd"), patch.object(dt.hsd, "sample", return_value=field), patch.object(
-                dt, "solar_zenith", side_effect=[84, 80, 77]) as sun:
-            images = dt.cloud_frames(args, "2024-09-06T00:00Z", [], True)
-        self.assertEqual([dt.rules.instant(c.args[0]).minute for c in sun.call_args_list], [40, 50, 0])
+        with patch.object(hsd, "grid", return_value=(field, field)), patch.object(
+                hsd, "required_segments", return_value=[4]), patch.object(
+                hsd, "fetch_many", side_effect=lambda urls, *a, **kw: urls), patch.object(
+                hsd, "read_hsd"), patch.object(hsd, "sample", return_value=field), patch.object(
+                center_fix, "solar_zenith", side_effect=[84, 80, 77]) as sun:
+            images = center_fix.cloud_frames(args, "2024-09-06T00:00Z", [], True)
+        self.assertEqual([rules.instant(c.args[0]).minute for c in sun.call_args_list], [40, 50, 0])
         np.testing.assert_allclose([im[3, 3] for im in images],
                                    1/np.maximum(.15, np.cos(np.radians([84, 80, 77]))))
 
     def test_guard_with_recent_ft_and_seed_short_circuit(self):
         args = argparse.Namespace(center=[15, 140], search=45, ascat_hours=5, seed=[4.5])
         utc = "2024-09-06T00:00Z"
-        now = dt.rules.instant(utc)
-        a = dt.ascat_nrt
+        now = rules.instant(utc)
+        a = ascat_nrt
         scene = dict(when=now, strong=True, summary={})
         with patch.object(a, "credentials", return_value=(Mock(), Mock())), patch.object(
                 a, "authorize") as auth, patch.object(a, "candidates", return_value=[("metopb", (now,)*3)]), patch.object(
                 a, "download"), patch.object(a, "read_nc"), patch.object(a, "analyze", return_value=scene):
-            self.assertEqual(dt.ascat_fix(args, utc, [])["reason"], "storm_too_strong")
+            self.assertEqual(center_fix.ascat_fix(args, utc, [])["reason"], "storm_too_strong")
             auth.assert_not_called()
             rows = [dict(utc="2024-09-05T18:00Z", FT=3.5)]
-            self.assertEqual(dt.ascat_fix(args, utc, rows)["reason"], "storm_too_strong")
+            self.assertEqual(center_fix.ascat_fix(args, utc, rows)["reason"], "storm_too_strong")
             auth.assert_called_once()

@@ -15,7 +15,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hsd_inputs as h
-from dvorak_dt import local_xy, xy_to_latlon
+from hsd_inputs import local_xy, xy_to_latlon
 
 
 def fixture(band=13):

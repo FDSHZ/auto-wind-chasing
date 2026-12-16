@@ -3,6 +3,8 @@ from contextlib import chdir, redirect_stderr, redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +15,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dvorak_dt as dt
+import dvorak_plot as plot
+import hsd_inputs as hsd
 import dvorak_rules as rules
 
 
@@ -29,9 +33,9 @@ class Archive(unittest.TestCase):
         self.plots = self.root / "出图"
         self.enterContext(patch.object(rules, "RECORDS", self.root))
         self.enterContext(patch.object(dt, "PLOTS", self.plots))
-        self.render = self.enterContext(patch.object(dt, "render"))
+        self.render = self.enterContext(patch.object(plot, "render"))
         self.fix = dict(source="JTWC", id="29W", name="CHAMPI", utc=at(3), center=[15, 140])
-        self.enterContext(patch.object(dt.hsd, "active_storms",
+        self.enterContext(patch.object(hsd, "active_storms",
                                        return_value=dict(status="ok", storms=[self.fix])))
         self.path = self.root / "X.json"
         self.md = self.root / "X_报文.md"
@@ -68,6 +72,25 @@ class Archive(unittest.TestCase):
             path.unlink()
         (self.root / "WP292026-CHAMPI.json").touch()
         self.assertEqual(dt.active_storm_id(dict(self.fix, source="JMA", id="2630")), "WP292026-CHAMPI")
+
+    def test_no_prefix_aliases(self):
+        for source, code, expected in [("JMA", "2630", "2630"), ("JTWC", "29W", "202529W")]:
+            (self.root / f"{source}-2025-{code}.json").touch()
+            (self.root / f"{source}-2025-{code}-Champi.json").touch()
+            fix = dict(self.fix, source=source, id=code)
+            self.assertEqual(dt.active_storm_id(fix), expected + "-Champi")
+
+    @unittest.skipUnless(shutil.which("zsh"), "需要 zsh")
+    def test_empty_launcher(self):
+        # No interpreter or data directories next to the isolated launcher.
+        launcher = self.root / "自动德法.command"
+        shutil.copyfile(Path(dt.__file__).with_name(launcher.name), launcher)
+        result = subprocess.run(["zsh", str(launcher)], input="\n", text=True,
+                                capture_output=True, timeout=5, check=True)
+        self.assertIn("直接回车退出", result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(list(self.root.iterdir()), [launcher])
+        self.assertIsNone(dt.interactive_args(""))
 
     def test_menu(self):
         for gap, enabled in [(7.5, False), (8, True), (48, True), (49, False)]:
@@ -110,19 +133,19 @@ class Archive(unittest.TestCase):
         points = [dict(utc=at(-12.25), lat=11, lon=131), dict(utc=at(-12), lat=12, lon=132),
                   dict(utc=at(-5.5), lat=13, lon=133)]
         for token in ("2630", "202629W", "SH072027"):
-            with patch.object(dt.hsd, "replay_track", return_value=dict(points=points)) as fetch:
+            with patch.object(hsd, "online_track", return_value=dict(points=points)) as fetch:
                 self.assertEqual(self.guesses(token + "-Test"), [[12, 132], [13, 133]])
-                fetch.assert_called_once_with(token)
+                fetch.assert_called_once_with(hsd.normalize_storm_number(token))
 
     def test_track_fallback(self):
         expected = [dt.interpolate_center([10, 130], [16, 142], f) for f in (1/3, 2/3)]
-        with patch.object(dt.hsd, "replay_track") as fetch:
+        with patch.object(hsd, "online_track") as fetch:
             fetch.side_effect = [OSError(), dt.HTTPException(), ValueError(),
                                  dict(points=[dict(utc=at(-5.4), lat=11, lon=132)])]
             for _ in range(4):
                 self.assertEqual(self.guesses("2630-Test"), expected)
             self.assertEqual(fetch.call_count, 4)
-        with patch.object(dt.hsd, "replay_track") as fetch, chdir(self.root):
+        with patch.object(hsd, "online_track") as fetch, chdir(self.root):
             self.assertEqual(self.guesses("2630-Test", official=False), expected)
             self.assertEqual(self.guesses("2630-Test", start=-6), [])
             self.assertEqual(self.guesses("JMA-TD01"), expected)
@@ -153,9 +176,9 @@ class Archive(unittest.TestCase):
                   dict(utc=at(0), center=[15, 140], FT=3., CI=3.))
         self.md.write_bytes(b"unchanged")
         before = self.path.read_bytes(), self.md.read_bytes()
-        with (patch.object(dt.hsd, "download", return_value=(rules.instant(at(2)), ["image"])) as download,
-              patch.object(dt.hsd, "read_hsd", return_value=({"band_num": 13}, None)),
-              patch.object(dt.hsd, "sample", return_value=np.zeros((5, 5))),
+        with (patch.object(hsd, "download", return_value=(rules.instant(at(2)), ["image"])) as download,
+              patch.object(hsd, "read_hsd", return_value=({"band_num": 13}, None)),
+              patch.object(hsd, "sample", return_value=np.zeros((5, 5))),
               patch.object(dt, "find_eye", return_value=[]),
               patch.object(dt, "eye", return_value=None),
               patch.object(dt, "classify", return_value=dict(pattern="curved", CF=3.)),
@@ -164,12 +187,12 @@ class Archive(unittest.TestCase):
             report = self.cli("--live", "--storm", "X", "--utc", at(-6), "--no-auto-fix")
             self.assertEqual(download.call_args_list[0].args[0], "latest")
             self.assertEqual(Path(report["png"]), self.plots / "X" / "X_latest_B13_BD.png")
-            self.assertAlmostEqual(np.hypot(*dt.local_xy(*report["input_center"], 15, 140)), 130)
+            self.assertAlmostEqual(np.hypot(*hsd.local_xy(*report["input_center"], 15, 140)), 130)
             self.assertIn("CI", report)
             output = self.root / "custom.png"
             report = self.cli("--live", "--storm", "X", "--center", "15", "140",
                               "--center-utc", at(1), "--output", str(output), "--no-auto-fix")
-            self.assertAlmostEqual(np.hypot(*dt.local_xy(*report["input_center"], 15, 140)), 65)
+            self.assertAlmostEqual(np.hypot(*hsd.local_xy(*report["input_center"], 15, 140)), 65)
             self.assertEqual(Path(report["png"]), output)
             write.assert_not_called()
         self.assertEqual(before, (self.path.read_bytes(), self.md.read_bytes()))
@@ -213,7 +236,7 @@ class Archive(unittest.TestCase):
     def test_exclusions(self):
         for mode in (["--rename", "X", "Y"], ["--live", "--storm", "X"]):
             for flags in (["--replay", "2630"], ["--catchup"], ["--local", "file"],
-                          ["--list-storms"], ["--interactive", "1"]):
+                          ["--interactive", "1"]):
                 with self.assertRaises(SystemExit):
                     self.cli(*mode, *flags)
         for args in ([], ["--storm", "X", "--init"], ["--rename", "X", "Y"]):

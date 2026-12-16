@@ -7,6 +7,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dvorak_dt as d
+import dvorak_plot as plot
+import hsd_inputs as hsd
 
 
 Y, X = np.mgrid[-80:80.5:.5, -80:80.5:.5]
@@ -20,7 +22,7 @@ def ellipse(a, b, temp=15, wall=-66, outer=64):
 class TestDT(unittest.TestCase):
     def test_bd(self):
         t = [-81, -80.5, -75.5, -69.5, -63.5, -53.5, -41.5, -30.5, 8.99, 9, 30, 35]
-        self.assertEqual(d.bd_gray(t).tolist(), [85,135,255,0,160,110,60,202,109,242,48,48])
+        self.assertEqual(plot.bd_gray(t).tolist(), [85,135,255,0,160,110,60,202,109,242,48,48])
 
     def test_thresholds(self):
         for level, limit, number in zip(["CMG","W","B","LG","MG","DG","OW"],
@@ -129,12 +131,12 @@ class TestDT(unittest.TestCase):
         args = argparse.Namespace(center=[15., 140.], local=["B13"], utc="latest",
                                   pattern="eye", no_auto_eye=False, search=45,
                                   storm=None, output=None, no_bf=True)
-        with patch.object(d.hsd, "read_hsd", return_value=({"band_num": 13}, None)), \
-             patch.object(d, "grid", return_value=(None, None)), \
-             patch.object(d.hsd, "sample", side_effect=[field(0), field(-36), field(28)]):
+        with patch.object(hsd, "read_hsd", return_value=({"band_num": 13}, None)), \
+             patch.object(hsd, "grid", return_value=(None, None)), \
+             patch.object(hsd, "sample", side_effect=[field(0), field(-36), field(28)]):
             report, _ = d.measure(args, argparse.ArgumentParser())
         self.assertEqual(report["center_source"], "ir_eye")
-        np.testing.assert_allclose(report["center"], d.xy_to_latlon(28*d.NMI_KM, 0, *args.center))
+        np.testing.assert_allclose(report["center"], hsd.xy_to_latlon(28*hsd.NMI_KM, 0, *args.center))
         self.assertAlmostEqual(report["major_nmi"], 60, delta=1)
 
     def test_split_warm_cavity(self):

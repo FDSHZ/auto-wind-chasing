@@ -1,5 +1,4 @@
-"""OSI-104 near-real-time ASCAT ocean winds and 10 m wind barbs."""
-import argparse
+"""OSI-104 near-real-time ASCAT ocean winds and circulation analysis."""
 import base64
 from datetime import timedelta
 from http.client import HTTPException
@@ -20,9 +19,10 @@ from urllib.request import Request, urlopen
 import zipfile
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
 
 from circulation_center import solve_center
+from dvorak_rules import instant
+from hsd_inputs import local_xy, xy_to_latlon
 
 BASE = Path(__file__).resolve().parent
 CACHE = BASE / "缓存/ascat"
@@ -254,7 +254,6 @@ def quality(flags, attrs, speed, *, include_surface=False):
 
 
 def observed_time(fields, core, fallback):
-    from dvorak_rules import instant
     if "time" not in fields:
         return fallback
     values, meta = fields["time"]
@@ -271,7 +270,6 @@ def observed_time(fields, core, fallback):
 
 
 def analyze(fields, center, search_km, fallback):
-    from dvorak_dt import local_xy, xy_to_latlon
     lat, lon, speed, direction = (fields[k][0] for k in ("lat", "lon", "wind_speed", "wind_dir"))
     x, y = local_xy(lat, lon, *center)
     radius = np.hypot(x, y)
@@ -300,7 +298,6 @@ def analyze(fields, center, search_km, fallback):
 
 
 def candidates(now, center, hours):
-    from dvorak_rules import instant
     found = {}
     for bbox in boxes(center):
         for feature in query(now, hours, bbox):
@@ -310,7 +307,7 @@ def candidates(now, center, hours):
     return sorted(found.items(), key=lambda pair: abs(pair[1][0]-now))
 
 
-def retrieve(now, center, hours=5., search_km=75., guard=True, *, motion=None):
+def retrieve(now, center, hours=5., search_km=75., guard=True, *, center_at=None):
     """Keep remote exceptions, response bodies and request details private."""
     best = None
     failed = False
@@ -337,11 +334,10 @@ def retrieve(now, center, hours=5., search_km=75., guard=True, *, motion=None):
                         token = authorize(pair)
                 fields = read_nc(data)
                 scene = analyze(fields, center, search_km, mid)
-                if scene and motion is not None:
-                    from dvorak_dt import pass_center
+                if scene and center_at is not None:
                     offset = (scene["when"]-now)/timedelta(hours=1)
                     if 0 < abs(offset) <= hours:
-                        target = pass_center(center, motion, offset)
+                        target = center_at(offset)
                         scene = analyze(fields, target, search_km, mid)
             except Exception:
                 failed = True
@@ -359,105 +355,3 @@ def retrieve(now, center, hours=5., search_km=75., guard=True, *, motion=None):
     if guard and best["strong"]:
         return best, "storm_too_strong"
     return best, "low_confidence" if best["summary"]["confidence"] == "low" else None
-
-
-def barb(draw, x, y, u, v, north, color):
-    speed = math.hypot(u, v)
-    ticks = int(speed*3600/1852/5+.5)
-    if not ticks:
-        draw.ellipse((x-3, y-3, x+3, y+3), outline=color, width=2)
-        return
-    dx, dy = -u/speed, v/speed
-    side = 1 if north else -1
-
-    def point(length, width=0):
-        return x+length*dx-side*width*dy, y+length*dy+side*width*dx
-
-    length = 21
-    draw.line([point(0), point(length)], fill=color, width=2)
-    while ticks >= 10:
-        draw.polygon([point(length), point(length, 10), point(length-5)], fill=color)
-        length -= 6
-        ticks -= 10
-    if ticks == 1 and length == 21:
-        length -= 4
-    while ticks:
-        size = 9 if ticks >= 2 else 4.5
-        draw.line([point(length), point(length+size*.45, size)], fill=color, width=2)
-        length -= 4
-        ticks = max(0, ticks-2)
-
-
-def render(scene, center, path):
-    image = Image.new("RGB", (1140, 1160), "#091829")
-    draw = ImageDraw.Draw(image)
-    font = ImageFont.load_default(size=18)
-    white = "#e8f4ff"
-    summary = scene["summary"]
-    draw.text((40, 20), f"ASCAT   /   {summary['platform']}   /   10 m ocean wind     {summary['overpass_utc']}",
-              font=ImageFont.load_default(size=27), fill=white)
-    draw.text((40, 53), "Guess %.2f, %.2f     LLCC %.2f, %.2f     %s    score %.3f    N %d" %
-              (*center, *summary["raw_center"], summary["confidence"], summary["score"],
-               summary["n_vectors"]), font=font, fill=white)
-    for i in range(-250, 251, 50):
-        pos = 570+i*1.84
-        draw.line((pos, 110, pos, 1030), fill="#264158")
-        draw.line((110, pos, 1030, pos), fill="#264158")
-        draw.text((pos, 1045), str(i), anchor="mt", font=font, fill=white)
-        draw.text((95, pos), str(-i), anchor="rm", font=font, fill=white)
-    draw.text((1060, 1045), "km E", font=font, fill=white)
-    draw.text((40, 78), "km N", font=font, fill=white)
-    colors = ["#94b8e3", "#42dcff", "#60efa7", "#ffdf61", "#ff904c", "#ff577b"]
-    for x, y, u, v, weight, lat in zip(*scene["vectors"]):
-        if max(abs(x), abs(y)) > 250:
-            continue
-        px, py = 570+1.84*x, 570-1.84*y
-        if weight == 0:
-            draw.text((px, py), "x", anchor="mm", font=font, fill="#807b96")
-            continue
-        if weight < 1:
-            draw.ellipse((px-4, py-4, px+4, py+4), outline="#ff86ed", width=2)
-        barb(draw, px, py, u, v, lat >= 0, colors[min(5, int(math.hypot(u, v)*360/1852))])
-    draw.line((560, 570, 580, 570), fill=white, width=3)
-    draw.line((570, 560, 570, 580), fill=white, width=3)
-    x, y = scene["fit"].center
-    px, py = 570+1.84*x, 570-1.84*y
-    draw.ellipse((px-14, py-14, px+14, py+14), outline="#ff5389", width=3)
-    for i, color in enumerate(colors):
-        x = 110+i*112
-        draw.rectangle((x, 1083, x+108, 1090), fill=color)
-        draw.text((x, 1097), str(10*i)+("+" if i == 5 else ""), font=font, fill=white)
-    draw.text((800, 1080), "kt    /    5 short   10 full   50 flag", font=font, fill=white)
-    draw.text((110, 1128), "+  guess       O  LLCC (red)       x  rejected QC       o  rain (pink)",
-              font=font, fill=white)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(path)
-
-
-def main():
-    from dvorak_rules import instant
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--utc", required=True)
-    parser.add_argument("--center", nargs=2, type=float, required=True)
-    parser.add_argument("--hours", type=float, default=5.)
-    parser.add_argument("--search", type=float, default=45.)
-    parser.add_argument("--output", type=Path, default=BASE/"出图/测试/ascat_smoke_barbs.png")
-    parser.add_argument("--summary", type=Path, default=BASE/"出图/测试/ascat_smoke_summary.json")
-    args = parser.parse_args()
-    now = instant(args.utc)
-    if not (0 < args.hours < math.inf and 0 <= args.search <= 100 and
-            abs(args.center[0]) <= 90 and abs(args.center[1]) <= 180):
-        parser.error("请检查时窗、搜索范围与经纬度")
-    scene, reason = retrieve(now, args.center, args.hours, max(75., args.search*1.852))
-    if not scene:
-        raise SystemExit(reason)
-    render(scene, args.center, args.output)
-    report = dict(scene["summary"], utc=args.utc, guess=args.center, reason=reason,
-                  core_count=scene["core_count"], wvc_quality_flag=scene["qc"])
-    args.summary.parent.mkdir(parents=True, exist_ok=True)
-    args.summary.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
-    print(json.dumps(scene["summary"]))
-
-
-if __name__ == "__main__":
-    main()

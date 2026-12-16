@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 import struct
+from typing import NamedTuple
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -21,6 +22,35 @@ UTC = timezone.utc
 SWITCH = datetime(2022, 12, 13, 5, tzinfo=UTC)
 NOMINAL = dict(sub_lon=140.7, CFAC=20466275, LFAC=20466275,
                COFF=2750.5, LOFF=2750.5, rs=42164., req=6378.137, rpol=6356.7523)
+EARTH_KM = 6371.0088
+NMI_KM = 1.852
+
+
+def local_xy(lat, lon, center_lat, center_lon):
+    p, p0 = np.radians(lat), np.radians(center_lat)
+    d = np.radians((np.asarray(lon)-center_lon+180) % 360 - 180)
+    east = np.cos(p)*np.sin(d)
+    north = np.cos(p0)*np.sin(p) - np.sin(p0)*np.cos(p)*np.cos(d)
+    up = np.sin(p0)*np.sin(p) + np.cos(p0)*np.cos(p)*np.cos(d)
+    length = np.hypot(east, north)
+    angle = np.arctan2(length, up)
+    scale = np.divide(angle, length, out=np.ones_like(angle), where=length > 1e-12)
+    scale = EARTH_KM*np.where(angle < np.pi-1e-9, scale, np.nan)
+    return east*scale, north*scale
+
+
+def xy_to_latlon(x_km, y_km, center_lat, center_lon):
+    p = np.radians(center_lat)
+    a = np.hypot(x_km, y_km)/EARTH_KM
+    s = np.sinc(a/np.pi)/EARTH_KM
+    lat = np.arcsin(np.clip(np.cos(a)*np.sin(p)+y_km*s*np.cos(p), -1, 1))
+    lon = np.arctan2(x_km*s, np.cos(a)*np.cos(p)-y_km*s*np.sin(p))
+    return np.degrees(lat), (center_lon+np.degrees(lon)+180) % 360 - 180
+
+
+def grid(center, radius, step):
+    axis = np.arange(-round(radius/step), round(radius/step)+1)*step*NMI_KM
+    return xy_to_latlon(axis[None, :], -axis[:, None], *center)
 
 
 def segment_url(time, band, seg):
@@ -557,6 +587,60 @@ BASINS = {"W": "wp", "S": "sh", "P": "sh", "A": "io", "B": "io", "C": "cp", "E":
 SUFFIX = {"WP": "W", "SH": "SH", "IO": "IO", "CP": "C", "EP": "E"}
 
 
+class StormNumber(NamedTuple):
+    year: str
+    number: str
+    basin: str
+    code: str
+
+    @property
+    def aliases(self):
+        if not self.basin:
+            return {self.code}
+        prefix = self.year + self.number
+        basin = self.basin.upper()
+        return {basin + self.number + self.year, prefix + basin,
+                *(prefix + r for r, b in BASINS.items() if b == self.basin)}
+
+
+def normalize_storm_number(value, *, source=None, year=None):
+    """Parse an online track ID or an active feed number with its observation year."""
+    token = str(value).upper()
+    source = source.upper() if source else None
+    year = str(year or datetime.now(UTC).year)
+    if source != "JTWC":
+        digits = token.removeprefix("T")
+        if source == "JMA" and re.fullmatch(r"\d{1,2}", digits):
+            digits = year + digits.zfill(2)
+        if re.fullmatch(r"\d{4}|\d{6}", digits):
+            full = "20" + digits if len(digits) == 4 else digits
+            return StormNumber(full[:4], full[4:], "", full[-4:])
+        if source == "JMA":
+            return None
+
+    prefix = re.fullmatch(r"(WP|SH|IO|CP|EP)(\d{2})(\d{4}|\d{2})?", token)
+    if prefix:
+        region, number, season = prefix.groups()
+        if source is None and len(season or "") != 4:
+            return None
+    else:
+        suffix = re.fullmatch(r"(\d{4}|\d{2})?(\d{2})([WSPABCE]|WP|SH|IO|CP|EP)", token)
+        if not suffix:
+            return None
+        season, number, region = suffix.groups()
+    season = season or year
+    if len(season) == 2:
+        season = "20" + season
+    basin = BASINS.get(region, region.lower())
+    # Active SH advisories use S, while b-deck replay keeps the SH basin code.
+    ending = SUFFIX.get(region, region)
+    if source == "JTWC" and not prefix:
+        ending = region
+    elif source == "JTWC" and region == "SH":
+        ending = "S"
+    return StormNumber(season, number, basin, season + number + ending)
+
+
 def jtwc_track(year, number, basin, code):
     filename = f"b{basin}{number}{year}.dat"
     urls = [f"https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{year}/{filename}",
@@ -580,26 +664,19 @@ def jtwc_track(year, number, basin, code):
     raise ValueError("JTWC 路径读取失败 " + " / ".join(errors))
 
 
+def online_track(storm):
+    if not storm.basin:
+        full = storm.year + storm.number
+        url = f"https://agora.ex.nii.ac.jp/digital-typhoon/summary/wnp/l/{full}.html.en"
+        return parse_digital_typhoon(read_feed(url), storm.code)
+    return jtwc_track(storm.year, storm.number, storm.basin, storm.code)
+
+
 def replay_track(value):
     path = Path(value).expanduser()
     if path.is_file():
         return local_track(path)
-    token = value.upper()
-    if re.fullmatch(r"T?(?:\d{4}|\d{6})", token):
-        code = token.lstrip("T")
-        full = "20" + code if len(code) == 4 else code
-        url = f"https://agora.ex.nii.ac.jp/digital-typhoon/summary/wnp/l/{full}.html.en"
-        return parse_digital_typhoon(read_feed(url), full[-4:])
-    prefix = re.fullmatch(r"(WP|SH|IO|CP|EP)(\d\d)(\d{4})", token)
-    suffix = re.fullmatch(r"(\d{4}|\d{2})?(\d\d)([WSPABCE]|WP|SH|IO|CP|EP)", token)
-    if prefix:
-        region, number, year = prefix.groups()
-    elif suffix:
-        year, number, region = suffix.groups()
-        year = year or str(datetime.now(UTC).year)
-        if len(year) == 2:
-            year = "20" + year
-    else:
+    storm = normalize_storm_number(value)
+    if storm is None:
         raise ValueError("请输入 JMA 编号、JTWC 编号或已有路径文件")
-    basin = BASINS.get(region, region.lower())
-    return jtwc_track(year, number, basin, year + number + SUFFIX.get(region, region))
+    return online_track(storm)

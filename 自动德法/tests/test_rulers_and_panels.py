@@ -11,21 +11,27 @@ from unittest.mock import Mock, patch
 import numpy as np
 from PIL import Image, ImageDraw
 
-from test_patterns_and_bf import R, X, UTC, dt, rainband, spiral
+from test_patterns_and_bf import R, X, UTC, rainband, spiral
+import dvorak_dt as dt
+import ascat_nrt
+import center_fix
+import dvorak_plot as plot
+import dvorak_rules as rules
+import hsd_inputs as hsd
 
 
 class Rulers(unittest.TestCase):
     def assert_ruler_draws(self, result):
         tile = Image.new("RGB", (900, 900))
-        dt.draw_ruler(ImageDraw.Draw(tile, "RGBA"), result, [15, 130], 3)
+        plot.draw_ruler(ImageDraw.Draw(tile, "RGBA"), result, [15, 130], 3)
         self.assertIsNotNone(tile.getbbox())
 
     def test_displacement_threshold_and_bf_gate(self):
         center = [15, 130]
         def paint(distance, **kwargs):
             tile = Image.new("RGB", (900, 900))
-            initial = dt.xy_to_latlon(distance*dt.NMI_KM, 0, *center)
-            dt.draw_ruler(ImageDraw.Draw(tile, "RGBA"), dict(input_center=initial, **kwargs),
+            initial = hsd.xy_to_latlon(distance*hsd.NMI_KM, 0, *center)
+            plot.draw_ruler(ImageDraw.Draw(tile, "RGBA"), dict(input_center=initial, **kwargs),
                           center, 3)
             return tile.getbbox()
 
@@ -86,16 +92,16 @@ class Rulers(unittest.TestCase):
 class Panels(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(TemporaryDirectory()))
-        self.enterContext(patch.object(dt.rules, "RECORDS", self.folder))
-        self.enterContext(patch.object(dt.hsd, "required_segments", return_value=[4]))
-        self.enterContext(patch.object(dt.hsd, "read_hsd", return_value=(
+        self.enterContext(patch.object(rules, "RECORDS", self.folder))
+        self.enterContext(patch.object(hsd, "required_segments", return_value=[4]))
+        self.enterContext(patch.object(hsd, "read_hsd", return_value=(
             {"band_num": 13, "segment_num": 4}, None)))
         def sample(frames, lat, lon):
             if lat.shape == X.shape:
                 return np.where(X > 30, -60., 18.)
             return np.linspace(-2, 2, lat.size).reshape(lat.shape)
 
-        self.enterContext(patch.object(dt.hsd, "sample", side_effect=sample))
+        self.enterContext(patch.object(hsd, "sample", side_effect=sample))
         self.enterContext(patch.object(dt, "find_eye", return_value=None))
 
     def run_frame(self, source, flag=None, single=False, missing=False):
@@ -128,8 +134,8 @@ class Panels(unittest.TestCase):
         scene = dict(summary=summary, origin=[15, 130],
                      vectors=np.array([[0, 30, -40, 230], [50, 0, 10, 0], [3, 4, 5, 6],
                                        [5, 6, 7, 8], [0, .3, 1, 1], [15]*4]))
-        with patch.object(dt.ascat_nrt, "retrieve", return_value=(scene, None)), patch.object(
-                dt.ascat_nrt, "barb", wraps=dt.ascat_nrt.barb) as barb:
+        with patch.object(ascat_nrt, "retrieve", return_value=(scene, None)), patch.object(
+                plot, "barb", wraps=plot.barb) as barb:
             self.run_frame("ascat_llcc", "--ascat-fix")
             self.run_frame("ascat_llcc", "--ascat-fix", single=True)
             self.assertEqual(barb.call_count, 2)
@@ -151,15 +157,15 @@ class Panels(unittest.TestCase):
     def test_cloud_motion_day_and_night(self):
         theta = np.arange(36)*np.pi/18
         vectors = [50*np.cos(theta)+20, 50*np.sin(theta), -10*np.sin(theta+.3), 10*np.cos(theta+.3)]
-        with patch.object(dt.hsd, "fetch", return_value="fixture"), patch.object(
-                dt, "cloud_vectors", return_value=vectors):
+        with patch.object(hsd, "fetch", return_value="fixture"), patch.object(
+                center_fix, "cloud_vectors", return_value=vectors):
             for zenith in (20, 120):
-                with patch.object(dt, "solar_zenith", return_value=zenith):
+                with patch.object(center_fix, "solar_zenith", return_value=zenith):
                     self.run_frame("vis_cloud_motion", "--vis-fix")
 
     def test_storm_output_subfolder(self):
         base = Path(dt.__file__).resolve().parent
-        with patch.object(dt, "render"):
+        with patch.object(plot, "render"):
             argv = ["dt", "--local", "fixture", "--utc", UTC, "--center", "15", "130",
                     "--storm", "T2421", "--pattern", "shear", "--dry-run"]
             with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as out:

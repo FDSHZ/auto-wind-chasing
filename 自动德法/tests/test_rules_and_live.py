@@ -10,6 +10,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dvorak_rules as r
 import dvorak_dt as dt
+import dvorak_plot as plot
 import hsd_inputs as h
 
 BASE = datetime(2026, 1, 1, tzinfo=timezone.utc)
@@ -36,7 +37,7 @@ class Bulletin(unittest.TestCase):
         frame = dict(utc=at(0), center=[-12, -130], pattern="shear", CF=None, png="test.png")
         argv = ["dt", "--center", "-12", "-130", "--print-bulletin"]
         with (patch.object(sys, "argv", argv), patch.object(dt, "measure", return_value=(frame, None)),
-              patch.object(dt, "render"), patch.object(sys, "stdout", StringIO()) as out,
+              patch.object(plot, "render"), patch.object(sys, "stdout", StringIO()) as out,
               patch.object(sys, "stderr", StringIO()) as err):
             dt.main()
         message = json.loads(out.getvalue())["bulletin"]
@@ -164,18 +165,18 @@ class Rules(unittest.TestCase):
             self.assertEqual((out["CF"], out["BF"], out["DT"], out["dt_clear"], out["FT"]),
                              (None, 0, None, False, ft))
             self.assertIn("EMBC 未启用：12h 前 FT 未达 3.5", out["triggers"])
-            self.assertEqual(dt.storm_kind(out), "PT / MET")
+            self.assertEqual(plot.storm_kind(out), "PT / MET")
         valid = r.analyze(rows((0, 4.5), (12, 3.5)), data)
-        self.assertEqual((valid["CF"], valid["DT"], dt.storm_kind(valid)), (4., 4.5, "嵌入中心型"))
+        self.assertEqual((valid["CF"], valid["DT"], plot.storm_kind(valid)), (4., 4.5, "嵌入中心型"))
         manual = r.analyze([], dict(data, manual_dt=3.))
-        self.assertEqual((manual["CF"], manual["DT"], dt.storm_kind(manual)), (4., 3., "人工 DT"))
+        self.assertEqual((manual["CF"], manual["DT"], plot.storm_kind(manual)), (4., 3., "人工 DT"))
 
     def test_storm_labels(self):
         out = r.analyze([], dict(utc=at(0), pattern="eye", CF=5.))
-        self.assertEqual(dt.storm_kind(out), "眼型")
+        self.assertEqual(plot.storm_kind(out), "眼型")
         self.assertEqual(out["utc"], "2026-01-01T00:00:00Z")
-        self.assertEqual(dt.display_time(out["utc"]), "2026-01-01 00:00   UTC")
-        self.assertEqual(dt.display_time("LOCAL"), "LOCAL")
+        self.assertEqual(plot.display_time(out["utc"]), "2026-01-01 00:00   UTC")
+        self.assertEqual(plot.display_time("LOCAL"), "LOCAL")
 
     def test_intersection(self):
         hist = rows((0, 5), (18, 4.5))
@@ -226,7 +227,7 @@ class Rules(unittest.TestCase):
                 self.assertEqual("CCC 沿前期趋势至 12h 后持平" in hist[-1]["triggers"], initial <= 3)
             self.assertEqual([item["FT"] for item in hist[1:]], expected)
             self.assertIsNone(hist[-1]["DT"])
-            self.assertEqual(dt.storm_kind(hist[-1]), "CCC")
+            self.assertEqual(plot.storm_kind(hist[-1]), "CCC")
         self.assertEqual(r.analyze([dict(utc=at(0), FT=2, ccc=True)], dict(utc=at(6), ccc=True))["FT"], 1.)
 
     def test_first_day_and_reset(self):
@@ -333,11 +334,11 @@ class Catchup(unittest.TestCase):
         self.download.side_effect = lambda utc, *args: (r.instant(utc), ["fixture"])
         self.mock(h, "read_hsd").return_value = (dict(band_num=13), None)
         self.mock(h, "sample").return_value = dt.np.zeros((3, 3))
-        self.mock(dt, "grid").return_value = (12, 120)
+        self.mock(h, "grid").return_value = (12, 120)
         self.mock(h, "required_segments").return_value = [4]
         self.mock(dt, "find_eye").return_value = None
         self.mock(dt, "embc").side_effect = lambda *args: dict(pattern="embc", CF=4.5)
-        self.render = self.mock(dt, "render")
+        self.render = self.mock(plot, "render")
 
     def mock(self, obj, name, *values):
         ctx = patch.object(obj, name, *values)
@@ -529,7 +530,7 @@ class Seed(unittest.TestCase):
         argv = ["dvorak_dt.py", "--storm", "X", "--seed", "--trend", "D", "--center", "12", "120"]
         report = dict(utc=at(0), center=[12, 120], pattern="embc", CF=4., png="test.png")
         with (patch.object(sys, "argv", argv), patch.object(r, "RECORDS", self.directory),
-              patch.object(dt, "measure", return_value=(report, None)), patch.object(dt, "render"),
+              patch.object(dt, "measure", return_value=(report, None)), patch.object(plot, "render"),
               patch.object(sys, "stdout", StringIO()) as stdout):
             dt.main()
         out = json.loads(stdout.getvalue())

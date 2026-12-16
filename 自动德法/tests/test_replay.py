@@ -12,6 +12,8 @@ from zipfile import ZipFile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dvorak_dt as dt
+import center_fix
+import dvorak_plot as plot
 import dvorak_rules as rules
 import hsd_inputs as hsd
 
@@ -43,6 +45,30 @@ def track(*points, source="jtwc"):
 
 
 class Sources(unittest.TestCase):
+    def test_normalize_storm_number(self):
+        for token in ("2630", "T2630", "t202630", "202630"):
+            storm = hsd.normalize_storm_number(token)
+            self.assertEqual(storm, hsd.StormNumber("2026", "30", "", "2630"))
+            self.assertEqual(storm.aliases, {"2630"})
+        for token in ("wp292026", "202629W", "2629w", "29W", "202629WP"):
+            storm = hsd.normalize_storm_number(token, year="2026")
+            self.assertEqual(storm, hsd.StormNumber("2026", "29", "wp", "202629W"))
+            self.assertEqual(storm.aliases, {"WP292026", "202629WP", "202629W"})
+        for token in ("", "TD01", "30", "WP29", "WP2926", "202629Z", "2630-Champi",
+                      "JMA-2026-2630", "JTWC-2026-29W"):
+            self.assertIsNone(hsd.normalize_storm_number(token), token)
+
+    def test_active_numbers(self):
+        for source, token, expected in [
+                ("JMA", "3", "2503"), ("JMA", "T30", "2530"), ("JMA", "2630", "2630"),
+                ("JTWC", "WP29", "202529W"), ("JTWC", "wp2926", "202629W"),
+                ("JTWC", "SH072027", "202707S"), ("JTWC", "2707P", "202707P")]:
+            number = hsd.normalize_storm_number(token, source=source, year="2025")
+            self.assertEqual(number.code, expected)
+        southern = hsd.normalize_storm_number("SH072027")
+        self.assertEqual(southern.aliases, {"202707S", "202707P", "202707SH", "SH072027"})
+        self.assertEqual(southern.code, "202707SH")
+
     def test_digital_typhoon(self):
         for token in ("2630", "t2630", "T2630", "202630"):
             with patch.object(hsd, "read_feed", return_value=HTML) as fetch:
@@ -158,7 +184,7 @@ class Replay(unittest.TestCase):
         self.enterContext(patch.object(rules, "RECORDS", self.folder))
         self.fetch = self.enterContext(patch.object(hsd, "replay_track"))
         self.measure = self.enterContext(patch.object(dt, "measure", side_effect=self.frame))
-        self.render = self.enterContext(patch.object(dt, "render"))
+        self.render = self.enterContext(patch.object(plot, "render"))
         self.preview = self.enterContext(patch.object(dt.subprocess, "run"))
         self.eye = None
 
@@ -193,7 +219,7 @@ class Replay(unittest.TestCase):
 
         def inspect(args, parser):
             self.assertEqual(args.seed, [3.5])
-            self.assertEqual(dt.prior_ft(args, BASE, []), 3.5)
+            self.assertEqual(center_fix.prior_ft(args, BASE, []), 3.5)
             return self.frame(args, parser)
 
         self.measure.side_effect = inspect

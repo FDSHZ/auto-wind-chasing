@@ -16,6 +16,10 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ascat_nrt as a
 import dvorak_dt as dt
+import center_fix
+import dvorak_plot as plot
+import dvorak_rules as rules
+import hsd_inputs as hsd
 
 
 def fixture(version, records):
@@ -83,7 +87,7 @@ class NetCDF(unittest.TestCase):
     def test_barbs(self):
         for north in (True, False):
             draw = Mock()
-            a.barb(draw, 0, 0, 0, -65*1852/3600, north, "white")
+            plot.barb(draw, 0, 0, 0, -65*1852/3600, north, "white")
             self.assertEqual(draw.line.call_args_list[0].args[0][1], (0., -21.))
             self.assertEqual(draw.line.call_count, 3)
             self.assertEqual(draw.polygon.call_args.args[0][1][0] > 0, north)
@@ -91,7 +95,7 @@ class NetCDF(unittest.TestCase):
 
 class Retrieval(unittest.TestCase):
     def setUp(self):
-        self.now = dt.rules.instant("2024-09-06T00:00Z")
+        self.now = rules.instant("2024-09-06T00:00Z")
         self.args = SimpleNamespace(storm="test", history_file=None, center=[15, 140],
                                     search=50, ascat_hours=5.)
 
@@ -126,7 +130,7 @@ class Retrieval(unittest.TestCase):
 
     def test_shifted_ocean_core_with_missing_winds(self):
         theta = np.arange(96)*360/96
-        lat, lon = dt.xy_to_latlon(70+40*np.cos(np.radians(theta)),
+        lat, lon = hsd.xy_to_latlon(70+40*np.cos(np.radians(theta)),
                                    40*np.sin(np.radians(theta)), *self.args.center)
         flags = np.zeros(96, dtype=int)
         attrs = dict(flag_masks=np.array([1, 2]), flag_meanings=np.array([b"over_land over_ice"]))
@@ -173,7 +177,7 @@ export EUMETSAT_SECRET = "test secret" # comment"""
                 dt.main()
 
     def test_actual_overpass_order(self):
-        hour = dt.rules.HOUR
+        hour = rules.HOUR
         first = (self.now, self.now-hour, self.now+hour)
         second = tuple(t+hour/2 for t in first)
         scenes = [dict(when=self.now+gap*hour, strong=False, summary=dict(confidence="high"))
@@ -184,6 +188,18 @@ export EUMETSAT_SECRET = "test secret" # comment"""
             scene, reason = a.retrieve(self.now, self.args.center)
             self.assertIsNone(reason)
             self.assertEqual(scene["summary"]["platform"], "Metop-C")
+
+    def test_recenter_at_observation_time(self):
+        target = [15.2, 140.1]
+        center_at = Mock(return_value=target)
+        scene = dict(when=self.now-rules.HOUR/2, strong=False, summary=dict(confidence="high"))
+        with (patch.object(a, "credentials", return_value=("key", "secret")),
+              patch.object(a, "authorize"), patch.object(a, "download"), patch.object(a, "read_nc"),
+              patch.object(a, "candidates", return_value=[("metopb", (self.now,)*3)]),
+              patch.object(a, "analyze", return_value=scene) as analyze):
+            self.assertEqual(a.retrieve(self.now, self.args.center, center_at=center_at), (scene, None))
+        center_at.assert_called_once_with(-.5)
+        self.assertEqual([call.args[1] for call in analyze.call_args_list], [self.args.center, target])
 
     def test_missing_and_auth_error(self):
         with patch.object(a, "credentials", return_value=("", "")), patch.object(a, "authorize") as auth:
@@ -214,14 +230,14 @@ export EUMETSAT_SECRET = "test secret" # comment"""
     def test_history_and_advection(self):
         rows = [dict(utc="2024-09-05T18:00Z", FT=4., center=[15, 130])]
         summary = dict(overpass_utc="2024-09-05T23:00Z", raw_center=[15, 140], confidence="high")
-        with patch.object(dt.rules, "load_history", return_value=(None, rows)), patch.object(
+        with patch.object(rules, "load_history", return_value=(None, rows)), patch.object(
                 a, "retrieve", return_value=({"summary": summary}, None)) as get:
-            result = dt.ascat_fix(self.args, self.now.isoformat())
+            result = center_fix.ascat_fix(self.args, self.now.isoformat())
             self.assertEqual(result, dict(used=False, reason="storm_too_strong"))
             get.assert_not_called()
             rows.append(dict(utc="2024-09-05T19:00Z", FT=3.5, center=[15, 130]))
-            result = dt.ascat_fix(self.args, self.now.isoformat())
+            result = center_fix.ascat_fix(self.args, self.now.isoformat())
             self.assertEqual(result["motion"], "capped")
             self.assertEqual(result["speed_kmh"], 65)
             self.assertGreater(result["advected_center"][1], 140)
-            self.assertAlmostEqual(get.call_args.args[3], 50*dt.NMI_KM)
+            self.assertAlmostEqual(get.call_args.args[3], 50*hsd.NMI_KM)

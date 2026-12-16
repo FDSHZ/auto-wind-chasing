@@ -14,6 +14,10 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dvorak_dt as dt
+import ascat_nrt
+import center_fix
+import dvorak_rules as rules
+import hsd_inputs as hsd
 
 
 class Microwave(unittest.TestCase):
@@ -29,9 +33,9 @@ class Microwave(unittest.TestCase):
         self.mw = Mock()
         self.mw.find_mw_center.return_value = self.fix
         self.enterContext(patch.dict(sys.modules, pps_nrt=self.pps, mw_center=self.mw))
-        self.enterContext(patch.object(dt.hsd, "read_hsd", return_value=({"band_num": 13}, None)))
-        self.sample = self.enterContext(patch.object(dt.hsd, "sample", return_value=np.full((61, 61), -65.)))
-        self.enterContext(patch.object(dt, "grid", return_value=(None, None)))
+        self.enterContext(patch.object(hsd, "read_hsd", return_value=({"band_num": 13}, None)))
+        self.sample = self.enterContext(patch.object(hsd, "sample", return_value=np.full((61, 61), -65.)))
+        self.enterContext(patch.object(hsd, "grid", return_value=(None, None)))
         self.find = self.enterContext(patch.object(dt, "find_eye", return_value=None))
         self.fixed_eye = dt.eye
         self.eye = self.enterContext(patch.object(dt, "eye", return_value=None))
@@ -54,26 +58,26 @@ class Microwave(unittest.TestCase):
                 lines.clear()
 
         pps.fetch_overpass.side_effect = search
-        with patch.dict(dt._PPS_CACHE, clear=True), patch.object(dt, "monotonic") as clock, patch.object(
-                dt, "search_windows", side_effect=lambda now, center, *_: [(now, center, 1)]*2):
+        with patch.dict(center_fix._PPS_CACHE, clear=True), patch.object(center_fix, "monotonic") as clock, patch.object(
+                center_fix, "search_windows", side_effect=lambda now, center, *_: [(now, center, 1)]*2):
             for stamp, email, expected in [(0, "a", 5), (10, "b", 10), (179, "a", 10), (180, "a", 15)]:
                 clock.return_value = stamp
                 pps.pps_email.return_value = email
-                utc = (dt.rules.instant(self.args.utc) + stamp*dt.rules.HOUR).isoformat()
-                self.assertEqual(dt.microwave_fix(self.args, utc)["reason"], "no_overpass")
+                utc = (rules.instant(self.args.utc) + stamp*rules.HOUR).isoformat()
+                self.assertEqual(center_fix.microwave_fix(self.args, utc)["reason"], "no_overpass")
                 self.assertIs(pps.listing, original)
                 self.assertEqual(original.call_count, expected)
             self.assertEqual(pps.fetch_overpass.call_count, 8)
             pps.fetch_overpass.side_effect = TimeoutError()
-            self.assertEqual(dt.microwave_fix(self.args, utc)["reason"], "network_or_data_error")
+            self.assertEqual(center_fix.microwave_fix(self.args, utc)["reason"], "network_or_data_error")
             self.assertIs(pps.listing, original)
 
     def test_failed_directory_retries_original(self):
         self.pps.HALF_WIDTH = {"GMI": 693}
         original = self.pps.listing = Mock(side_effect=TimeoutError())
         self.pps.fetch_overpass.side_effect = lambda *a, **kw: self.pps.listing("GMI/")
-        with patch.dict(dt._PPS_CACHE, clear=True):
-            result = dt.microwave_fix(self.args, self.args.utc)
+        with patch.dict(center_fix._PPS_CACHE, clear=True):
+            result = center_fix.microwave_fix(self.args, self.args.utc)
         self.assertEqual(result["reason"], "network_or_data_error")
         self.assertEqual(original.call_count, 2)
         self.assertIs(self.pps.listing, original)
@@ -93,7 +97,7 @@ class Microwave(unittest.TestCase):
         self.find.return_value = (30, 30)
         self.args.storm = "test"
         history = [dict(utc="2026-01-02T06:00Z", FT=1.5)]
-        with patch.object(dt, "fix_history", return_value=history):
+        with patch.object(center_fix, "fix_history", return_value=history):
             report = self.run_frame()
         self.find.assert_not_called()
         self.assertTrue(report["mw_fix"]["used"])
@@ -102,10 +106,10 @@ class Microwave(unittest.TestCase):
         self.assertIn("eye", report["auto_patterns"])
 
     def test_motion_only_without_eligible_anchor(self):
-        now = dt.rules.instant(self.args.utc)
+        now = rules.instant(self.args.utc)
         for hour, expected in [(9, 141.), (8, 141.2)]:
             rows = [dict(utc=f"2026-01-02T{hour:02}:00Z", center=[0, 140.8])]
-            info = dt.advect_fix(self.fix, now, rows, motion=(0., 0.))
+            info = center_fix.advect_fix(self.fix, now, rows, motion=(0., 0.))
             self.assertAlmostEqual(info["advected_center"][1], expected)
 
     def test_no_history(self):
@@ -128,29 +132,29 @@ class Microwave(unittest.TestCase):
             info = report["mw_fix"]
             self.assertEqual(info["anchor_utc"], rows[-1]["utc"])
             self.assertEqual(info["motion"], "capped")
-            self.assertAlmostEqual(report["center"][1], 141 + np.degrees(130/dt.EARTH_KM))
+            self.assertAlmostEqual(report["center"][1], 141 + np.degrees(130/hsd.EARTH_KM))
             self.assertEqual(info["dt_hours"], 2.)
             inputs = dict(dt.frame_inputs(report), trend="D")
-            dt.rules.record("test", inputs, directory=Path(folder))
-            _, saved = dt.rules.load_history("test", directory=Path(folder))
+            rules.record("test", inputs, directory=Path(folder))
+            _, saved = rules.load_history("test", directory=Path(folder))
             self.assertEqual(saved[-1]["inputs"]["mw_fix"], info)
 
     def test_speed_limit_and_reverse_time(self):
-        now = dt.rules.instant("2026-01-02T09:00Z")
+        now = rules.instant("2026-01-02T09:00Z")
         rows = [dict(utc="2026-01-02T07:00Z", center=[0, 137])]
-        info = dt.advect_fix(self.fix, now, rows)
+        info = center_fix.advect_fix(self.fix, now, rows)
         self.assertEqual(info["speed_kmh"], 65.)
-        x, y = dt.local_xy(*info["advected_center"], *self.fix.center)
+        x, y = hsd.local_xy(*info["advected_center"], *self.fix.center)
         self.assertAlmostEqual(x, -65.)
         self.assertAlmostEqual(y, 0.)
 
     def test_moving_pass_coverage_and_return(self):
-        now = dt.rules.instant(self.args.utc)
-        when = now-5*dt.rules.HOUR
+        now = rules.instant(self.args.utc)
+        when = now-5*rules.HOUR
         self.args.mw_hours = self.args.ascat_hours = 5.
 
         def track(hours):
-            return list(map(float, dt.xy_to_latlon(0., 36*hours, *self.args.center)))
+            return list(map(float, hsd.xy_to_latlon(0., 36*hours, *self.args.center)))
 
         self.fix.center = track(-5)
         self.fix.overpass_utc = when.isoformat()
@@ -158,53 +162,55 @@ class Microwave(unittest.TestCase):
         orbit.overpass_utc = self.fix.overpass_utc
 
         def covered(ref, center, half):
-            offset = (ref-now)/dt.rules.HOUR
+            offset = (ref-now)/rules.HOUR
             np.testing.assert_allclose(center, track(offset), atol=1e-6)
-            return abs(when-ref) <= half*dt.rules.HOUR and np.hypot(
-                *dt.local_xy(*center, *self.fix.center)) <= 40
+            return abs(when-ref) <= half*rules.HOUR and np.hypot(
+                *hsd.local_xy(*center, *self.fix.center)) <= 40
 
         def fetch(center, *, utc, window_hours, channel):
-            if covered(dt.rules.instant(utc), center, window_hours):
+            if covered(rules.instant(utc), center, window_hours):
                 return orbit
             raise ValueError("no coverage")
 
-        def retrieve(ref, center, half, search, **kwargs):
+        def retrieve(ref, center, half, search, *, center_at, **kwargs):
             if covered(ref, center, half):
+                np.testing.assert_allclose(center_at((when-ref)/rules.HOUR), self.fix.center, atol=1e-6)
                 summary = dict(raw_center=self.fix.center, confidence="high",
                                overpass_utc=when.isoformat())
                 return dict(summary=summary, when=when), None
             return None, "insufficient_coverage"
 
         self.pps.fetch_overpass.side_effect = fetch
-        rows = [dict(utc=(now-h*dt.rules.HOUR).isoformat(), center=track(-h), FT=3.)
+        rows = [dict(utc=(now-h*rules.HOUR).isoformat(), center=track(-h), FT=3.)
                 for h in (10, 7.5)]
         for history in (rows, rows[-1:]):
-            with patch.object(dt, "fix_history", return_value=history), patch.object(
-                    dt.ascat_nrt, "retrieve", side_effect=retrieve):
-                mw = dt.microwave_fix(self.args, self.args.utc)
+            with patch.object(center_fix, "fix_history", return_value=history), patch.object(
+                    ascat_nrt, "retrieve", side_effect=retrieve):
+                mw = center_fix.microwave_fix(self.args, self.args.utc)
                 np.testing.assert_allclose(self.mw.find_mw_center.call_args.args[1], track(-5), atol=1e-6)
-                for info in (mw, dt.ascat_fix(self.args, self.args.utc), dt.advect_fix(self.fix, now, history)):
+                for info in (mw, center_fix.ascat_fix(self.args, self.args.utc),
+                             center_fix.advect_fix(self.fix, now, history)):
                     self.assertAlmostEqual(info["speed_kmh"], 36.)
                     np.testing.assert_allclose(info["advected_center"], self.args.center, atol=1e-6)
 
     def test_single_anchor_near_pass(self):
-        now = dt.rules.instant(self.args.utc)
-        anchor = list(map(float, dt.xy_to_latlon(0., -90., *self.args.center)))
-        rows = [dict(utc=(now-2.5*dt.rules.HOUR).isoformat(), center=anchor)]
-        self.fix.center = dt.xy_to_latlon(0., -72., *self.args.center)
-        with patch.object(dt, "fix_history", return_value=rows):
-            info = dt.microwave_fix(self.args, self.args.utc)
+        now = rules.instant(self.args.utc)
+        anchor = list(map(float, hsd.xy_to_latlon(0., -90., *self.args.center)))
+        rows = [dict(utc=(now-2.5*rules.HOUR).isoformat(), center=anchor)]
+        self.fix.center = hsd.xy_to_latlon(0., -72., *self.args.center)
+        with patch.object(center_fix, "fix_history", return_value=rows):
+            info = center_fix.microwave_fix(self.args, self.args.utc)
         self.assertAlmostEqual(info["speed_kmh"], 36.)
         np.testing.assert_allclose(info["advected_center"], self.args.center, atol=1e-6)
 
     def test_anchor_after_pass_and_eye_backfill(self):
-        now = dt.rules.instant(self.args.utc)
-        self.fix.overpass_utc = (now-5*dt.rules.HOUR).isoformat()
-        self.fix.center = dt.xy_to_latlon(-180, 0, *self.args.center)
-        anchor = list(map(float, dt.xy_to_latlon(-90, 0, *self.args.center)))
-        rows = [dict(utc=(now-2.5*dt.rules.HOUR).isoformat(), center=anchor,
+        now = rules.instant(self.args.utc)
+        self.fix.overpass_utc = (now-5*rules.HOUR).isoformat()
+        self.fix.center = hsd.xy_to_latlon(-180, 0, *self.args.center)
+        anchor = list(map(float, hsd.xy_to_latlon(-90, 0, *self.args.center)))
+        rows = [dict(utc=(now-2.5*rules.HOUR).isoformat(), center=anchor,
                      inputs=dict(center_source="ir_eye"), backfilled=True)]
-        result = dt.advect_fix(self.fix, now, rows)
+        result = center_fix.advect_fix(self.fix, now, rows)
         np.testing.assert_allclose(result["advected_center"], self.args.center, atol=1e-6)
 
     def test_cloud_filled_eye_after_microwave_fix(self):
@@ -235,9 +241,9 @@ class Microwave(unittest.TestCase):
         self.args.storm = "test"
         self.args.band, self.args.cache = 13, None
         self.args.trend, self.args.ci_rule, self.args.dry_run = "D", "beven", True
-        with (patch.object(dt.rules, "load_history", return_value=(None, [anchor])),
-              patch.object(dt.hsd, "required_segments", return_value=[5]),
-              patch.object(dt.hsd, "download", return_value=(dt.rules.instant("2026-01-02T06:00Z"), ["B13"]))):
+        with (patch.object(rules, "load_history", return_value=(None, [anchor])),
+              patch.object(hsd, "required_segments", return_value=[5]),
+              patch.object(hsd, "download", return_value=(rules.instant("2026-01-02T06:00Z"), ["B13"]))):
             fills, _ = dt.catchup(self.args, argparse.ArgumentParser(), report)
         self.assertAlmostEqual(fills[0]["center"][1], 140.)
         self.assertNotIn("mw_fix", fills[0])

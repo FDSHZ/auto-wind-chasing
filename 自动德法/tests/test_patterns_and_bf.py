@@ -11,6 +11,8 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dvorak_dt as dt
+import dvorak_plot as plot
+import hsd_inputs as hsd
 import dvorak_rules as rules
 
 
@@ -145,8 +147,8 @@ class Patterns(unittest.TestCase):
         self.assertLessEqual(np.hypot(*result["focus_offset_nmi"]), 25)
         ruler = result["ruler"]
         x, y = ruler["focus_offset_nmi"]
-        theta = dt.SPIRAL_STEP*np.arange(ruler["start_idx"], ruler["end_idx"]+1)
-        radius = ruler["outer_nmi"]*np.exp(-dt.SPIRAL_PITCH*theta)
+        theta = plot.SPIRAL_STEP*np.arange(ruler["start_idx"], ruler["end_idx"]+1)
+        radius = ruler["outer_nmi"]*np.exp(-plot.SPIRAL_PITCH*theta)
         self.assertGreater(radius.min(), np.hypot(x, y)+5)
         angle = theta+np.radians(ruler["phase_deg"])
         az = np.unwrap(np.arctan2(y+radius*np.sin(angle), x+radius*np.cos(angle)))
@@ -198,10 +200,10 @@ class Integration(unittest.TestCase):
         history = [dict(utc="2026-06-01T00:00Z", FT=5.), dict(utc="2026-06-01T12:00Z", FT=prior)]
         argv = ["dt", "--local", "fixture", "--storm", "D1", "--dry-run", "--utc", UTC,
                 "--center", "15", "130", *extra]
-        with (patch.object(sys, "argv", argv), patch.object(dt.hsd, "sample", return_value=t),
-              patch.object(dt.hsd, "read_hsd", return_value=({"band_num": 13}, None)),
+        with (patch.object(sys, "argv", argv), patch.object(hsd, "sample", return_value=t),
+              patch.object(hsd, "read_hsd", return_value=({"band_num": 13}, None)),
               patch.object(rules, "load_history", return_value=(None, history)),
-              patch.object(dt, "grid", return_value=(None, None)), patch.object(dt, "render"),
+              patch.object(hsd, "grid", return_value=(None, None)), patch.object(plot, "render"),
               redirect_stdout(StringIO()) as out):
             dt.main()
             return json.loads(out.getvalue())
