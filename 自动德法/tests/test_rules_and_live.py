@@ -106,6 +106,11 @@ class Bulletin(unittest.TestCase):
             insert(12, 2.5)
             before = archive.read_bytes()
             text = before.decode("utf-8")
+            self.assertEqual(text.splitlines()[2:4], [
+                "| UTC | 中心 | 云型 | FT | CI | Koba (hPa) |",
+                "|---|---|---|---:|---:|---:|",
+            ])
+            self.assertNotIn("对照汇总", text)
             self.assertEqual(text.count("SATFIX 测试"), 3)
             self.assertNotIn("2025-", text)
             self.assertLess(text.index("12:00Z"), text.index("2026-01-02"))
@@ -117,6 +122,33 @@ class Bulletin(unittest.TestCase):
             self.assertEqual(archive.read_bytes(), before)
             insert(12, 2, init=True)
             self.assertEqual(archive.read_text(encoding="utf-8").count("/INIT"), 2)
+
+    def test_timeline_ignores_seed_and_invalid_winds(self):
+        inputs = dt.frame_inputs(dict(utc=at(0), center=[12, 130], pattern="shear", CF=1.5))
+        self.assertNotIn("track_source", inputs)
+        self.assertNotIn("track_wind_kt", inputs)
+        row = r.analyze([], inputs)
+        row["bulletin"] = "SATFIX 测试"
+        seed = dict(seeded=True, inputs=dict(track_source="jma", track_wind_kt=50))
+        expected = ("# 测试 追踪记录\n\n| UTC | 中心 | 云型 | FT | CI | Koba (hPa) |\n"
+                    "|---|---|---|---:|---:|---:|\n"
+                    "| 2026-01-01 00:00Z | 12.00N 130.00E | shear | 1.5 | 1.5 | 1002 |\n"
+                    "\n## 2026-01-01 00:00Z\n\n```text\nSATFIX 测试\n```\n")
+        self.assertEqual(r._timeline("测试", [row]), expected)
+        for wind in (None, 0, -1):
+            invalid = dict(inputs, track_source="jma", track_wind_kt=wind)
+            self.assertEqual(r._timeline("测试", [seed, dict(row, inputs=invalid)]), expected)
+
+    def test_timeline_keeps_averaging_periods_separate(self):
+        frames = []
+        for hour, source in [(0, "jma"), (6, "jtwc")]:
+            row = r.analyze([], dict(utc=at(hour), CF=1.5, track_source=source, track_wind_kt=27))
+            frames.append(dict(row, bulletin="SATFIX 测试"))
+        text = r._timeline("测试", frames)
+        self.assertIn("| 29 (10m) | 27 | +2 |", text)
+        self.assertIn("| 25 (1m) | 27 | -2 |", text)
+        self.assertIn("对照汇总（1 帧，10m kt）：平均偏差 Bias +2.0 kt", text)
+        self.assertIn("对照汇总（1 帧，1m kt）：平均偏差 Bias -2.0 kt", text)
 
 
 class Rules(unittest.TestCase):

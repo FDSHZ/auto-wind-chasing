@@ -518,17 +518,57 @@ def format_bulletin(report, history=None):
                       f"RULES: {rules}", f"INTENSITY: {intensity}"])
 
 
+def _wind_summary(period, pairs):
+    estimates, tracks = zip(*pairs)
+    errors = [estimate - track for estimate, track in pairs]
+    n = len(pairs)
+    return (f"对照汇总（{n} 帧，{period} kt）：平均偏差 Bias {sum(errors)/n:+.1f} kt，"
+            f"平均绝对误差 MAE {sum(map(abs, errors))/n:.1f} kt，"
+            f"峰值 德法 {max(estimates):g} vs 路径 {max(tracks):g} kt")
+
+
 def _timeline(storm, rows):
-    lines = [f"# {storm} 追踪记录", "", "| UTC | 中心 | 云型 | FT | CI | Koba (hPa) |",
-             "|---|---|---|---:|---:|---:|"]
-    blocks = []
+    frames = []
+    comparisons = {}
     for row in rows:
         if row.get("seeded"):
             continue
+        inputs = row.get("inputs", {})
+        wind = inputs.get("track_wind_kt")
+        period = None
+        if isinstance(wind, (int, float)) and 0 < wind < math.inf:
+            period = "10m" if inputs.get("track_source") == "jma" else "1m"
+            comparisons.setdefault(period, [])
+        frames.append((row, period, wind))
+
+    header = "| UTC | 中心 | 云型 | FT | CI | Koba (hPa) |"
+    divider = "|---|---|---|---:|---:|---:|"
+    if comparisons:
+        unit = "/".join(comparisons) + " kt"
+        header += f" 德法 ({unit}) | 路径 ({unit}) | 偏差 |"
+        divider += "---:|---:|---:|"
+    lines = [f"# {storm} 追踪记录", "", header, divider]
+    blocks = []
+    for row, period, wind in frames:
         utc = instant(row["utc"]).strftime("%Y-%m-%d %H:%MZ")
-        lines.append(f"| {utc} | {_position(row.get('center'))} | {row.get('pattern') or '-'} "
-                     f"| {row['FT']:.1f} | {row['CI']:.1f} | {row['mslp_koba_hpa']} |")
+        line = (f"| {utc} | {_position(row.get('center'))} | {row.get('pattern') or '-'} "
+                f"| {row['FT']:.1f} | {row['CI']:.1f} | {row['mslp_koba_hpa']} |")
+        if comparisons:
+            # A resumed archive can contain both averaging periods. Never pool them.
+            basis = period or next(iter(comparisons))
+            key, table = ("wind_jma_10min_kt", JMA) if basis == "10m" else ("wind_1min_kt", WIND)
+            estimate = row.get(key, table[int(row["CI"]*2)-2])
+            label = f" ({basis})" if len(comparisons) > 1 else ""
+            line += f" {estimate:g}{label} |"
+            if period:
+                comparisons[period].append((estimate, wind))
+                line += f" {wind:g} | {estimate-wind:+g} |"
+            else:
+                line += " — | — |"
+        lines.append(line)
         blocks.extend(["", f"## {utc}", "", "```text", row["bulletin"], "```"])
+    for period, pairs in comparisons.items():
+        lines.extend(["", _wind_summary(period, pairs)])
     return "\n".join(lines + blocks) + "\n"
 
 

@@ -1008,7 +1008,8 @@ def frame_inputs(report):
         inputs["auto_patterns"] = {
             name: {k: v for k, v in candidate.items() if k != "ruler"}
             for name, candidate in report["auto_patterns"].items()}
-    for key in ("ascat_fix", "mw_fix", "vis_fix", "input_center", "image_utc", *rules.GEOMETRY):
+    for key in ("ascat_fix", "mw_fix", "vis_fix", "input_center", "image_utc",
+                "track_wind_kt", "track_source", *rules.GEOMETRY):
         if key in report:
             inputs[key] = report[key]
     return inputs
@@ -1231,6 +1232,9 @@ def replay(args, parser, track):
                 frame.seed = None
             if directory or frame.init:
                 frame.history_file, frame.dry_run = None, False
+            # JMA uses zero for TD fixes without a wind estimate.
+            if wind is not None and wind > 0:
+                report.update(track_wind_kt=wind, track_source=track["source"])
             finish_frame(frame, parser, report, field, directory, reset_history=frame.init)
             summary["processed_frames"] += 1
             last = {key: report[key] for key in ("FT", "CI", "pattern", "png")}

@@ -237,6 +237,52 @@ class Replay(unittest.TestCase):
         self.assertTrue(first["inputs"]["init"])
         self.assertFalse(second["inputs"]["init"])
 
+    def test_jma_wind_comparison_survives_replay(self):
+        data = track(point(0, 0, storm_class=2), point(6, 40, storm_class=3),
+                     point(12, 35, storm_class=3), point(18, None, storm_class=3), source="jma")
+        self.execute(data, "--replay", "2630")
+        rows = rules.load_history("ReplayTest")[1]
+        for row in (rows[0], rows[3]):
+            self.assertNotIn("track_wind_kt", row["inputs"])
+            self.assertNotIn("track_source", row["inputs"])
+        for row, wind in zip(rows[1:3], (40, 35)):
+            self.assertEqual(row["inputs"]["track_wind_kt"], wind)
+            self.assertEqual(row["inputs"]["track_source"], "jma")
+
+        archive = self.folder / "ReplayTest_报文.md"
+        text = archive.read_text(encoding="utf-8")
+        self.assertEqual(text.splitlines()[2:10], [
+            "| UTC | 中心 | 云型 | FT | CI | Koba (hPa) | 德法 (10m kt) | 路径 (10m kt) | 偏差 |",
+            "|---|---|---|---:|---:|---:|---:|---:|---:|",
+            "| 2026-10-02 00:00Z | 15.00N 140.00E | curved | 1.5 | 1.5 | 1002 | 29 | — | — |",
+            "| 2026-10-02 06:00Z | 15.00N 140.00E | curved | 2.0 | 2.0 | 998 | 36 | 40 | -4 |",
+            "| 2026-10-02 12:00Z | 15.00N 140.00E | curved | 2.5 | 2.5 | 993 | 43 | 35 | +8 |",
+            "| 2026-10-02 18:00Z | 15.00N 140.00E | curved | 3.0 | 3.0 | 987 | 50 | — | — |",
+            "",
+            "对照汇总（2 帧，10m kt）：平均偏差 Bias +2.0 kt，平均绝对误差 MAE 6.0 kt，峰值 德法 43 vs 路径 40 kt",
+        ])
+        rules.record("ReplayTest", rows[0]["inputs"])
+        self.assertEqual(archive.read_text(encoding="utf-8"), text)
+
+    def test_one_minute_wind_comparison(self):
+        for source in ("jtwc", "local"):
+            with self.subTest(source=source):
+                data = track(point(0, 45), point(6, 40.5), point(12, 51), source=source)
+                self.execute(data, "--replay", "2630", "--storm", source)
+                rows = [r for r in rules.load_history(source)[1] if not r.get("seeded")]
+                self.assertEqual([r["inputs"]["track_source"] for r in rows], [source]*3)
+                archive = self.folder / f"{source}_报文.md"
+                text = archive.read_text(encoding="utf-8")
+                lines = text.splitlines()
+                self.assertTrue(lines[2].endswith("| 德法 (1m kt) | 路径 (1m kt) | 偏差 |"))
+                self.assertTrue(lines[4].endswith("| 45 | 45 | +0 |"))
+                self.assertTrue(lines[5].endswith("| 45 | 40.5 | +4.5 |"))
+                self.assertTrue(lines[6].endswith("| 45 | 51 | -6 |"))
+                self.assertEqual(lines[8], "对照汇总（3 帧，1m kt）：平均偏差 Bias -0.5 kt，"
+                                 "平均绝对误差 MAE 3.5 kt，峰值 德法 45 vs 路径 51 kt")
+                rules.record(source, rows[0]["inputs"])
+                self.assertEqual(archive.read_text(encoding="utf-8"), text)
+
     def test_init_replaces_archive_at_first_success_then_resumes(self):
         path = self.folder / "ReplayTest.json"
         old = [dict(utc=point(hour)["utc"], FT=3.) for hour in (-8760, 0, 6, 12, 8760)]
