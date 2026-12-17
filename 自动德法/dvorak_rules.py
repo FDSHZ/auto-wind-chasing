@@ -69,6 +69,12 @@ def bounded(value):
     return max(1., min(8., value))
 
 
+def can_cold_start(data):
+    return (data.get("pattern") == "eye" and data.get("cold_start_ok", True)
+            and not (data.get("init") or data.get("ccc") or data.get("unclear_dt"))
+            and (data.get("manual_dt") is not None or data.get("CF") is not None))
+
+
 def bdo_seed(data):
     if data.get("ccc") or data.get("unclear_dt"):
         raise ValueError("无数字 --seed 不能与 --ccc 或 --unclear-dt 同用")
@@ -457,8 +463,7 @@ def analyze(history, data):
         else:
             ft, source = met, "MET"
         triggers.append("初选 " + source)
-        if (not prev and clear and data.get("pattern") == "eye" and not data.get("init")
-                and data.get("cold_start_ok", True)):
+        if not prev and can_cold_start(data):
             met = ft = dt
             triggers.append("BDO 冷启动")
         elif not prev:
@@ -690,10 +695,7 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
     has_other = any(not row.get("seeded") and stamp(row["utc"]) != key for row in rows)
     if seed is not None and has_other:
         raise ValueError("已有其他时次的真实记录，不能使用 --seed")
-    auto_eye = (seed is None and not has_other and data.get("pattern") == "eye"
-                and data.get("cold_start_ok", True)
-                and not (data.get("init") or data.get("ccc") or data.get("unclear_dt"))
-                and (data.get("manual_dt") is not None or data.get("CF") is not None))
+    auto_eye = seed is None and not has_other and can_cold_start(data)
     cold_start = seed == [] or auto_eye
     if cold_start:
         seed = bdo_seed(data)

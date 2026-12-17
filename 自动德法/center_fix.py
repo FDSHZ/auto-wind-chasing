@@ -380,6 +380,9 @@ def fix_history(args):
     return []
 
 
+ASCAT_MAX_FT = 3.5
+
+
 def prior_ft(args, now, rows):
     recent = max((r for r in rows if now-24*rules.HOUR <= rules.instant(r["utc"]) < now),
                  key=lambda r: rules.instant(r["utc"]), default=None)
@@ -390,13 +393,20 @@ def prior_ft(args, now, rows):
     return None
 
 
-def ascat_fix(args, utc, rows=None, panel=None):
-    now = rules.instant(utc)
+def ascat_guard(args, now, rows=None):
     if rows is None:
         rows = fix_history(args)
     ft = prior_ft(args, now, rows)
-    if ft is not None and ft > 3.5:
-        return dict(used=False, reason="storm_too_strong")
+    rejection = dict(used=False, reason="storm_too_strong") if ft is not None and ft > ASCAT_MAX_FT else None
+    return rows, ft, rejection
+
+
+def ascat_fix(args, utc, rows=None, panel=None, *, checked=False):
+    now = rules.instant(utc)
+    if rows is None or not checked:
+        rows, _, rejection = ascat_guard(args, now, rows)
+        if rejection:
+            return rejection
     motion = estimate_motion(rows, now, args.center)
     scene, reason = None, "insufficient_coverage"
     for ref, center, half in search_windows(now, args.center, motion, args.ascat_hours):

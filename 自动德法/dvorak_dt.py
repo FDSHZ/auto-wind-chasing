@@ -959,14 +959,14 @@ def measure(args, parser, interactive=False):
         order.append("ascat_fix")
     if mw:
         order.append("mw_fix")
+    ascat_checked = False
     if cascade and ascat and not report:
-        if rows is None:
-            rows = center_fix.fix_history(args)
-        ft = center_fix.prior_ft(args, time, rows)
-        if ft is not None and ft > 3.5:
-            diagnostics["ascat_fix"] = dict(used=False, reason="storm_too_strong")
+        rows, ft, rejection = center_fix.ascat_guard(args, time, rows)
+        ascat_checked = True
+        if rejection:
+            diagnostics["ascat_fix"] = rejection
             order.remove("ascat_fix")
-        elif ft == 3.5:
+        elif ft == center_fix.ASCAT_MAX_FT:
             order.reverse()
     if vis:
         order.append("vis_fix")
@@ -977,7 +977,7 @@ def measure(args, parser, interactive=False):
             continue
         panel = None if getattr(args, "no_panel", False) else {}
         if key == "ascat_fix":
-            info = center_fix.ascat_fix(args, utc, rows, panel)
+            info = center_fix.ascat_fix(args, utc, rows, panel, checked=ascat_checked)
             sensor = "ascat_llcc"
         elif key == "mw_fix":
             info = center_fix.microwave_fix(args, utc, panel)
@@ -1271,9 +1271,7 @@ def replay(args, parser, track):
                 summary["failed_frames"] += 1
                 print(f"{progress} 警告：{point['utc']} {reason}，跳过", file=sys.stderr)
                 continue
-            if (auto_seed and report["pattern"] == "eye" and report.get("cold_start_ok", True)
-                    and not (frame.ccc or frame.unclear_dt)
-                    and (frame.manual_dt is not None or report.get("CF") is not None)):
+            if auto_seed and rules.can_cold_start({**vars(frame), **report}):
                 frame.seed = None
             if directory or frame.init:
                 frame.history_file, frame.dry_run = None, False

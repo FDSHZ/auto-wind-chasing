@@ -572,10 +572,15 @@ class Seed(unittest.TestCase):
 
     def test_eye_direct_analysis(self):
         data = dict(utc=at(0), pattern="eye", CF=5.)
+        self.assertTrue(r.can_cold_start(data))
+        self.assertTrue(r.can_cold_start(dict(data, CF=None, manual_dt=5.)))
         first = r.analyze([], data)
         self.assertEqual((first["MET"], first["FT"], first["DT"]), (5, 5, 5))
         self.assertIn("BDO 冷启动", first["triggers"])
         self.assertEqual(r.analyze([], dict(data, init=True))["FT"], 1.5)
+        for flags in (dict(ccc=True), dict(unclear_dt=True), dict(CF=None),
+                      dict(cold_start_ok=False), dict(init=True), dict(pattern="embc")):
+            self.assertFalse(r.can_cold_start(dict(data, **flags)))
         for flags in (dict(ccc=True), dict(unclear_dt=True), dict(CF=None)):
             out = r.record("测试", dict(data, **flags), directory=self.directory)
             self.assertLessEqual(out["FT"], 1.5)

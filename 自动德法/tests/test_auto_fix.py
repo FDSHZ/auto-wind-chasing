@@ -188,5 +188,10 @@ class Physics(unittest.TestCase):
             self.assertEqual(center_fix.ascat_fix(args, utc, [])["reason"], "storm_too_strong")
             auth.assert_not_called()
             rows = [dict(utc="2024-09-05T18:00Z", FT=3.5)]
-            self.assertEqual(center_fix.ascat_fix(args, utc, rows)["reason"], "storm_too_strong")
+            with patch.object(center_fix, "prior_ft", wraps=center_fix.prior_ft) as check:
+                _, ft, rejection = center_fix.ascat_guard(args, now, rows)
+                self.assertEqual((ft, rejection), (3.5, None))
+                self.assertEqual(center_fix.ascat_fix(args, utc, rows, checked=True)["reason"],
+                                 "storm_too_strong")
+                self.assertEqual(check.call_count, 1)
             auth.assert_called_once()

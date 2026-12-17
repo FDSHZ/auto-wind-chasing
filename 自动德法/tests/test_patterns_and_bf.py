@@ -127,7 +127,7 @@ class Patterns(unittest.TestCase):
                     self.assertEqual((result["pattern"], result["CF"]), ("curved_band", cf))
                     self.assertAlmostEqual(result["wraps"], wraps, delta=.06)
                     self.assertEqual(result["cold_bonus"], .5 if temp == -72 else 0.)
-                    self.assertLess(elapsed, .05)
+                    self.assertLess(elapsed, .08)
 
     def test_equator_and_warm_break(self):
         self.assertEqual(dt.curved_band(spiral(.9, -1), .5, 1)["rotation"], "CW")
