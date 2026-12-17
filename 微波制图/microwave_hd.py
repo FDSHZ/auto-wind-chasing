@@ -5,7 +5,7 @@ import argparse
 import json
 import math
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -337,6 +337,13 @@ def render(panels, axis, path, title, subtitle, unit_label, scale, chinese):
 
 
 NATIVE_RANGE = (100, 320)
+EXPOSED_RANGE = (220, 285)
+# Resolve warm ocean and rain-band contrast near the blue end of the PCT scale.
+EXPOSED_PALETTE = (
+    (220, (27, 39, 85)), (245, (36, 97, 161)), (260, (42, 174, 189)),
+    (270, (160, 224, 174)), (275, (255, 226, 121)), (280, (241, 113, 57)),
+    (285, (149, 29, 67)),
+)
 # Approximate the Milton reference colorbar. Closely spaced anchors preserve its hard breaks.
 NATIVE_PALETTE = (
     (100, (7, 24, 65)), (125, (119, 132, 155)), (150, (250, 249, 253)),
@@ -349,8 +356,8 @@ NATIVE_PALETTE = (
 )
 
 
-def native_colors(values, scale):
-    anchors, colors = zip(*NATIVE_PALETTE)
+def native_colors(values, scale, palette=NATIVE_PALETTE):
+    anchors, colors = zip(*palette)
     values = np.clip(values, *scale)
     return np.stack([np.interp(values, anchors, channel) for channel in zip(*colors)],
                     axis=-1).round().astype(np.uint8)
@@ -495,7 +502,8 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
     covered = owner >= 0
     if not np.any(covered):
         raise ValueError("No usable native sample intersects this map. Check the center and swath.")
-    colors = native_colors(samples[:, 4], args.range)
+    palette = EXPOSED_PALETTE if args.exposed else NATIVE_PALETTE
+    colors = native_colors(samples[:, 4], args.range, palette)
     rgb = np.full((size, size, 3), 255, dtype=np.uint8)
     rgb[covered] = colors[owner[covered]]
     plot = Image.fromarray(rgb)
@@ -532,10 +540,12 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
 
     low, high = args.range
     legend_x = plot_x + size + 24
-    legend = native_colors(np.linspace(high, low, size), args.range)
+    legend = native_colors(np.linspace(high, low, size), args.range, palette)
     page.paste(Image.fromarray(np.repeat(legend[:, None, :], 33, axis=1)), (legend_x, plot_y))
     draw.rectangle((legend_x, plot_y, legend_x + 33, plot_y + size), outline="#303d47", width=1)
-    if (low, high) == NATIVE_RANGE:
+    if args.exposed:
+        color_ticks = [value for value, _ in palette]
+    elif (low, high) == NATIVE_RANGE:
         color_ticks = np.arange(low, high, 25)
     elif 60 <= high - low <= 220:
         color_ticks = np.arange(math.ceil(low / 20) * 20, high + 0.01, 20)
@@ -547,6 +557,27 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
         draw.text((legend_x+42, y), f"{value:g}", font=font(22), fill=ink, anchor="lm")
     page.save(path, dpi=(160, 160))
     return {"native_samples": int(np.unique(owner[covered]).size), "value_labels": count}
+
+
+def exposed_core(scene, center):
+    """Check observed, unsmoothed dual-pol samples at the actual plot center."""
+    samples = []
+    for horn in scene.horns.values():
+        lat, lon = horn["lat"], horn["lon"]
+        ok = (abs(lat-center[0]) <= 1.5) & (abs(lat) <= 90) & (lon >= -180) & (lon <= 360)
+        ok &= horn.get("valid", True) & np.isfinite(horn["V"]) & np.isfinite(horn["H"])
+        x, y = local_xy(lat[ok], lon[ok], *center)
+        near = np.hypot(x, y) <= 150
+        samples.append(np.array([x[near], y[near], horn["V"][ok][near], horn["H"][ok][near]]))
+    x, y, v, h = np.concatenate(samples, axis=1)
+    core = np.hypot(x, y) <= 50
+    quadrants = 2*(x[core] >= 0) + (y[core] >= 0)
+    if core.sum() < 12 or np.unique(quadrants).size < 3:
+        return False
+    pct = v + .818*(v-h)
+    # Reject uniform scenes, warm land and deep scattering over the center.
+    return bool(np.mean(v-h >= 7) >= .05 and np.ptp(np.percentile(h, [10, 90])) >= 5
+                and np.mean(pct[core] < 240) < .10 and np.median(pct[core]) >= 255)
 
 
 def main():
@@ -595,6 +626,8 @@ def main():
         parser.error("--nrt 需要 --center LAT LON")
     if not args.out:
         parser.error("出图需要 --out")
+    adaptive = args.nrt and args.channel is None and args.width_km is None and args.range is None
+    args.exposed = False
     args.channel = args.channel or ("PCT" if args.nrt else "H")
     args.layout = args.layout or ("comparison" if args.demo else "native")
     native = args.layout == "native"
@@ -629,15 +662,22 @@ def main():
             else:
                 scene = read_scene(args.input, read_channel, args.sensor)
             instrument = scene.instrument
-            if args.auto_center:
+            if args.auto_center or adaptive:
                 from mw_center import find_mw_center
                 guess = args.center or scene.center
-                fix = find_mw_center(scene, guess,
-                                     overpass_utc=result.overpass_utc if args.nrt else None,
-                                     files=[p.name for p in result.paths] if args.nrt else [args.input.name])
+                # A locked center still needs an eyewall check, without low-band refinement.
+                diagnostic = find_mw_center(scene if args.auto_center else replace(scene, low_horns=None),
+                                             guess, overpass_utc=result.overpass_utc if args.nrt else None,
+                                             files=[p.name for p in result.paths] if args.nrt else [args.input.name])
+                if args.auto_center:
+                    fix = diagnostic
             refined = fix is not None and fix.confidence != "low"
+            plot_center = fix.center if refined else args.center
+            if adaptive and not diagnostic.ring_detected and exposed_core(scene, plot_center):
+                args.exposed = True
+                args.channel, args.range, args.width_km = "H", EXPOSED_RANGE, 300
             swaths, center, center_source = project_scene(
-                scene.horns, scene.center, fix.center if refined else args.center, args.channel, args.pct_theta)
+                scene.horns, scene.center, plot_center, args.channel, args.pct_theta)
             if refined:
                 center_source = "mw_fix"
         band = instrument.band(args.channel)
@@ -666,7 +706,8 @@ def main():
             stats["mw_fix"] = asdict(fix)
         if args.nrt:
             stats.update(files=[p.name for p in result.paths], overpass_utc=result.overpass_utc,
-                         distance_km=result.distance_km)
+                         distance_km=result.distance_km, width_km=args.width_km,
+                         range=args.range, exposed_display=args.exposed)
         if native:
             subtitle = args.label.strip()
             if args.demo and not subtitle:

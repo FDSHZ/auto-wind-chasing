@@ -67,6 +67,97 @@ class Cascade(unittest.TestCase):
         self.assertEqual(self.measure()["center_source"], "ascat_llcc")
         self.assertEqual(self.order(), ["microwave_fix", "ascat_fix"])
 
+    def test_microwave_short_circuits_vis(self):
+        for flags in (dict(ring_detected=True, confidence="medium"),
+                      dict(ring_detected=False, confidence="high"),
+                      dict(ring_detected=False), dict(confidence="medium"), {}):
+            with self.subTest(flags=flags):
+                self.calls.microwave_fix.return_value = dict(used=True, advected_center=[15, 141], **flags)
+                report = self.measure()
+                self.assertEqual(report["vis_fix"], dict(used=False, reason="microwave_fix"))
+                self.calls.vis_fix.assert_not_called()
+
+    def test_microwave_eye_short_circuits_vis(self):
+        self.find.side_effect = [None, (30, 30)]
+        self.calls.microwave_fix.return_value = dict(used=True, advected_center=[15, 141],
+                                                    ring_detected=False, confidence="medium")
+        report = self.measure()
+        self.assertEqual(report["center_source"], "mw_archer")
+        self.assertEqual(report["vis_fix"]["reason"], "microwave_fix")
+        self.calls.vis_fix.assert_not_called()
+
+    def cross_fix(self, vis, *, dt_hours=1., tilt_km=None, vis_panel=True, missing_ir=False):
+        def microwave(args, utc, panel):
+            panel.update(pct="mw")
+            return dict(used=True, ring_detected=False, confidence="medium", dt_hours=dt_hours,
+                        tilt_km=tilt_km, raw_center=[15, 140], advected_center=[15, 140.5])
+
+        def cloud(args, utc, frames, panel):
+            if vis_panel:
+                panel.update(vectors="vis")
+            return vis.copy()
+
+        self.calls.microwave_fix.side_effect = microwave
+        self.calls.vis_fix.side_effect = cloud
+        fields = [np.full((61, 61), value) for value in (-65., -60., np.nan if missing_ir else -55.)]
+        with patch.object(hsd, "sample", side_effect=fields):
+            return dt.measure(self.args, argparse.ArgumentParser())
+
+    def test_high_vis_overrides_separated_advected_center(self):
+        self.args.storm = "A"
+        self.rows.append(dict(utc="2024-09-05T18:00Z", FT=3.5))
+        report, field = self.cross_fix(dict(used=True, confidence="high", raw_center=[15, 140]))
+        self.assertEqual(self.order(), ["microwave_fix", "vis_fix"])
+        self.assertEqual(report["ascat_fix"]["reason"], "microwave_fix")
+        self.assertEqual(report["center_source"], "vis_cloud_motion")
+        self.assertEqual(report["center"], [15, 140])
+        np.testing.assert_array_equal(field, -55.)
+        self.assertEqual(report["_panel"], dict(vectors="vis"))
+        inputs = dt.frame_inputs(report)
+        self.assertTrue(inputs["vis_fix"]["used"])
+        self.assertEqual(inputs["vis_fix"]["dt_hours"], 0)
+        self.assertEqual(inputs["vis_fix"]["arbitration"], "center_separation")
+        self.assertAlmostEqual(inputs["vis_fix"]["separation_km"], 53.7, places=1)
+        self.assertFalse(inputs["mw_fix"]["used"])
+        self.assertEqual(inputs["mw_fix"]["reason"], "overridden_by_high_confidence_vis")
+
+    def test_high_vis_overrides_time_gap_or_tilt_without_stale_panel(self):
+        for hours, tilt, reason in [(-3., None, "overpass_time_gap"), (0., 30., "microwave_tilt")]:
+            with self.subTest(reason=reason):
+                vis = dict(used=True, confidence="high", raw_center=[15, 140.51])
+                report, _ = self.cross_fix(vis, dt_hours=hours, tilt_km=tilt, vis_panel=False)
+                self.assertEqual(report["center_source"], "vis_cloud_motion")
+                self.assertEqual(report["vis_fix"]["arbitration"], reason)
+                self.assertNotIn("_panel", report)
+
+    def test_vis_rejection_keeps_microwave_field_and_panel(self):
+        for vis, reason in [
+                (dict(used=True, confidence="medium", raw_center=[15, 140]), "requires_high_confidence"),
+                (dict(used=True, confidence="low", raw_center=[15, 140]), "requires_high_confidence"),
+                (dict(used=False, reason="twilight"), "twilight"),
+                (dict(used=False, reason="insufficient_vectors"), "insufficient_vectors"),
+                (dict(used=True, confidence="high", raw_center=[15, 140.51]), "insufficient_separation"),
+                (dict(used=True, confidence="high", raw_center=[15, 140]), "infrared_unavailable")]:
+            with self.subTest(vis=vis):
+                report, field = self.cross_fix(vis, missing_ir=reason == "infrared_unavailable")
+                self.assertEqual(report["center_source"], "mw_archer")
+                self.assertEqual(report["center"], [15, 140.5])
+                np.testing.assert_array_equal(field, -60.)
+                self.assertEqual(report["_panel"], dict(pct="mw"))
+                self.assertTrue(report["mw_fix"]["used"])
+                self.assertFalse(report["vis_fix"]["used"])
+                self.assertEqual(report["vis_fix"]["reason"], reason)
+
+    def test_unaligned_microwave_kept_without_vis_download(self):
+        for stamp in ("00:01", "00:00:01", "00:00:00.000001"):
+            with self.subTest(stamp=stamp):
+                self.args.utc = f"2024-09-06T{stamp}Z"
+                report, _ = self.cross_fix({})
+                self.calls.vis_fix.assert_not_called()
+                self.assertEqual(report["vis_fix"]["reason"], "unaligned_time")
+                self.assertEqual(report["center_source"], "mw_archer")
+                self.assertEqual(report["_panel"], dict(pct="mw"))
+
     def test_strong_history_or_seed(self):
         self.args.storm = "A"
         self.calls.microwave_fix.return_value = dict(used=True, advected_center=[15, 141])

@@ -971,8 +971,11 @@ def measure(args, parser, interactive=False):
     if vis:
         order.append("vis_fix")
 
+    mw_info = None
     for key in order:
-        if skipped:
+        # A provisional microwave hit still short-circuits a later ASCAT pass.
+        cross_check = key == "vis_fix" and mw_info is not None
+        if skipped and not cross_check:
             diagnostics[key] = dict(used=False, reason=skipped)
             continue
         panel = None if getattr(args, "no_panel", False) else {}
@@ -991,6 +994,16 @@ def measure(args, parser, interactive=False):
         diagnostics[key] = info
         if not info["used"]:
             continue
+        if cross_check:
+            if info.get("confidence") != "high":
+                info.update(used=False, reason="requires_high_confidence")
+                continue
+            offset = hsd.local_xy(*info["raw_center"], *mw_info["advected_center"])
+            info["separation_km"] = float(np.hypot(*offset))
+            override_reason = center_fix.vis_override_reason(mw_info, info["separation_km"])
+            if not override_reason:
+                info.update(used=False, reason="insufficient_separation")
+                continue
         target = info["raw_center" if key == "vis_fix" else "advected_center"]
         try:
             field = sample_target(target)
@@ -1001,6 +1014,13 @@ def measure(args, parser, interactive=False):
         except (ValueError, OSError, HTTPException, EOFError, struct.error):
             info.update(used=False, reason="infrared_unavailable")
             continue
+        if (key == "mw_fix" and report is None and "vis_fix" in order
+                and info.get("ring_detected") is False and info.get("confidence") == "medium"):
+            mw_info = info
+        if cross_check:
+            info.update(arbitration=override_reason, dt_hours=0.)
+            mw_info.update(used=False, reason="overridden_by_high_confidence_vis")
+            diagnostics.pop("_panel", None)
         source = sensor
         if panel:
             diagnostics["_panel"] = panel

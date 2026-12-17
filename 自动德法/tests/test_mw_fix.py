@@ -85,6 +85,16 @@ class Microwave(unittest.TestCase):
     def run_frame(self):
         return dt.measure(self.args, argparse.ArgumentParser())[0]
 
+    def test_optional_low_band_diagnostics(self):
+        legacy = center_fix.microwave_fix(self.args, self.args.utc)
+        self.assertNotIn("low_band_used", legacy)
+        self.assertNotIn("tilt_km", legacy)
+        for used, tilt in [(False, None), (True, 32.)]:
+            self.fix.low_band_used, self.fix.tilt_km = used, tilt
+            info = center_fix.microwave_fix(self.args, self.args.utc)
+            self.assertIs(info["low_band_used"], used)
+            self.assertEqual(info["tilt_km"], tilt)
+
     def test_eye_first(self):
         self.eye.return_value = dict(pattern="eye", CF=5.)
         self.find.return_value = (30, 30)

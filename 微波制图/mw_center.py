@@ -17,6 +17,8 @@ class MwFix:
     score: float
     confidence: str
     files: tuple[str, ...]
+    low_band_used: bool = False
+    tilt_km: float | None = None
 
 
 def _project(lat, lon, origin):
@@ -39,18 +41,19 @@ def _inverse(x, y, origin):
     return float(np.degrees(lat)), float((origin[1]+np.degrees(lon)+180) % 360-180)
 
 
-def _fields(scene, origin, half):
+def _fields(scene, origin, half, *, low=False):
     n = 2*half+1
-    sums = np.zeros((4, n*n))
+    sums = np.zeros((5, n*n))
     nearest, scan_time = np.inf, None
-    for horn in scene.horns.values():
+    horns = scene.low_horns if low else scene.horns
+    for horn in horns.values():
         lat, lon = horn["lat"], horn["lon"]
         # Cull distant scans before doing spherical trigonometry on full orbits.
         ok = (abs(lat-origin[0]) <= half*STEP*1.5/110) & (abs(lat) <= 90)
         ok &= (lon >= -180) & (lon <= 360) & horn.get("valid", True)
         ok &= np.isfinite(horn["V"]) & np.isfinite(horn["H"])
         x, y = _project(lat[ok], lon[ok], origin)
-        if "scan_utc" in horn and x.size:
+        if not low and "scan_utc" in horn and x.size:
             times = horn["scan_utc"][np.nonzero(ok)[0]]
             distance2 = np.where(np.isnat(times), np.inf, x*x+y*y)
             closest = distance2.argmin()
@@ -61,16 +64,21 @@ def _fields(scene, origin, half):
         keep = (i >= 0) & (i < n) & (j >= 0) & (j < n)
         idx = j[keep]*n+i[keep]
         v, h = horn["V"][ok][keep], horn["H"][ok][keep]
-        pct = 1.818*v-.818*h
-        land = (pct > 268) & (v-h < 7)
-        # Exclude warm land before smoothing H so the kernel cannot spread
-        # a coastline step into the surrounding ocean. Keep all PCT samples.
-        for row, values in zip(sums, (None, pct, np.where(land, 0, h), ~land)):
+        diff = v-h
+        # At 37 GHz only use V for support and the warm-land test.
+        pct = v if low else v+.818*diff
+        land = (pct > 268) & (diff < 7)
+        # Both ocean channels must exclude land before smoothing.
+        for row, values in zip(sums, (None, pct, np.where(land, 0, h), ~land, np.where(land, 0, diff))):
             row += np.bincount(idx, weights=values, minlength=n*n)
 
     # Limit observational support separately from the smoothing kernel.
     count = sums[0].reshape(n, n)
-    reach = int(np.ceil(scene.instrument.sample_gap/(2*STEP)))
+    gap = scene.instrument.sample_gap
+    coarse = low and scene.instrument.title.startswith("SSMIS")
+    if low:
+        gap = 30 if coarse else max(12, gap)
+    reach = int(np.ceil(gap/(2*STEP)))
     support = count > 0
     for axis in (0, 1):
         padded = np.pad(support, [(reach, reach) if a == axis else (0, 0) for a in (0, 1)])
@@ -78,49 +86,65 @@ def _fields(scene, origin, half):
     r2 = (np.arange(-half, half+1)*STEP)**2
     if support[r2[:, None]+r2 <= 80**2].mean() < .35:
         return None, scan_time
-    kernel = np.exp(-.5*(np.arange(-10, 11)*STEP/7)**2)
-    smooth = sums.reshape(4, n, n)
+    sigma = 13 if coarse else 7
+    extent = round(3*sigma/STEP)
+    kernel = np.exp(-.5*(np.arange(-extent, extent+1)*STEP/sigma)**2)
+    smooth = sums.reshape(5, n, n)
     land = (count > 0) & (smooth[3] == 0)
-    for axis in (1, 2):
-        smooth = np.apply_along_axis(np.convolve, axis, smooth, kernel, "same")
+    # One convolution per axis. Zero gutters prevent mixing adjacent rows.
+    for _ in range(2):
+        rows = np.pad(smooth.swapaxes(1, 2), ((0, 0), (0, 0), (0, extent)))
+        smooth = np.convolve(rows.ravel(), kernel, "same").reshape(rows.shape)[:, :, :n]
     # Extend the classification to interpolated cells between sparse scans.
     land |= (count == 0) & (smooth[3] < .5*smooth[0])
-    fields = np.full((2, n, n), np.nan)
+    fields = np.full((3, n, n), np.nan)
     np.divide(smooth[1], smooth[0], out=fields[0], where=support & (smooth[0] > 0))
-    np.divide(smooth[2], smooth[3], out=fields[1], where=support & ~land & (smooth[3] > 0))
+    ocean = support & ~land & (smooth[3] > 0)
+    np.divide(smooth[2], smooth[3], out=fields[1], where=ocean)
+    np.divide(smooth[4], smooth[3], out=fields[2], where=ocean)
     return fields, scan_time
 
 
-def _gradients(fields):
-    valid = np.isfinite(fields[0])
-    interior = np.lib.stride_tricks.sliding_window_view(valid, (3, 3)).all((-1, -2))
-    y, x = np.nonzero(interior)
+def _gradients(fields, *, low=False):
+    pct, h, diff = fields
+    weight, real, imag, gx, gy = np.zeros((5, *pct.shape))
+    # Keep uncapped PCT slopes for the eyewall even where H and V-H are masked.
+    window = np.lib.stride_tricks.sliding_window_view
+    if not low:
+        interior = window(np.isfinite(pct), (3, 3)).all((-1, -2))
+        gx[1:-1, 1:-1] = np.where(interior, (pct[1:-1, :-2]-pct[1:-1, 2:])/(2*STEP), 0)
+        gy[1:-1, 1:-1] = np.where(interior, (pct[:-2, 1:-1]-pct[2:, 1:-1])/(2*STEP), 0)
+
+    # A one-cell halo keeps both ocean stencils off warm land.
+    ocean = window(np.isfinite(h), (3, 3)).all((-1, -2))
+    y, x = np.nonzero(ocean)
+    if not y.size:
+        return weight, real, imag, gx, gy
+    hx, dx = ((a[1:-1, 2:]-a[1:-1, :-2])[ocean]/(2*STEP) for a in (h, diff))
+    hy, dy = ((a[2:, 1:-1]-a[:-2, 1:-1])[ocean]/(2*STEP) for a in (h, diff))
     y, x = y+1, x+1
+    channels = [(.35, hx, hy), (1.5, dx, dy)]
+    if not low:
+        channels.append((.08, gx[y, x], gy[y, x]))
+        # Rain warms H as V-H falls. At an ice edge both can fall together.
+        rain = (np.hypot(dx, dy) >= .005) & (hx*dx + hy*dy <= 0)
+        damping = rain*np.clip((pct[y, x]-245)/25, 0, 1)**2
     # Double-angle representation makes alignment invariant to gradient sign.
-    weight, real, imag, gx, gy = np.zeros((5, *valid.shape))
-    for channel, field in enumerate(fields):
-        if channel == 1:
-            # A one-cell halo keeps the H difference stencil off warm land.
-            interior = np.lib.stride_tricks.sliding_window_view(np.isfinite(field), (3, 3)).all((-1, -2))
-            keep = interior[y-1, x-1]
-            y, x = y[keep], x[keep]
-        dx = (field[y, x+1]-field[y, x-1])/(2*STEP)
-        dy = (field[y+1, x]-field[y-1, x])/(2*STEP)
+    for factor, dx, dy in channels:
         mag = np.hypot(dx, dy)
-        if not mag.size:
-            continue
         cap = max(.1, np.percentile(mag, 95))
-        w = np.minimum(mag, cap)
+        w = factor*np.minimum(mag, cap)
+        if not low:
+            w *= damping
+        w[mag < .005] = 0
         scale = .5*w/np.maximum(mag**2, 1e-12)
         real[y, x] += scale*(dx**2-dy**2)
         imag[y, x] += scale*2*dx*dy
         weight[y, x] += w
-        if channel == 0:
-            gx[y, x], gy[y, x] = -dx, -dy
     return weight, real, imag, gx, gy
 
 
-def _search(fields, lat, search):
+def _search(fields, lat, search, *, scene=None, origin=None):
     half = len(fields[0])//2
     # Pad so even the outer 110 km annulus never wraps to another scan row.
     pct, weight, real, imag, gx, gy = [
@@ -147,42 +171,99 @@ def _search(fields, lat, search):
     radii = np.arange(8, 77, 4)[:, None]/STEP
     rays = (np.rint(radii*cos)+stride*np.rint(radii*sin)).astype(int)
 
-    def peak(axis, x0=0, y0=0):
+    def candidates(axis, x0=0, y0=0):
         x, y = np.meshgrid(axis+x0, axis+y0)
         dist = np.hypot(x, y)*STEP
         ok = dist <= search
         x, y, dist = x[ok], y[ok], dist[ok]
         centers = len(pct)//2+x+y*stride
+        return x, y, centers, .000008*dist**2
+
+    def spiral(centers, gradients):
+        w, re, im = gradients
         idx = centers[:, None]+offsets
-        weights = weight[idx]
+        weights = w[idx]
         total = weights.sum(1)
         valid = weights > 0
         coverage = np.minimum(1, valid.sum(1)/(.35*len(offsets)))
         coverage[np.logical_or.reduceat(valid, starts, axis=1).sum(1) < 5] = 0
-        a, b = real[idx], imag[idx]
-        spiral = np.maximum.reduce([(a*c+b*s).sum(1) for c, s in normals])/np.maximum(total, 1e-9)
+        a, b = re[idx], im[idx]
+        alignment = np.maximum.reduce([np.einsum("ij,j->i", a, c) + np.einsum("ij,j->i", b, s)
+                                       for c, s in normals])
+        return coverage*alignment/np.maximum(total, 1e-9)
 
+    def eyewall(centers):
         idx = centers[:, None, None]+rays
         outward = gx[idx]*cos+gy[idx]*sin
         # Compare the inner slope with the colder wall 8 km farther out.
         contrast = pct[centers, None, None]-pct[idx[:, 2:]]
         slope = outward[:, :-2]
-        good = (slope > .25) & (contrast > 5)
-        sectors = good.reshape(len(x), -1, 8, 3).sum(-1) >= 2
-        closed = sectors.sum(-1) >= 5
+        good = (slope > .25) & (contrast > 10) & (pct[idx[:, 2:]] <= 260)
+        sectors = good.reshape(len(centers), -1, 8, 3).sum(-1) >= 2
+        closed = sectors.sum(-1) >= 7
         strength = np.where(good, np.minimum(slope, 4)*np.minimum(contrast/30, 1), 0)
         ring = (closed*strength.mean(-1)).max(1)
-        ring[~eye_allowed[centers] | (coverage == 0)] = 0
-        score = coverage*(spiral + .16*ring) - .000008*dist**2
-        score[~np.isfinite(pct[centers])] = -np.inf
+        ring[~eye_allowed[centers]] = 0
+        return ring
+
+    warm = pct >= 245
+
+    def best_at(grid, scores, allowed=warm):
+        x, y, centers, penalty = grid
+        score = np.where(allowed[centers], scores-penalty, -np.inf)
         best = score.argmax()
         if not np.isfinite(score[best]):
-            return 0, 0, 0., False
-        return x[best], y[best], float(score[best]), bool(ring[best] > 0)
+            return 0, 0, 0.
+        return x[best], y[best], float(score[best])
 
     limit = int(search/STEP)//3*3
-    x, y, _, _ = peak(np.arange(-limit, limit+1, 3))
-    return peak(np.arange(-4, 5), x, y)
+    coarse = candidates(np.arange(-limit, limit+1, 3))
+    fine = np.arange(-4, 5)
+    ring = eyewall(coarse[2])
+    if ring.any():
+        # Use undamped PCT alignment only where the cold wall closes.
+        mag = np.hypot(gx, gy)
+        scale = .5/np.maximum(mag, 1e-9)
+        ice = (mag, scale*(gx**2-gy**2), scale*2*gx*gy)
+
+        def ring_peak(grid, strength):
+            use = strength > 0
+            score = np.full(len(strength), -np.inf)
+            alignment = spiral(grid[2][use], ice)
+            score[use] = np.where(alignment >= .10, alignment + .16*strength[use], -np.inf)
+            return best_at(grid, score, eye_allowed)
+
+        x, y, _ = ring_peak(coarse, ring)
+        local = candidates(fine, x, y)
+        result = ring_peak(local, eyewall(local[2]))
+        if result[2] >= .12:
+            return *result, True, False, None
+
+    high = weight, real, imag
+    high_scores = spiral(coarse[2], high)
+    x, y, _ = best_at(coarse, high_scores)
+    local = candidates(fine, x, y)
+    result = best_at(local, spiral(local[2], high))
+    if scene is None or not scene.low_horns:
+        return *result, False, False, None
+
+    low_fields, _ = _fields(scene, origin, half, low=True)
+    if low_fields is None:
+        return *result, False, False, None
+    low = tuple(np.pad(a, 12).ravel() for a in _gradients(low_fields, low=True)[:3])
+    low_valid = np.pad(np.isfinite(low_fields[1]), 12).ravel()
+    low_scores = spiral(coarse[2], low)
+    x, y, _ = best_at(coarse, low_scores, low_valid)
+    local = candidates(fine, x, y)
+    lx, ly, quality = best_at(local, spiral(local[2], low), low_valid)
+    if quality < .10:
+        return *result, False, False, None
+    tilt = float(STEP*np.hypot(lx-result[0], ly-result[1])) if result[2] > 0 else None
+    fraction = .25 if scene.instrument.title.startswith("SSMIS") else .55
+    x, y, _ = best_at(coarse, (1-fraction)*high_scores + fraction*low_scores)
+    local = candidates(fine, x, y)
+    combined = (1-fraction)*spiral(local[2], high) + fraction*spiral(local[2], low)
+    return *best_at(local, combined), False, True, tilt
 
 
 def _window_sum(grid, radius):
@@ -271,11 +352,14 @@ def find_mw_center(scene, guess_center=None, *, search_km=100.0, overpass_utc=No
         return replace(best, ring_detected=False) if best.confidence == "low" else best
     origin = tuple(map(float, guess_center))
     fields, scan_time = _fields(scene, origin, int(np.ceil((search_km+90)/STEP)))
-    x, y, score, ring = (0, 0, 0., False) if fields is None else _search(fields, origin[0], search_km)
+    if fields is None:
+        x, y, score, ring, used, tilt = 0, 0, 0., False, False, None
+    else:
+        x, y, score, ring, used, tilt = _search(fields, origin[0], search_km, scene=scene, origin=origin)
     confidence = "high" if ring and score >= .22 else "medium" if score >= .12 else "low"
     if confidence == "low":
         x = y = 0
     shift = float(STEP*np.hypot(x, y))
     center = _inverse(x*STEP, y*STEP, origin) if shift else origin
     return MwFix(center, overpass_utc or scan_time or scene.time_utc, scene.instrument.key, shift, ring,
-                 score, confidence, tuple(map(str, files)))
+                 score, confidence, tuple(map(str, files)), used, tilt)

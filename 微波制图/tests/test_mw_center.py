@@ -10,6 +10,7 @@ from io import StringIO
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import h5py
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +36,27 @@ def synthetic(lat, spin, cut=False):
     return Scene({"A": fields}, (lat, 140), INSTRUMENTS["amsr2"], "synthetic")
 
 
+def sheared(warm=True):
+    y, x = np.mgrid[-190:191:2, -190:191:2]
+    # Low center (-28, 20), tilted high-band rain bands and ice 90 km downshear.
+    def bands(dx):
+        u, v = x+28-dx, y-20
+        r = np.hypot(u, v)
+        phase = np.arctan2(v, u)+np.log(np.maximum(1, r)/60)/np.tan(np.radians(10))
+        return (np.exp(-3*(1-np.cos(2*phase)))*np.clip((r-10)/20, 0, 1)
+                * np.clip((140-r)/40, 0, 1))
+
+    ice = np.exp(-.5*((x-62)**2+(y-20)**2)/20**2)
+    geo = dict(lat=18+y/111.195, lon=140+x/(111.195*np.cos(np.radians(18))))
+    pct = 285-125*ice
+    diff = (32-10*bands(10)*warm)*(1-.9*ice)
+    rng = np.random.default_rng(7)
+    high = dict(geo, V=pct-.818*diff+rng.normal(0, int(warm), x.shape),
+                H=pct-1.818*diff+rng.normal(0, int(warm), x.shape))
+    low = dict(geo, V=230+23*bands(0), H=165+67*bands(0))
+    return Scene({"A": high}, (18, 140), INSTRUMENTS["amsr2"], "test"), low
+
+
 def full_orbit(storm=True):
     lat, lon = np.meshgrid(np.linspace(-60, 60, 3337), np.linspace(176, 184, 201), indexing="ij")
     lon[lon >= 180] -= 360
@@ -57,6 +79,65 @@ def full_orbit(storm=True):
 
 
 class Center(unittest.TestCase):
+    def test_shear_single_and_same_file_dual(self):
+        scene, low = sheared()
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"shear.h5"
+            with h5py.File(path, "w") as f:
+                f.attrs["FileHeader"] = "InstrumentName=AMSR2;"
+                for group, horn, step in (("S5", scene.horns["A"], 1), ("S4", low, 5)):
+                    g = f.create_group(group)
+                    g["Latitude"] = horn["lat"][::step, ::step]
+                    g["Longitude"] = horn["lon"][::step, ::step]
+                    g["Tc"] = np.stack([horn[k][::step, ::step] for k in "VH"], axis=-1)
+            dual = read_scene(path, "PCT")
+        errors = []
+        for source in (scene, dual):
+            start = time.perf_counter()
+            fix = find_mw_center(source, scene.center)
+            self.assertLess(time.perf_counter()-start, .20)
+            self.assertFalse(fix.ring_detected)
+            self.assertEqual(fix.confidence, "medium")
+            self.assertEqual(fix.low_band_used, source is dual)
+            x = (fix.center[1]-140)*111.195*np.cos(np.radians(18))
+            y = (fix.center[0]-18)*111.195
+            errors.append(np.hypot(x+28, y-20))
+        self.assertLess(errors[0], 13)
+        self.assertLess(errors[1], errors[0])
+        self.assertTrue(4 <= fix.tilt_km <= 16)
+        dual.low_horns[""]["valid"] = np.zeros_like(dual.low_horns[""]["V"], dtype=bool)
+        fallback = find_mw_center(dual, scene.center)
+        self.assertFalse(fallback.low_band_used)
+        self.assertIsNone(fallback.tilt_km)
+        self.assertEqual(fallback.center, find_mw_center(scene, scene.center).center)
+
+    def test_ssmis_shear_with_sparse_scans(self):
+        scene, low = sheared()
+        scene.instrument = INSTRUMENTS["f18"]
+        scene.horns = {"": {k: a[::6, ::6] for k, a in scene.horns["A"].items()}}
+        for use_low in (False, True):
+            if use_low:
+                scene.low_horns = {"": {k: a[::6, ::13] for k, a in low.items()}}
+            fix = find_mw_center(scene, scene.center)
+            self.assertFalse(fix.ring_detected)
+            self.assertEqual(fix.low_band_used, use_low)
+            x = (fix.center[1]-140)*111.195*np.cos(np.radians(18))
+            y = (fix.center[0]-18)*111.195
+            self.assertLess(np.hypot(x+28, y-20), 15)
+
+    def test_isolated_ice_and_eyewall_bypass(self):
+        scene, _ = sheared(False)
+        fix = find_mw_center(scene, scene.center)
+        self.assertEqual((fix.confidence, fix.shift_km, fix.ring_detected), ("low", 0, False))
+        scene = synthetic(18, 1)
+        scene.low_horns = {"": {}}  # Any attempt to grid the low band would fail.
+        fix = find_mw_center(scene, scene.center)
+        self.assertTrue(fix.ring_detected)
+        self.assertFalse(fix.low_band_used)
+        self.assertIsNone(fix.tilt_km)
+        self.assertLess(np.hypot((fix.center[1]-140)*111.195*np.cos(np.radians(18))-44,
+                                 (fix.center[0]-18)*111.195+28), 6)
+
     def test_sparse_strong_gradients(self):
         y, x = np.mgrid[-60:61, -60:61]
         angle = np.arctan2(y, x)
@@ -91,6 +172,8 @@ class Center(unittest.TestCase):
                 if not expected:
                     fields, _ = _fields(scene, scene.center, 95)
                     self.assertTrue(np.isnan(fields[1, 95, 95]))
+                    self.assertTrue(np.isnan(fields[2, 95, 95]))
+                    np.testing.assert_allclose(fields[2][np.isfinite(fields[2])], 20.)
                     np.testing.assert_allclose(fields[1][np.isfinite(fields[1])], 230-1.818*20)
 
     def test_polar_projection_keeps_dateline_scan(self):
@@ -108,12 +191,15 @@ class Center(unittest.TestCase):
         fix = find_mw_center(scene, None)
         self.assertLess(time.perf_counter()-start, .35)
         self.assertTrue(fix.ring_detected)
+        self.assertFalse(fix.low_band_used)
         self.assertNotEqual(fix.confidence, "low")
         dx = ((fix.center[1]-179.96+180) % 360-180)*111.195*np.cos(np.radians(18))
         self.assertLess(np.hypot(dx, (fix.center[0]-18)*111.195), 6)
+        scene.low_horns = {"": {}}  # Blind seeds must never touch this band.
         start = time.perf_counter()
         seeds = _orbit_seeds(scene)
         self.assertLess(time.perf_counter()-start, .06)
+        scene.low_horns = None
         self.assertTrue(any(lat > 0 for lat, lon in seeds))
         self.assertFalse(any(-32 < lat < -23 for lat, lon in seeds))
 
@@ -202,6 +288,36 @@ class Center(unittest.TestCase):
         self.assertEqual(stats["center_latlon"], stats["mw_fix"]["center"])
         self.assertEqual(stats["mw_fix"]["overpass_utc"], orbit.overpass_utc)
 
+    def test_nrt_adaptive_display(self):
+        exposed, _ = sheared()
+        deep, _ = sheared()
+        for key in "VH":
+            deep.horns["A"][key] -= 65
+        for scene, flags, expected in (
+            (exposed, [], ("H", 300, (220, 285))),
+            (exposed, ["--auto-center"], ("H", 300, (220, 285))),
+            (exposed, ["--channel", "PCT"], ("PCT", 160, hd.NATIVE_RANGE)),
+            (exposed, ["--channel", "V"], ("V", 160, hd.NATIVE_RANGE)),
+            (exposed, ["--width-km", "160"], ("PCT", 160, hd.NATIVE_RANGE)),
+            (exposed, ["--range", "150", "290"], ("PCT", 160, (150, 290))),
+            (synthetic(18, 1), ["--auto-center"], ("PCT", 160, hd.NATIVE_RANGE)),
+            (deep, [], ("PCT", 160, hd.NATIVE_RANGE)),
+        ):
+            orbit = SimpleNamespace(scene=scene, paths=[Path("test.h5")], distance_km=1.,
+                                    overpass_utc="2026-01-01T00:00:00Z")
+            argv = ["hd", "--nrt", "--center", "18", "140", "--out", "chart.png", *flags]
+            with (self.subTest(flags=flags, channel=expected[0]), patch.object(sys, "argv", argv),
+                  patch.object(hd, "fetch_overpass", return_value=orbit) as fetch,
+                  patch.object(hd, "render_native", return_value={}) as render, redirect_stdout(StringIO()) as body):
+                hd.main()
+                stats = json.loads(body.getvalue())
+                self.assertEqual(fetch.call_args.kwargs["width_km"], 160)
+                args = render.call_args.args[5]
+                self.assertEqual((stats["channel"], render.call_args.args[1], tuple(args.range)), expected)
+                if "--auto-center" not in flags:
+                    self.assertEqual(stats["center_latlon"], [18, 140])
+                    self.assertNotIn("mw_fix", stats)
+
     def test_local_cli(self):
         cases = [(next((ROOT/"示例数据").glob("AMSR2*.h5")), [])]
         for path in (ROOT/"缓存").glob("1C.F18.*20261214-S144917*RT-NC"):
@@ -218,6 +334,8 @@ class Center(unittest.TestCase):
                     self.assertEqual(stats["mw_fix"]["overpass_utc"], "2026-12-14T15:19:24.604Z")
                 self.assertTrue(png.stat().st_size)
                 scene = read_scene(path, "PCT")
+                if not options:
+                    self.assertIsNone(scene.low_horns)
                 start = time.perf_counter()
                 find_mw_center(scene, stats["center_latlon"])
                 self.assertLess(time.perf_counter()-start, .2)

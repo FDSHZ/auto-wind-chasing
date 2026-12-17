@@ -44,6 +44,7 @@ class Scene:
     instrument: Instrument
     product: str
     time_utc: str | None = None
+    low_horns: dict | None = None
 
 
 def as_text(value):
@@ -151,6 +152,60 @@ def fields_at(group, lat_name, lon_name):
     return {"lat": hdf_array(group[lat_name]), "lon": hdf_array(group[lon_name])}
 
 
+def amsr2_low_position(attrs, horn, shape):
+    # JAXA L1B §4.1 (57): rotate the odd 89A ray in the local scan frame.
+    if not horn or len(shape) != 2 or horn["lat"].shape != (shape[0], 2*shape[1]):
+        return None
+    coefficients = []
+    for key in ("CoRegistrationParameterA1", "CoRegistrationParameterA2"):
+        match = re.search(r"36G-([-+]?\d+(?:\.\d+)?)", as_text(attrs.get(key)))
+        if not match:
+            return None
+        coefficients.append(float(match[1]))
+    valid = (abs(horn["lat"]) <= 90) & (horn["lon"] >= -180) & (horn["lon"] <= 360)
+    lat = np.radians(np.where(valid, horn["lat"], np.nan))
+    lon = np.radians(horn["lon"])
+    rays = np.stack((np.cos(lat)*np.cos(lon), np.cos(lat)*np.sin(lon), np.sin(lat)), axis=-1)
+    ex, next_ray = rays[..., ::2, :], rays[..., 1::2, :]
+    normal = np.cross(ex, next_ray)
+    length = np.linalg.norm(normal, axis=-1, keepdims=True)
+    theta = np.arctan2(length, (ex*next_ray).sum(-1, keepdims=True))
+    ez = normal / np.maximum(length, 1e-15)
+    a, b = (c*theta for c in coefficients)
+    point = np.cos(b)*(np.cos(a)*ex + np.sin(a)*np.cross(ez, ex)) + np.sin(b)*ez
+    x, y, z = np.moveaxis(point, -1, 0)
+    return dict(lat=np.degrees(np.arctan2(z, np.hypot(x, y))), lon=np.degrees(np.arctan2(y, x)))
+
+
+def jaxa_tb(tb):
+    scale = .01 if tb.dtype.kind in "iu" else 1.
+    return cleaned_tb(hdf_array(tb, fallback_scale=scale))
+
+
+def amsr2_low(file, datasets, horns):
+    names = {pol: f"Brightness Temperature (36.5GHz,{pol})" for pol in ("V", "H")}
+    if not all(k in datasets for k in names.values()):
+        return None
+    fields = {pol: jaxa_tb(file[datasets[name]]).squeeze() for pol, name in names.items()}
+    shape = fields["V"].shape
+    for suffix in ("36.5", "36", "36.5GHz"):
+        keys = [f"{axis} of Observation Point for {suffix}" for axis in ("Latitude", "Longitude")]
+        if all(k in datasets for k in keys):
+            fields.update({k: hdf_array(file[datasets[name]]).squeeze()
+                           for k, name in zip(("lat", "lon"), keys)})
+            break
+    else:
+        position = amsr2_low_position(file.attrs, horns.get("A"), shape)
+        if position is None:
+            return None
+        fields.update(position)
+    if "Pixel Data Quality 6 to 36" in datasets:
+        quality = file[datasets["Pixel Data Quality 6 to 36"]][...].squeeze()
+        if quality.shape == shape:
+            fields["valid"] = quality == 0
+    return {"": fields} if all(a.shape == shape for a in fields.values()) else None
+
+
 def read_jaxa(file, datasets, channel, instrument):
     horns = {}
     quality_key = datasets.get("Pixel Data Quality 89")
@@ -164,15 +219,26 @@ def read_jaxa(file, datasets, channel, instrument):
                   for name, key in (("lat", lat_key), ("lon", lon_key))}
         for pol in needed_channels(channel):
             tb = file[datasets[f"Brightness Temperature (89.0GHz-{horn},{pol})"]]
-            scale = 0.01 if tb.dtype.kind in "iu" else 1.0
-            fields[pol] = cleaned_tb(hdf_array(tb, fallback_scale=scale).squeeze())
+            fields[pol] = jaxa_tb(tb).squeeze()
         if quality is not None and quality.shape == fields["lat"].shape:
             fields["valid"] = quality == 0
         horns[horn] = fields
     time_keys = ("ObservationStartDateTime", "time_coverage_start", "ApproximateSceneTimeUTC")
     times = (as_text(file.attrs.get(key)) for key in time_keys)
     time_utc = next((time for time in times if time), None)
-    return Scene(horns, metadata_center(file.attrs), instrument, "JAXA AMSR2 L1B", time_utc)
+    low = amsr2_low(file, datasets, horns) if channel == "PCT" else None
+    return Scene(horns, metadata_center(file.attrs), instrument, "JAXA AMSR2 L1B", time_utc, low)
+
+
+def amsr3_fields(file, band, channel):
+    fields = fields_at(file, f"Latitude_P{band}", f"Longitude_P{band}")
+    for pol in needed_channels(channel):
+        name = f"Tb_Ch{band}{pol}"
+        fields[pol] = jaxa_tb(file[name])
+        if f"{name}_Quality" in file:
+            good = file[f"{name}_Quality"][...] == 0
+            fields["valid"] = fields.get("valid", True) & good
+    return fields
 
 
 def read_amsr3_l1b(file, channel, instrument):
@@ -181,18 +247,14 @@ def read_amsr3_l1b(file, channel, instrument):
         lat_name = f"Latitude_P89{horn}"
         if lat_name not in file:
             continue
-        fields = fields_at(file, lat_name, f"Longitude_P89{horn}")
-        for pol in needed_channels(channel):
-            name = f"Tb_Ch89{horn}{pol}"
-            tb = file[name]
-            scale = 0.01 if tb.dtype.kind in "iu" else 1.0
-            fields[pol] = cleaned_tb(hdf_array(tb, fallback_scale=scale))
-            if f"{name}_Quality" in file:
-                good = file[f"{name}_Quality"][...] == 0
-                fields["valid"] = fields.get("valid", True) & good
-        horns[horn] = fields
+        horns[horn] = amsr3_fields(file, f"89{horn}", channel)
     time_utc = as_text(file.attrs.get("time_coverage_start")) or None
-    return Scene(horns, metadata_center(file.attrs), instrument, "JAXA AMSR3 L1B", time_utc)
+    low = None
+    if channel == "PCT" and {"Latitude_P36", "Longitude_P36", "Tb_Ch36V", "Tb_Ch36H"}.issubset(file):
+        fields = amsr3_fields(file, "36", channel)
+        if all(a.shape == fields["lat"].shape for a in fields.values()):
+            low = {"": fields}
+    return Scene(horns, metadata_center(file.attrs), instrument, "JAXA AMSR3 L1B", time_utc, low)
 
 
 def pps_header(file):
@@ -207,6 +269,10 @@ PPS_CHANNELS = {
     "amsr3": {"S6": ("A", 0, 1), "S7": ("B", 0, 1)},
     "gmi": {"S1": ("", 7, 8)},
     "ssmis": {"S4": ("", 0, 1)},
+}
+PPS_LOW_CHANNELS = {
+    "amsr2": ("S4", 0, 1), "amsr3": ("S5", 0, 1),
+    "gmi": ("S1", 5, 6), "ssmis": ("S2", 0, 1),
 }
 PPS_NUMBERED_CHANNELS = re.compile(
     r"(\d+)\)\s*(\d+(?:\.\d+)?)\s*(?:GHz[\s-]*)?([VH])\b",
@@ -258,19 +324,41 @@ def concat_scenes(scenes):
     if first.instrument.key not in SEGMENTED or any(
             s.instrument.key != first.instrument.key or set(s.horns) != {""} for s in scenes):
         raise ValueError("仅支持同一平台的 GMI 或 MWI 分块拼接。")
-    chunks = [dict(s.horns[""]) for s in scenes]
+    horns = {"": concat_fields([s.horns[""] for s in scenes])}
+    low = None
+    if all(s.low_horns and "" in s.low_horns for s in scenes):
+        low = {"": concat_fields([s.low_horns[""] for s in scenes])}
+    return replace(first, horns=horns, low_horns=low)
+
+
+def concat_fields(fields):
+    chunks = [dict(f) for f in fields]
     if any("valid" in c for c in chunks):
         for chunk in chunks:
             if "valid" not in chunk:
                 chunk["valid"] = np.ones_like(chunk["lat"], dtype=bool)
     if any(c.keys() != chunks[0].keys() for c in chunks):
         raise ValueError("分块的通道或扫描时间字段不一致。")
-    fields = {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]}
-    return replace(first, horns={"": fields})
+    return {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]}
+
+
+def pps_low_pair(key, name, declared):
+    if not declared:
+        if key in PPS_LOW_CHANNELS:
+            group, v, h = PPS_LOW_CHANNELS[key]
+            if name == group:
+                return {"V": v, "H": h}
+        return {}
+    pairs = {}
+    for i, freq, pol in declared:
+        if 36.5 <= float(freq) <= 37.0:
+            pairs.setdefault(float(freq), {})[pol.upper()] = int(i)-1
+    return next((p for p in pairs.values() if len(set(p.values())) == 2), {})
 
 
 def read_pps(file, channel, instrument, time_utc):
     horns = {}
+    low = None
     key = "ssmis" if instrument.key in ("f16", "f17", "f18") else instrument.key
     fallback = PPS_CHANNELS.get(key, {})
     selectors = needed_channels(channel)
@@ -282,38 +370,64 @@ def read_pps(file, channel, instrument, time_utc):
         if name in fallback and not declared:
             _, v, h = fallback[name]
             indexes = {"V": v, "H": h}
-        if not set(selectors).issubset(indexes):
-            continue
         horn = fallback[name][0] if name in fallback else ""
-        if key.startswith("amsr") and not horn:
+        main = set(selectors).issubset(indexes) and (not key.startswith("amsr") or bool(horn))
+        pair = pps_low_pair(key, name, declared) if channel == "PCT" else {}
+        if pair and (tb.ndim != 3 or tb.shape[:2] != group["Latitude"].shape
+                     or tb.shape[:2] != group["Longitude"].shape
+                     or not all(0 <= i < tb.shape[2] for i in pair.values())):
+            pair = {}
+        if not main and not pair:
             continue
-        if horn in horns:
+        if main and horn in horns:
             raise ValueError("PPS 文件有多个符合条件的扫描组，无法确定哪组对应目标频段。")
         fields = fields_at(group, "Latitude", "Longitude")
         times = scan_times(group)
         if times is not None:
             fields["scan_utc"] = times
+        if "Quality" in group and group["Quality"].shape == fields["lat"].shape:
+            fields["valid"] = hdf_array(group["Quality"]) == 0
+        if pair:
+            # GMI shares S1 navigation and flags between the two bands.
+            band = fields.copy()
+            for pol, i in pair.items():
+                band[pol] = cleaned_tb(hdf_array(tb, np.s_[:, :, i]))
+            if np.any(np.isfinite(band["V"]) & np.isfinite(band["H"]) & band.get("valid", True)):
+                low = {"": band}
+        if not main:
+            continue
         for pol in selectors:
             i = indexes[pol]
             if tb.ndim != 3 or tb.shape[:2] != fields["lat"].shape or not 0 <= i < tb.shape[2]:
                 raise ValueError(f"PPS {name}/Tc 的扫描或通道维度与产品规格不符。")
             fields[pol] = cleaned_tb(hdf_array(tb, np.s_[:, :, i]))
-        if "Quality" in group and group["Quality"].shape == fields["lat"].shape:
-            fields["valid"] = hdf_array(group["Quality"]) == 0
         horns[horn] = fields
     if not horns:
         raise ValueError(f"PPS 文件中找不到 {instrument.band(channel)} 所需的定标亮温通道。请选用 1C 产品。")
-    return Scene(horns, metadata_center(file.attrs), instrument, "NASA PPS 1C", time_utc)
+    return Scene(horns, metadata_center(file.attrs), instrument, "NASA PPS 1C", time_utc, low)
 
 
 def read_tc_primed(file, channel, instrument, time_utc):
     horns = {}
+    low = None
     selectors = needed_channels(channel)
     stems = ("A89.0", "B89.0") if instrument.key in ("amsr2", "amsr3") else (
         "91.665" if instrument.title.startswith("SSMIS") else "89.0",)
     for group in file["passive_microwave"].values():
         if not isinstance(group, h5py.Group):
             continue
+        if channel == "PCT" and {"latitude", "longitude"}.issubset(group):
+            for name in group:
+                match = re.fullmatch(r"TB_(\d+(?:\.\d+)?)V", name)
+                if not match or not 36.5 <= float(match[1]) <= 37.0:
+                    continue
+                horizontal = name[:-1]+"H"
+                if horizontal in group and group[name].shape == group[horizontal].shape == group["latitude"].shape:
+                    fields = fields_at(group, "latitude", "longitude")
+                    fields["V"] = cleaned_tb(hdf_array(group[name]))
+                    fields["H"] = cleaned_tb(hdf_array(group[horizontal]))
+                    low = {"": fields}
+                    break
         for stem in stems:
             names = {pol: f"TB_{stem}{pol}" for pol in selectors}
             if not all(name in group for name in names.values()):
@@ -329,7 +443,7 @@ def read_tc_primed(file, channel, instrument, time_utc):
     if center is None and group is not None and {"storm_latitude", "storm_longitude"}.issubset(group):
         coords = [hdf_array(group[key]).item() for key in ("storm_latitude", "storm_longitude")]
         center = metadata_center({"chart_center_latlon": coords})
-    return Scene(horns, center, instrument, "NOAA TC PRIMED", time_utc)
+    return Scene(horns, center, instrument, "NOAA TC PRIMED", time_utc, low)
 
 
 def find_mwi_channel(frequencies, band, polarizations=None, pol=None):

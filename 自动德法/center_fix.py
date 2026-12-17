@@ -195,6 +195,9 @@ def microwave_fix(args, utc, panel=None):
     result = advect_fix(fix, now, rows, motion)
     if hasattr(fix, "score"):
         result["score"] = float(fix.score)
+    for name in ("low_band_used", "tilt_km"):
+        if hasattr(fix, name):
+            result[name] = getattr(fix, name)
     if panel is not None and hasattr(orbit.scene, "horns"):
         # Same support mask and PCT smoothing as the fix. Grid rows increase northward.
         try:
@@ -206,6 +209,17 @@ def microwave_fix(args, utc, panel=None):
         if fields is not None and np.isfinite(fields[0]).any():
             panel.update(origin=fix.center, pct=fields[0, ::-1].astype("float32"))
     return result
+
+
+def vis_override_reason(mw, separation_km):
+    offset_limit_km = 30.  # Close to the 15 nmi eye search radius.
+    if separation_km >= offset_limit_km:
+        return "center_separation"
+    if abs(mw.get("dt_hours") or 0) >= 3:
+        return "overpass_time_gap"
+    if (mw.get("tilt_km") or 0) >= offset_limit_km:
+        return "microwave_tilt"
+    return None
 
 
 VIS_STEP = 1.6  # km

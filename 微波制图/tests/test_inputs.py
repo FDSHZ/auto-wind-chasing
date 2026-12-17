@@ -9,7 +9,7 @@ import h5py
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from microwave_inputs import read_scene
+from microwave_inputs import concat_scenes, read_scene
 
 
 LAT = np.array([[10.0, 10.1, 10.2], [10.3, 10.4, 10.5]])
@@ -31,6 +31,7 @@ class ReadSceneTests(unittest.TestCase):
         scene = read_scene(path, "PCT")
 
         self.assertEqual((scene.product, scene.instrument.key), ("NPZ", "amsr2"))
+        self.assertIsNone(scene.low_horns)
         self.assertEqual((scene.center, scene.time_utc), ((10, -120), time))
         fields = scene.horns["A"]
         np.testing.assert_array_equal(fields["lat"], LAT)
@@ -94,9 +95,92 @@ class ReadSceneTests(unittest.TestCase):
                 scene = read_scene(path, "PCT")
 
                 self.assertEqual((scene.product, scene.instrument.key), ("NASA PPS 1C", "gmi"))
+                self.assertIsNone(scene.low_horns)
                 self.assertEqual((scene.time_utc, scene.instrument.footprint), (date, footprint))
                 np.testing.assert_array_equal(scene.horns[""]["V"], 260)
                 np.testing.assert_array_equal(scene.horns[""]["H"], 240)
+
+    def test_pps_low_pair_and_join(self):
+        for sensor, main, low, freq in (("AMSR2", "S5", "S4", "36.5"),
+                                         ("AMSR3", "S6", "S5", "36.5"),
+                                         ("SSMIS", "S4", "S2", "37.0"),
+                                         ("GMI", "S1", "S1", "36.64")):
+            with self.subTest(sensor=sensor):
+                path = self.root / f"{sensor}.h5"
+                with h5py.File(path, "w") as f:
+                    f.attrs["FileHeader"] = f"InstrumentName={sensor};SatelliteName=F18;"
+                    g = f.create_group(main)
+                    g["Latitude"], g["Longitude"] = LAT, LON
+                    if low != main:
+                        g["Tc"] = np.broadcast_to([260., 240.], (*LAT.shape, 2))
+                        g = f.create_group(low)
+                        g["Latitude"], g["Longitude"] = LAT+1, LON+1
+                    values = [180., 235.] if main != low else [180., 235., 260., 240.]
+                    g["Tc"] = np.broadcast_to(values, (*LAT.shape, len(values)))
+                    label = f"1) {freq} GHz H-Pol and 2) {freq} GHz\n V-Pol"
+                    if main == low:
+                        label += " 3) 89 GHz V-Pol 4) 89 GHz H-Pol"
+                    g["Tc"].attrs["LongName"] = label
+                    g["Quality"] = [[0, 1, 0], [0, 0, 0]]
+                    clock = g.create_group("ScanTime")
+                    for name, value in zip(("Year", "Month", "DayOfMonth", "Hour", "Minute", "Second"),
+                                           (2026, 12, 15, 15, 5, 31)):
+                        clock[name] = [value, value]
+                for channel in ("H", "V"):
+                    self.assertIsNone(read_scene(path, channel).low_horns)
+                scene = read_scene(path, "PCT")
+                fields = scene.low_horns[""]
+                np.testing.assert_array_equal(fields["lat"], LAT if low == main else LAT+1)
+                np.testing.assert_array_equal(fields["H"], 180.)
+                np.testing.assert_array_equal(fields["V"], 235.)
+                self.assertFalse(fields["valid"][0, 1])
+                self.assertEqual(fields["scan_utc"][1], np.datetime64("2026-12-15T15:05:31"))
+                self.assertEqual(next(iter(scene.horns.values()))["H"][0, 0], 240.)
+                with h5py.File(path, "r+") as f:
+                    f[low+"/Tc"].attrs["LongName"] = label.replace(f"2) {freq}", "2) 36.0")
+                partial = read_scene(path, "PCT")
+                self.assertIsNone(partial.low_horns)
+                if sensor == "GMI":
+                    joined = concat_scenes([scene, scene])
+                    self.assertEqual(joined.low_horns[""]["H"].shape, (4, 3))
+                    self.assertEqual(joined.low_horns[""]["scan_utc"].shape, (4,))
+                    self.assertIsNone(concat_scenes([scene, partial]).low_horns)
+
+    def test_jaxa_low_navigation_and_quality(self):
+        path = self.root / "amsr2.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["CoRegistrationParameterA1"] = "6G-0.3,36G-1.0"
+            f.attrs["CoRegistrationParameterA2"] = "36G-0.0"
+            for key, data in (("Latitude", LAT), ("Longitude", LON)):
+                f[key+" of Observation Point for 89A"] = np.repeat(data, 2, axis=1)
+            f["Longitude of Observation Point for 89A"][:, 1::2] = LON+.05
+            for pol in "VH":
+                f[f"Brightness Temperature (89.0GHz-A,{pol})"] = np.repeat(LAT+240, 2, axis=1)
+                f[f"Brightness Temperature (36.5GHz,{pol})"] = np.full(LAT.shape, 22200, dtype="u2")
+            f["Pixel Data Quality 6 to 36"] = [[0, 0, 1], [0, 0, 0]]
+        self.assertIsNone(read_scene(path, "H").low_horns)
+        low = read_scene(path, "PCT").low_horns[""]
+        np.testing.assert_allclose(low["lon"], LON+.05)
+        np.testing.assert_allclose(low["lat"], LAT)
+        np.testing.assert_allclose(low["H"], 222.)
+        self.assertFalse(low["valid"][0, 2])
+        with h5py.File(path, "r+") as f:
+            del f["Brightness Temperature (36.5GHz,H)"]
+        self.assertIsNone(read_scene(path, "PCT").low_horns)
+
+        path = self.root / "amsr3.h5"
+        with h5py.File(path, "w") as f:
+            f["Latitude_P89A"], f["Longitude_P89A"] = LAT, LON
+            f["Latitude_P36"], f["Longitude_P36"] = LAT+1, LON+1
+            for pol in "VH":
+                f["Tb_Ch89A"+pol] = LAT+240
+                f["Tb_Ch36"+pol] = LAT+210
+            f["Tb_Ch36V_Quality"] = [[0, 1, 0], [0, 0, 0]]
+        self.assertIsNone(read_scene(path, "V").low_horns)
+        low = read_scene(path, "PCT").low_horns[""]
+        np.testing.assert_array_equal(low["lat"], LAT+1)
+        np.testing.assert_array_equal(low["V"], LAT+210)
+        self.assertFalse(low["valid"][0, 1])
 
     def test_pps_v08_rt_nc(self):
         for satellite, sensor, key, group, count, freq in (
@@ -154,12 +238,23 @@ class ReadSceneTests(unittest.TestCase):
             scan = file.create_group("passive_microwave/S4")
             scan["latitude"], scan["longitude"] = LAT, LON
             scan["TB_91.665H"] = np.full(LAT.shape, 230)
+            scan["TB_91.665V"] = np.full(LAT.shape, 260)
+            low = file.create_group("passive_microwave/S2")
+            low["latitude"], low["longitude"] = LAT+1, LON+1
+            low["TB_37.0H"], low["TB_37.0V"] = LAT+170, LAT+220
 
         scene = read_scene(path, "H")
 
         self.assertEqual((scene.product, scene.instrument.key), ("NOAA TC PRIMED", "f18"))
         self.assertEqual(scene.center, (-9.5, -163.75))
         self.assertEqual(scene.time_utc, "2023-11-14T22:13:20+00:00")
+        self.assertIsNone(scene.low_horns)
+        low = read_scene(path, "PCT").low_horns[""]
+        np.testing.assert_array_equal(low["lat"], LAT+1)
+        np.testing.assert_array_equal(low["H"], LAT+170)
+        with h5py.File(path, "r+") as file:
+            del file["passive_microwave/S2/TB_37.0V"]
+        self.assertIsNone(read_scene(path, "PCT").low_horns)
         np.testing.assert_array_equal(scene.horns[""]["H"], 230)
 
     def test_noaa_mwi_sdr_quality_bitmask(self):
@@ -203,6 +298,7 @@ class ReadSceneTests(unittest.TestCase):
                 scene = read_scene(path, "PCT")
 
                 self.assertEqual((scene.product, scene.instrument.key), ("NOAA CLASS SSMIS SDR", "f18"))
+                self.assertIsNone(scene.low_horns)
                 self.assertEqual(scene.time_utc, "2026-01-26T02:44:00+00:00")
                 fields = scene.horns[""]
                 self.assertEqual(fields["lat"].shape, (1, 180))
