@@ -3,7 +3,7 @@ import argparse
 from collections import namedtuple
 from contextlib import ExitStack, redirect_stdout
 from tempfile import TemporaryDirectory
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from urllib.error import HTTPError
 import sys
@@ -1178,6 +1178,37 @@ def tropical_point(point, source):
         status == "DB" and (point.get("wind_kt") or 0) >= 20)
 
 
+def _dense_replay_points(eligible, step):
+    interval = timedelta(hours=step)
+    tick = timedelta(minutes=10)
+    if interval < tick or interval % tick:
+        raise ValueError("--step 小于 6 小时时须为 10 分钟的正整数倍")
+    first = eligible[0][0]
+    origin = first.replace(hour=0, minute=0, second=0, microsecond=0)
+    if timedelta(days=1) % interval:
+        origin = first + (origin - first) % tick
+
+    selected = []
+    for i, (t0, p0) in enumerate(eligible):
+        # Start each segment at the next grid slot, keeping the same phase across gaps.
+        slot = t0 + (origin - t0) % interval
+        if slot == t0:
+            selected.append(p0)
+            slot += interval
+        if i + 1 == len(eligible):
+            break
+        t1, p1 = eligible[i + 1]
+        if t1 - t0 > 24 * rules.HOUR:
+            continue
+        while slot < t1:
+            lat, lon = interpolate_center([p0["lat"], p0["lon"]], [p1["lat"], p1["lon"]],
+                                          (slot - t0) / (t1 - t0))
+            if hsd.on_disk(lat, lon):
+                selected.append(hsd.track_point(slot, lat, lon, wind=None))
+            slot += interval
+    return selected
+
+
 def replay_points(track, step=6., start=None, end=None):
     lower = rules.instant(start) if start else None
     upper = rules.instant(end) if end else None
@@ -1205,6 +1236,8 @@ def replay_points(track, step=6., start=None, end=None):
         eligible.append((time, point))
     if not eligible:
         return []
+    if step < 6:
+        return _dense_replay_points(eligible, step)
     # Anchor the grid at UTC midnight, retaining the original fixes (no interpolation).
     origin = eligible[0][0].replace(hour=0, minute=0, second=0, microsecond=0)
     interval = step * 3600
@@ -1250,6 +1283,8 @@ def replay(args, parser, track):
                    processed_frames=0, skipped_frames=0, failed_frames=0, last_frame=None)
     _, rows = rules.load_history(args.storm, args.history_file, reset=args.init)
     completed = [rules.instant(row["utc"]) for row in rows if not row.get("seeded")]
+    dense = args.step < 6
+    margin = (.5 * args.step if dense else 1.5) * rules.HOUR
     with ExitStack() as stack:
         directory = None
         # Keep the old archive intact until the first successful measurement.
@@ -1263,7 +1298,8 @@ def replay(args, parser, track):
         for index, point in enumerate(points, 1):
             target = rules.instant(point["utc"])
             progress = f"[{index}/{total}]"
-            if not args.init and any(abs(time-target) <= 1.5*rules.HOUR for time in completed):
+            distances = (abs(time-target) for time in completed)
+            if not args.init and any(d < margin if dense else d <= margin for d in distances):
                 summary["skipped_frames"] += 1
                 print(f"{progress} 跳过已完成 {point['utc']}", file=sys.stderr)
                 continue

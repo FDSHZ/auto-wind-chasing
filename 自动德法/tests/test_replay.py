@@ -1,5 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from io import BytesIO, StringIO
 import json
 from pathlib import Path
@@ -169,13 +169,67 @@ class Selection(unittest.TestCase):
         local = point(0, None, "")
         self.assertEqual(dt.replay_points(track(local, source="local")), [local])
 
-    def test_grid(self):
+    def test_coarse_grid_keeps_only_original_fixes(self):
         data = track(*(point(i) for i in (3, 6, 9, 12, 18, 24)))
+        self.assertEqual(dt.replay_points(data, 6), [point(i) for i in (6, 12, 18, 24)])
         self.assertEqual(dt.replay_points(data, 12), [point(12), point(24)])
-        self.assertEqual(dt.replay_points(data, 1.5), data["points"])
+        self.assertEqual(dt.replay_points(data, 7), [point(3), point(12), point(24)])
+        self.assertEqual(dt.replay_points(track(point(1), point(4), point(7))), [point(1), point(7)])
+
+    def test_dense_grid_and_centers(self):
+        first = point(0, 25)
+        last = hsd.track_point(BASE + 6*rules.HOUR, 30, 165, 45, "TS")
+        for step in (1, 1.5, 2, 3):
+            with self.subTest(step=step):
+                result = dt.replay_points(track(first, last), step)
+                self.assertEqual([rules.instant(p["utc"]) for p in result],
+                                 [BASE + i*step*rules.HOUR for i in range(int(6/step) + 1)])
+                self.assertIs(result[0], first)
+                self.assertIs(result[-1], last)
+                for i, p in enumerate(result[1:-1], 1):
+                    lat, lon = dt.interpolate_center([15, 140], [30, 165], i*step/6)
+                    self.assertAlmostEqual(p["lat"], lat)
+                    self.assertAlmostEqual(p["lon"], lon)
+                    self.assertIsNone(p["wind_kt"])
+                    self.assertNotIn("track_wind_kt", p)
+
+    def test_dense_grid_clips_before_interpolation(self):
+        data = track(point(0, status="LO"), point(1), point(7), point(13), point(19, status="EX"))
+        self.assertEqual([p["utc"] for p in dt.replay_points(data, 3)],
+                         [point(h)["utc"] for h in (3, 6, 9, 12)])
+        for start, end, hours in [(2, 14, (9, 12)), (0, 12, (0, 3, 6)), (2, 12, ())]:
+            result = dt.replay_points(data, 3, point(start)["utc"], point(end)["utc"])
+            self.assertEqual([p["utc"] for p in result], [point(h)["utc"] for h in hours])
         self.assertEqual(dt.replay_points(track(point(.5), point(1.5), point(3)), 1.5),
                          [point(1.5), point(3)])
-        self.assertEqual(dt.replay_points(track(point(1), point(4), point(7))), [point(1), point(7)])
+
+    def test_fractional_steps_across_midnight(self):
+        first = hsd.track_point(BASE + timedelta(hours=23, minutes=3), 15, 140, 25, "TD")
+        data = track(first, point(26))
+        for minutes, offsets in [(10, range(-50, 121, 10)), (40, (-40, 0, 40, 80, 120)),
+                                 (70, (-50, 20, 90))]:
+            result = dt.replay_points(data, minutes/60)
+            self.assertEqual([rules.instant(p["utc"]) for p in result],
+                             [BASE + timedelta(days=1, minutes=m) for m in offsets])
+        for step in (.01, .25):
+            with self.assertRaisesRegex(ValueError, "10 分钟"):
+                dt.replay_points(data, step)
+
+    def test_dense_short_arc_across_dateline(self):
+        data = track(dict(point(0), lon=179), dict(point(6), lon=-179))
+        first, mid, last = dt.replay_points(data, 3)
+        self.assertAlmostEqual(abs(mid["lon"]), 180)
+        self.assertGreater(mid["lat"], 15)
+        self.assertEqual([first, last], data["points"])
+
+    def test_dense_gap_and_visibility(self):
+        data = track(point(0), point(24), point(51), point(54))
+        result = dt.replay_points(data, 3)
+        self.assertEqual([p["utc"] for p in result],
+                         [point(h)["utc"] for h in (*range(0, 25, 3), 51, 54)])
+        data = track(point(0), dict(point(6), lon=150))
+        with patch.object(hsd, "on_disk", side_effect=lambda lat, lon: not 144 < lon < 146):
+            self.assertEqual(dt.replay_points(data, 3), data["points"])
 
 
 class Replay(unittest.TestCase):
@@ -282,6 +336,31 @@ class Replay(unittest.TestCase):
                                  "平均绝对误差 MAE 3.5 kt，峰值 德法 45 vs 路径 51 kt")
                 rules.record(source, rows[0]["inputs"])
                 self.assertEqual(archive.read_text(encoding="utf-8"), text)
+
+    def test_dense_archive_pairs_only_original_winds(self):
+        data = track(point(0, 25), point(6, 40), point(12, 45))
+        self.execute(data, "--replay", "2630", "--step", "2")
+        rows = rules.load_history("ReplayTest")[1]
+        self.assertEqual([r["utc"] for r in rows], [point(h)["utc"] for h in range(0, 13, 2)])
+        for row, fix in zip(rows[::3], data["points"]):
+            self.assertEqual(row["inputs"]["track_wind_kt"], fix["wind_kt"])
+            self.assertEqual(row["inputs"]["track_source"], "jtwc")
+        for row in (rows[1], rows[2], rows[4], rows[5]):
+            self.assertNotIn("track_wind_kt", row["inputs"])
+            self.assertNotIn("track_source", row["inputs"])
+        text = (self.folder / "ReplayTest_报文.md").read_text(encoding="utf-8")
+        self.assertIn("对照汇总（3 帧，1m kt）", text)
+
+    def test_dense_resume_skips_only_within_half_step(self):
+        self.execute(track(point(0), point(1.5), point(3)), "--replay", "2630", "--step", "1.5")
+        self.measure.reset_mock()
+        data = track(point(0), point(3))
+        result = self.execute(data, "--replay", "2630", "--step", "1")
+        self.assertEqual((result["skipped_frames"], result["processed_frames"]), (2, 2))
+        self.assertEqual([call.args[0].utc for call in self.measure.call_args_list],
+                         [point(1)["utc"], point(2)["utc"]])
+        result = self.execute(data, "--replay", "2630", "--step", "1")
+        self.assertEqual((result["skipped_frames"], result["processed_frames"]), (4, 0))
 
     def test_init_replaces_archive_at_first_success_then_resumes(self):
         path = self.folder / "ReplayTest.json"
