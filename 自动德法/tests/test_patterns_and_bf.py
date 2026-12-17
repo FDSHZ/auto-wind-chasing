@@ -37,6 +37,53 @@ def rainband(degrees, temp=-48., gap=20):
 
 
 class Patterns(unittest.TestCase):
+    def test_band_anchors_and_fifths(self):
+        self.assertIsNone(dt.band_number(.1999))
+        self.assertEqual(dt.band_number(.20), 1.)
+        anchors = (.225, .275, .34, .48, .68, .905, 1.18, 1.33)
+        for i, (left, right) in enumerate(zip(anchors, anchors[1:])):
+            self.assertEqual([dt.band_number(w) for w in np.linspace(left, right, 6)],
+                             [(10 + 5*i + j)/10 for j in range(6)])
+        self.assertEqual(dt.band_number(2.), 4.5)
+
+    def test_shear_distance_anchors(self):
+        # Half-pixel edge distances are exact multiples of 1 nmi at step 2.
+        field = np.full((201, 201), 15.)
+        for d, expected in [(-21, 3.5), (-11, 3.3), (5, 3.), (9, 2.9), (29, 2.6), (31, 2.6),
+                            (39, 2.5), (45, 2.5), (57, 2.1), (75, 1.), (81, 1.), (91, None)]:
+            field.fill(15.)
+            field[:, 100+(d+1)//2:] = -65.
+            self.assertEqual(dt.shear(field, 2)["CF"], expected, d)
+        field.fill(-30.5)
+        field[80:120, 80:120] = -42.
+        field[92:109, 99:104] = -75.  # 340 nmi², below the LG minimum
+        self.assertEqual(dt.shear(field, 2)["CF"], 2.5)
+
+    def test_shear_weak_anvil_and_midpoint(self):
+        field = np.full((201, 201), 15.)
+        for d, expected in [(45, 2.5), (47, 1.), (57, 1.), (75, 1.)]:
+            field.fill(15.)
+            field[:, 100+(d+1)//2:] = -47.99
+            self.assertEqual(dt.shear(field, 2)["CF"], expected, d)
+        # Near edge at 7.5 x 8 = 60 nmi. Removing one row drops 3200 to 2880 nmi².
+        for peak, expected in [(-41.5, 1.), (-44.1, 1.), (-48., 1.5), (-54.2, 1.7), (-63.5, 2.)]:
+            field.fill(15.)
+            field[95:105, 108:113] = peak
+            self.assertEqual(dt.shear(field, 8)["CF"], expected, peak)
+        field[95] = 15.
+        self.assertEqual(dt.shear(field, 8)["CF"], 1.5)
+
+    def test_bf_arc_anchors_and_best_window(self):
+        for temp, minimum in [(-48., 165), (-58., 120)]:
+            field = rainband(180, temp)
+            for arc, expected in [(89, 0.), (90, .5), ((90+minimum)/2, .5),
+                                  (90+(minimum-90)*.6, .6), (minimum, 1.), (180, 1.)]:
+                with patch.object(dt, "longest_arc", side_effect=lambda mask, **kw: (0, arc if mask.any() else 0)):
+                    self.assertEqual(dt.auto_bf(field, .5), expected)
+        arcs = iter([150, 90])
+        with patch.object(dt, "longest_arc", side_effect=lambda *a, **kw: (0, next(arcs, 0))):
+            self.assertEqual(dt.auto_bf(field, .5), .8)
+
     def test_cirrus_covered_slot(self):
         for slot, cut in ((18., -30.5), (-36., -41.5), (-46., -53.5)):
             with self.subTest(slot=slot):
@@ -167,12 +214,12 @@ class Patterns(unittest.TestCase):
         self.assertEqual((result["pattern"], result["auto_bf"]), ("eye", 1.))
 
     def test_signed_shear_and_solid_mass(self):
-        for d, cf in ((55, 1.5), (36, 2.5), (10, 3.), (-25, 3.5)):
+        for d, cf in ((55, 2.), (36, 2.5), (10, 2.9), (-25, 3.5)):
             field = np.where(np.hypot(X-45-d, Y) <= 45, -57., 20.)
             result = dt.classify(field, .5, 12, allow_embc=False)
             self.assertEqual((result["pattern"], result["CF"]), ("shear", cf))
             self.assertAlmostEqual(result["distance_nmi"], d, delta=.3)
-        for distance, temp, cf in ((55, -70, 2.), (80, -70, 1.), (95, -70, None), (35, -38, None)):
+        for distance, temp, cf in ((55, -70, 2.2), (80, -70, 1.), (95, -70, None), (35, -38, None)):
             t = np.where(np.hypot(X-36-distance, Y) <= 36, temp, 18.)
             t[R < 6] = -80
             self.assertEqual(dt.shear(t, .5)["CF"], cf)
@@ -220,7 +267,7 @@ class Integration(unittest.TestCase):
 
     def test_cli_overrides(self):
         t = rainband(180)
-        for flags, bf in (([], 1.), (["--bf", ".5"], .5), (["--no-bf"], 0.),
+        for flags, bf in (([], 1.), (["--bf", ".7"], .7), (["--no-bf"], 0.),
                           (["--no-bf", "--bf", ".5"], .5)):
             report = self.run_frame(t, 4., *flags)
             self.assertEqual(report["BF"], bf)

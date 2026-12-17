@@ -13,6 +13,9 @@ WIND = [25, 25, 30, 35, 45, 55, 65, 77, 90, 102, 115, 127, 140, 155, 170]
 JMA = [22, 29, 36, 43, 50, 57, 64, 71, 78, 85, 93, 100, 107, 115, 122]
 KOBA_MSLP = [1005, 1002, 998, 993, 987, 981, 973, 965, 956, 947, 937, 926, 914, 901, 888]
 WINDOW_H = 6.
+MAX_GAP_H = 7.5
+HYSTERESIS = .3
+BF_VALUES = tuple(i / 10 for i in range(1, 11))
 HOLD_H = 6.
 DECAY = 1 / 12
 UP = .5 / 6
@@ -36,9 +39,17 @@ def stamp(value):
 
 def grade(value):
     value = float(value)
-    if not (1 <= value <= 8 and (value * 2).is_integer()):
-        raise ValueError("T 数须在 1.0–8.0 之间，步长 0.5")
-    return value
+    if not (1 <= value <= 8 and abs(value * 10 - round(value * 10)) < 1e-6):
+        raise ValueError("T 数须在 1.0–8.0 之间，步长 0.1")
+    return round(value, 1)
+
+
+def table_value(table, ci):
+    """Five tenths per official interval, including both endpoints."""
+    index, offset = divmod(round(grade(ci) * 10) - 10, 5)
+    if not offset:
+        return table[index]
+    return round(table[index] + offset * (table[index+1] - table[index]) / 5)
 
 
 def expand_seed(values):
@@ -49,7 +60,9 @@ def expand_seed(values):
         return values * 4
     if len(values) == 2:
         a, b = values
-        return [a, a + int(b - a) / 2, b, b]
+        # A midpoint tie goes toward the earlier seed.
+        steps = round((b - a) * 10)
+        return [a, round(a + int(steps / 2) / 10, 1), b, b]
     return values
 
 
@@ -110,7 +123,7 @@ def reference(history, now, hours, triggers=None):
             raw = before["FT"] + fraction * (after["FT"] - before["FT"])
             if triggers is not None:
                 triggers.append(f"{hours}h 基准内插")
-            return {"FT": bounded(math.floor(raw * 2 + .5) / 2)}
+            return {"FT": bounded(math.floor(raw * 10 + .5) / 10)}
 
 
 def _row_on_land(row):
@@ -140,16 +153,55 @@ def land_hours(history, now, on_land, start_time, *, land_rule=True):
     return max((hours for _, _, hours in path), default=0.)
 
 
+def _swing(extreme, falling, value):
+    """Follow the peak on the way up and the trough on the way down."""
+    change = value - extreme if falling else extreme - value
+    if round(change, 10) >= HYSTERESIS:
+        return value, not falling
+    return (min if falling else max)(extreme, value), falling
+
+
+def _land_anchor(history, ft, on_land):
+    """Return the peak preceding an active Koba decline, including its CI offset."""
+    if not history:
+        return None
+    peak = history[0]
+    extreme, decay = peak["FT"], False
+    for row in history[1:]:
+        # Only land intervals can start decay and only sea intervals can end it.
+        # The last ineligible endpoint starts the next eligible interval.
+        if _row_on_land(row) == decay:
+            extreme = row["FT"]
+        else:
+            extreme, decay = _swing(extreme, decay, row["FT"])
+        if not decay and row["FT"] == extreme:
+            peak = row
+    if ft is not None and on_land != decay:
+        _, decay = _swing(extreme, decay, ft)
+    return peak if decay else None
+
+
 def _land_decay(history, ft=None, on_land=False):
-    # The most recent land drop or sea rebound determines the state.
+    return _land_anchor(history, ft, on_land) is not None
+
+
+def _plateau_trend(history, now, ft, last):
+    # Reconstruct the whole excursion even if CI has already started to fall.
+    start = len(history)
+    extreme = last
     for row in reversed(history):
-        if ft is not None:
-            if on_land and ft < row["FT"]:
-                return True
-            if not on_land and ft > row["FT"]:
-                return False
-        ft, on_land = row["FT"], _row_on_land(row)
-    return False
+        if row["FT"] >= row.get("CI", last):
+            extreme = row["FT"]
+            break
+        start -= 1
+    first_drop = None
+    falling = False
+    for row in history[start:]:
+        extreme, falling = _swing(extreme, falling, row["FT"])
+        if falling and first_drop is None:
+            first_drop = instant(row["utc"])
+    _, falling = _swing(extreme, falling, ft)
+    return first_drop or now, falling
 
 
 def _water_ci(history, now, ft, rule):
@@ -162,27 +214,23 @@ def _water_ci(history, now, ft, rule):
     last = prev.get("CI", prev["FT"])
     if ft >= last:
         return ft
-    if ft > prev["FT"]:
-        return last
-    # A rebound below the CI plateau does not restart the hold.
-    first_drop = now
-    for row in reversed(history):
-        if row["FT"] >= last:
-            break
-        first_drop = instant(row["utc"])
-    if now - first_drop <= 12*HOUR:
+    first_drop, falling = _plateau_trend(history, now, ft, last)
+    if not falling or now - first_drop <= 12*HOUR:
         return last
     old = match(history, now, 24)
-    return min(last, ft + (.5 if old and old["FT"] - ft == .5 else 1))
+    slow = old and 0 < round(old["FT"] - ft, 1) <= .5
+    return min(last, ft + (.5 if slow else 1))
 
 
 def intensity(history, now, ft, rule, *, on_land=False, land_rule=True):
     water_ci = _water_ci(history, now, ft, rule)
-    if land_rule and history and _land_decay(history, ft, on_land):
+    peak = _land_anchor(history, ft, on_land) if land_rule else None
+    if peak is not None:
         prev = history[-1]
-        prev_ci = prev.get("CI", prev["FT"])
-        return min(water_ci, bounded(max(ft, prev_ci + ft - prev["FT"])))
-    return water_ci
+        # At entry include the whole confirmed fall, not just the final 0.1 T.
+        gap = min(r.get("CI", r["FT"]) - r["FT"] for r in (peak, prev))
+        water_ci = min(water_ci, ft + max(0., gap))
+    return round(water_ci, 1)
 
 
 def eye_allowed(history, now):
@@ -204,7 +252,7 @@ def embc_allowed(history, now, triggers=None):
 
 def pattern_features(features, selected):
     cf = selected["CF"]
-    raw = None if cf is None else float(cf + selected.get("auto_bf", 0.))
+    raw = None if cf is None else round(float(cf + selected.get("auto_bf", 0.)), 1)
     return dict(features, pattern=selected["pattern"], raw_dt=raw,
                 has_eye=selected["pattern"] == "eye")
 
@@ -241,7 +289,7 @@ def _smooth_dt(history, now, dt):
         if not row.get("dt_clear") or row.get("DT") is None:
             break
         end = (now - instant(row["utc"])) / HOUR
-        if end <= age or end - age > WINDOW_H:
+        if end <= age or end - age > MAX_GAP_H:
             break
         stop = min(end, WINDOW_H)
         left = value + (row["DT"] - value) * (stop - age) / (end - age)
@@ -357,8 +405,8 @@ def analyze(history, data):
     pattern = data.get("pattern")
     manual = dt is not None
     bf = data.get("bf")
-    if bf not in (None, 0., .5, 1.):
-        raise ValueError("BF 仅支持 0.5 或 1.0")
+    if bf not in (None, 0., *BF_VALUES):
+        raise ValueError("BF 须在 0.0–1.0 之间，步长 0.1")
     if pattern in ("eye", "embc") and not ccc and not manual and cf is not None and cf >= 4:
         if bf is None:
             bf = data.get("auto_bf", 0.)
@@ -404,18 +452,15 @@ def analyze(history, data):
         else:
             target = min(target, 1.5)
             triggers.append("首评 FT ≤ 1.5")
-    # Suppress floating-point drift at exact quarter-grade ties.
-    quarter = round(target * 4) / 4
-    if abs(target - quarter) < 1e-10:
-        target = quarter
-    ft = bounded(round(target * 2) / 2)
+    # Suppress integration drift at ties without quantizing the continuous state.
+    ft = bounded(round(round(target, 10), 1))
     rule = data.get("ci_rule", "beven")
     ci = intensity(history, now, ft, rule, on_land=on_land, land_rule=land_rule)
-    index = int(ci*2)-2
     return dict(utc=stamp(data["utc"]), center=data.get("center"), pattern=data.get("pattern"),
                 ccc_source=ccc_source, CF=cf, BF=bf, DT=dt, dt_clear=clear, ccc=ccc,
-                ft_source=source, FT_cont=target, FT=ft, CI=ci, ci_rule=rule, wind_1min_kt=WIND[index],
-                wind_jma_10min_kt=JMA[index], mslp_koba_hpa=KOBA_MSLP[index],
+                ft_source=source, FT_cont=target, FT=ft, CI=ci, ci_rule=rule,
+                wind_1min_kt=table_value(WIND, ci), wind_jma_10min_kt=table_value(JMA, ci),
+                mslp_koba_hpa=table_value(KOBA_MSLP, ci),
                 triggers=triggers, inputs=data)
 
 
@@ -460,14 +505,13 @@ def format_bulletin(report, history=None):
     dt = number(r.get("DT", r.get("CF")))
     if tracking:
         ci = r["CI"]
-        index = int(ci*2)-2
         header += f"T{r['FT']:.1f}/{ci:.1f}/{_change(r, history or [])}"
         triggers = "、".join(r.get("triggers", [])) or "无"
         rules = (f"{r.get('ft_source', '历史')}  FT_cont {r.get('FT_cont', r['FT']):.2f}  "
                  f"CI {r.get('ci_rule', '-')}  triggers {triggers}")
-        intensity = (f"CI {ci:.1f}  1-min {r.get('wind_1min_kt', WIND[index])} kt  "
-                     f"JMA 10-min {r.get('wind_jma_10min_kt', JMA[index])} kt  "
-                     f"Koba MSLP {r.get('mslp_koba_hpa', KOBA_MSLP[index])} hPa")
+        intensity = (f"CI {ci:.1f}  1-min {r.get('wind_1min_kt', table_value(WIND, ci))} kt  "
+                     f"JMA 10-min {r.get('wind_jma_10min_kt', table_value(JMA, ci))} kt  "
+                     f"Koba MSLP {r.get('mslp_koba_hpa', table_value(KOBA_MSLP, ci))} hPa")
     else:
         header += f"RAW-DT {cf} ({pattern})"
         rules, intensity = "单帧无历史规则", f"仅 RAW-DT {cf}"
@@ -551,7 +595,7 @@ def _timeline(storm, rows):
             # A resumed archive can contain both averaging periods. Never pool them.
             basis = period or next(iter(comparisons))
             key, table = ("wind_jma_10min_kt", JMA) if basis == "10m" else ("wind_1min_kt", WIND)
-            estimate = row.get(key, table[int(row["CI"]*2)-2])
+            estimate = row.get(key, table_value(table, row["CI"]))
             label = f" ({basis})" if len(comparisons) > 1 else ""
             line += f" {estimate:g}{label} |"
             if period:
@@ -638,7 +682,7 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
             if cold_start:
                 current["triggers"].append("BDO 冷启动")
         if not row.get("seeded"):
-            row["mslp_koba_hpa"] = KOBA_MSLP[int(row["CI"]*2)-2]
+            row["mslp_koba_hpa"] = table_value(KOBA_MSLP, row["CI"])
             row["bulletin"] = format_bulletin(dict(row, storm=storm), result[start:])
         result.append(row)
     if not dry_run and not history_file:

@@ -88,7 +88,7 @@ def find_eye(t, step, search=45, core=75, *, all_candidates=False, with_stage=Fa
 def _valid_eye(t, step, stage, center=None):
     if stage == "filled":
         result = eye(t, step, center)
-        if result and result["E"] >= 5.5 and result["EA"] is not None:
+        if result and result["E_level"] in ("B", "W", "CMG") and result["EA"] is not None:
             return result
         return None
     result = eye(t, step, center, require_warm=True)
@@ -299,11 +299,35 @@ def diameters(inner):
     return float(spans.max()), float(spans.min())
 
 
-def eye_number(widths):
-    for level, (minimum, number) in EYE.items():
-        if widths.get(level, 0) >= minimum:
-            return level, number
+def _layer_number(widths, scale):
+    """Select the level discretely, then center its score on half coverage."""
+    for level, (minimum, number) in scale.items():
+        if widths.get(level, 0) < minimum:
+            continue
+        # Equal grades share the shallowest threshold. At the top, extend
+        # the last ramp by half its span so entry doesn't jump to the cap.
+        grades = sorted({grade for _, grade in scale.values()})
+        index = min(grades.index(number), len(grades)-2)
+        lower, upper = grades[index:index+2]
+        base = min(width for width, grade in scale.values() if grade == lower)
+        limit = min(width for width, grade in scale.values() if grade == upper)
+        coverage = max(widths.get(key, 0.) for key, anchor in scale.items()
+                       if anchor == (limit, upper))
+        start = base if base < limit else 0.
+        fraction = max(0., coverage - start) / (limit - start)
+        score = lower + (fraction - .5) * (upper - lower)
+        return level, round(float(min(grades[-1], max(grades[0], score))), 1)
     return None, None
+
+
+def eye_number(widths):
+    return _layer_number(widths, EYE)
+
+
+def _eye_adjustment(ring, peak):
+    # EA columns start at WMG (+9 C) and run toward colder CUTS.
+    values = EA[ring]
+    return round(float(np.interp(peak, plot.CUTS[-len(values):], values[::-1])), 1)
 
 
 _WallRun = namedtuple("_WallRun", "start width chord lower_bound major")
@@ -381,7 +405,7 @@ def eye(t, step, center=None, *, require_warm=False):
     x, y = x-center[1], center[0]-y
     az = np.rint(np.degrees(np.arctan2(y, x))).astype(int) % 360
     radius = np.hypot(x, y)*step
-    best = None
+    best = best_rank = None
     # Coldest first, so ties retain the colder ring.
     for ring, boundary in boundaries.items():
         inner = boundary*dr
@@ -397,9 +421,11 @@ def eye(t, step, center=None, *, require_warm=False):
                     attached[level] = provider
                     widths[level] = provider.width
                     break
-        e_level, number = eye_number(widths)
-        if number is None:
+        e_level, e = eye_number(widths)
+        if e_level is None:
             continue
+        # Gates and wall selection must never depend on interpolated/rounded E or EA.
+        number = EYE[e_level][1]
         # OW includes warm cavities in its thickness. Do not fall back to
         # that thickness when the enclosing convective wall was rejected.
         if (ring == "OW" and e_level != "OW") or (e_level == "OW" and convective):
@@ -413,7 +439,7 @@ def eye(t, step, center=None, *, require_warm=False):
             continue
         if major > 56:
             cold_wall = number >= 5 and minor/major >= .60 and cv <= .30
-            thick_mg = (number == 4.5 and widths.get("MG", 0) >= 42 and peak >= -30.5
+            thick_mg = (e_level == "MG" and widths.get("MG", 0) >= 42 and peak >= -30.5
                         and minor/major >= .65 and cv <= .25)
             if not (cold_wall or thick_mg):
                 continue
@@ -430,16 +456,19 @@ def eye(t, step, center=None, *, require_warm=False):
             if (number < 5.5 and minor < 8) or (edge-inner).min() < 15 or near < .5*far:
                 continue
         narrow = minor/major < 2/3
-        adjusted = min(0, raw) if major > 45 or narrow else raw
-        if narrow and number > 4.5 and adjusted >= 0:
-            adjusted -= .5
-        if best is None or (number+adjusted, adjusted) > (best["CF"], best["EA"]):
-            best = dict(pattern="eye", E_level=e_level, E=number, widths_nmi=widths,
+        cap = -.5 if narrow and number > 4.5 else 0 if major > 45 or narrow else 1
+        adjusted = min(cap, raw)
+        rank = (number + adjusted, adjusted)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            raw = _eye_adjustment(ring, peak)
+            adjusted = min(cap, raw)
+            best = dict(pattern="eye", E_level=e_level, E=e, widths_nmi=widths,
                         width_lower_bounds=lower_bounds,
                         ring=ring, eye_c=peak, eye_level=plot.LEVELS[column], raw_EA=raw,
                         major_nmi=major, minor_nmi=minor, ratio=minor/major,
                         cold_start_ok=number >= 5 and major <= 45 and not narrow,
-                        EA=adjusted, CF=number+adjusted)
+                        EA=adjusted, CF=round(e + adjusted, 1))
             best["ruler"] = dict(inner_nmi=inner[::5].tolist(),
                                  chord_deg_nmi=attached[e_level].chord)
     return best
@@ -466,13 +495,11 @@ def embc(t, step):
                         np.maximum(abs(x-mid[1])-.5, 0))*step
     limit = (min(mid)+.5)*step
     depths = {}
-    selected = cf = None
-    for level, (minimum, value) in EMBC.items():
+    for level in EMBC:
         cold = t < plot.CUTS[plot.LEVELS.index(level)]
         depth = float(distance[~cold].min(initial=limit)) if cold[tuple(mid)] else 0.
         depths[level] = depth
-        if selected is None and depth >= minimum:
-            selected, cf = level, value
+    selected, cf = _layer_number(depths, EMBC)
     ruler = {}
     if selected:
         outside = ~(t < plot.CUTS[plot.LEVELS.index(selected)])
@@ -520,7 +547,7 @@ def shear(t, step):
     core = min(_shear_clouds(t, step, t <= -53.5), key=lambda cloud: cloud[0], default=None)
     if core and core[0] <= 45:
         d, _, _, ruler = core
-        cf = 3.5 if d < -20 else 3. if d <= 30 else 2.5
+        cf = round(float(np.interp(d, (-20, 5, 37.5), (3.5, 3., 2.5))), 1)
         return dict(pattern="shear", distance_nmi=d, CF=cf, ruler=ruler)
 
     clouds = list(_shear_clouds(t, step, t < -30.5))
@@ -533,7 +560,8 @@ def shear(t, step):
         elif d > 75 or peak > -48:
             cf = 1.
         else:
-            cf = 2. if area >= 3000 and peak <= -63.5 else 1.5
+            mid = np.interp(-peak, (48., 63.5), (1.5, 2. if area >= 3000 else 1.5))
+            cf = round(float(np.interp(d, (45, 60, 75), (2.5, mid, 1.))), 1)
         return dict(pattern="shear", distance_nmi=d, CF=cf, ruler=ruler)
     return dict(pattern="shear", distance_nmi=None, CF=None)
 
@@ -581,8 +609,10 @@ def auto_bf(t, step, ruler=None):
             angle, arc = longest_arc(window.any(axis=1), with_start=True)
             if arc < 90:
                 continue
-            value = 1. if arc >= minimum else .5
-            if value > best and ruler is not None:
+            value = round(float(np.interp(arc, ((90 + minimum)/2, minimum), (.5, 1.))), 1)
+            if value <= best:
+                continue
+            if ruler is not None:
                 hits = window[np.arange(angle, angle+arc) % 360]
                 ruler["bf"] = dict(window_nmi=[start+1, start+window.shape[1]],
                                    radius_nmi=float(np.median(start+1+hits.argmax(axis=1))),
@@ -594,10 +624,9 @@ def auto_bf(t, step, ruler=None):
 
 
 def band_number(wraps):
-    for limit, number in ((1.33, 4.5), (1.03, 4.), (.78, 3.5), (.58, 3.),
-                          (.38, 2.5), (.30, 2.), (.25, 1.5), (.20, 1.)):
-        if wraps >= limit:
-            return number
+    if wraps >= .20:
+        return round(float(np.interp(wraps, (.225, .275, .34, .48, .68, .905, 1.18, 1.33),
+                                     (1., 1.5, 2., 2.5, 3., 3.5, 4., 4.5))), 1)
 
 
 BAND_LEVELS = {-30.5: -41.5, -41.5: -53.5, -53.5: -63.5}
@@ -741,7 +770,8 @@ def curved_band(t, step, lat):
                 if bonus:
                     j = 2*spans.argmax()
                     ruler.update(cold_start_idx=int(a+cold[j]), cold_end_idx=int(a+cold[j+1]-1))
-                best.update(wraps=wraps, band_cut=cut, cold_bonus=bonus, CF=min(5., band_number(wraps)+bonus),
+                best.update(wraps=wraps, band_cut=cut, cold_bonus=bonus,
+                            CF=min(5., round(band_number(wraps)+bonus, 1)),
                             focus_offset_nmi=[ox, oy], rotation=ruler["rotation"], ruler=ruler)
                 break
     return best
@@ -967,7 +997,7 @@ def measure(args, parser, interactive=False):
         if rejection:
             diagnostics["ascat_fix"] = rejection
             order.remove("ascat_fix")
-        elif ft == center_fix.ASCAT_MAX_FT:
+        elif ft is not None and 3.0 < ft <= center_fix.ASCAT_MAX_FT:
             order.reverse()
     if vis:
         order.append("vis_fix")
@@ -1028,7 +1058,7 @@ def measure(args, parser, interactive=False):
         skipped = "microwave_fix" if key == "mw_fix" else key
 
     if report is None and check_eye:
-        # Only a fixed center may use a cloud-filled eye below E 5.5.
+        # Only a fixed center may use a cloud-filled eye below the B wall threshold.
         report = eye(t, step)
     if diagnostics and source == "initial_guess":
         print("辅助定心未采用，保留初猜中心，详见 JSON 中的 reason", file=sys.stderr)
@@ -1107,7 +1137,7 @@ def interpolate_center(start, end, fraction):
 
 def missing_slots(rows, start, now):
     margin = 1.5 * rules.HOUR
-    if now - start <= 7.5 * rules.HOUR:
+    if now - start <= rules.MAX_GAP_H * rules.HOUR:
         return
     if now - start > 48 * rules.HOUR:
         raise ValueError("距上次定位超过 48 小时，路径内插误差过大，请先手动补一帧中间时次或新建风暴 ID")
@@ -1274,8 +1304,7 @@ def replay_points(track, step=6., start=None, end=None):
 
 def replay_seed(source, wind):
     table = rules.JMA if source == "jma" else rules.WIND
-    index = min(range(len(table)), key=lambda i: abs(table[i]-wind))
-    return [1 + index/2]
+    return [min((i/10 for i in range(10, 81)), key=lambda ci: abs(rules.table_value(table, ci)-wind))]
 
 
 def align_slot(report, slot):
@@ -1452,7 +1481,7 @@ def active_options(fix, storm):
     if choice == "l" or (saved and not choice):
         return ["--live", "--center-utc", fix["utc"], *options]
     anchor = center_fix.last_fix(rows, slot)
-    if (anchor and 7.5*rules.HOUR < slot-rules.instant(anchor["utc"]) <= 48*rules.HOUR
+    if (anchor and rules.MAX_GAP_H*rules.HOUR < slot-rules.instant(anchor["utc"]) <= 48*rules.HOUR
             and not any(f in options for f in ("--no-catchup", "--init", "--catchup"))):
         options.append("--catchup")
     return ["--utc", utc, *options]
@@ -1522,8 +1551,8 @@ def interactive_args(entry, tracks=None):
             except json.JSONDecodeError:
                 rows = []
             anchor = center_fix.last_fix(rows, now)
-            if anchor and now - rules.instant(anchor["utc"]) > 7.5 * rules.HOUR:
-                prompt = "检测到距上次定位已超 6h，可选规则参数（加 --catchup 自动补齐中间整点）："
+            if anchor and now - rules.instant(anchor["utc"]) > rules.MAX_GAP_H * rules.HOUR:
+                prompt = f"检测到距上次定位已超 {rules.MAX_GAP_H:g}h，可选规则参数（加 --catchup 自动补齐中间整点）："
         args.extend(shlex.split(input(prompt[:-1] + "，CCC 自动判断，可用 --ccc 或 --no-ccc 覆写，默认自动定心，可加 --no-auto-fix 或指定 --ascat-fix、--mw-fix、--vis-fix：")))
     if (entry != "1" or "--live" in args) and not any(flag in args for flag in FIX_FLAGS):
         args.append("--auto-fix")
@@ -1559,7 +1588,7 @@ def main():
     parser.add_argument("--mw-hours", type=float, default=6., help="微波过境前后搜索小时数")
     parser.add_argument("--seed", nargs="*", type=float, metavar="FT",
                         help="半途起报，留空按人工 DT 或当帧 BDO CF 冷启动，也可提供 1、2 或 4 个历史 FT 值")
-    parser.add_argument("--bf", type=float, choices=[.5, 1.])
+    parser.add_argument("--bf", type=float, choices=rules.BF_VALUES)
     parser.add_argument("--no-bf", action="store_true", help="关闭自动外带测量")
     parser.add_argument("--manual-dt", type=rules.grade)
     parser.add_argument("--ci-rule", choices=["beven", "1984"], default="beven")

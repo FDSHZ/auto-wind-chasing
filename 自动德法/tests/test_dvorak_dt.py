@@ -30,6 +30,50 @@ def measure_fields(*fields, **options):
 
 
 class TestDT(unittest.TestCase):
+    def test_interpolated_wall_and_temperature(self):
+        for base, upper, start, stop, first in [("OW", "DG", 0, 18, 4.), ("MG", "LG", 18, 24, 4.5),
+                                                ("LG", "B", 24, 30, 5.), ("B", "W", 0, 30, 5.5),
+                                                ("W", "CMG", 0, 30, 6.)]:
+            widths = np.linspace(start, stop, 11)
+            values = [d.eye_number({base: 42., upper: w})[1] for w in widths[1::2]]
+            self.assertEqual(values, [max(4., first+i/10) for i in range(-2, 3)])
+            # The shared boundary is a rounding tie (e.g. 4.75 rounds to 4.8).
+            before = d.eye_number({base: 42., upper: stop-.001})
+            after = d.eye_number({base: 42., upper: stop})
+            self.assertEqual((before[0], after[0]), (base, upper))
+            self.assertEqual(before[1], first+.2)
+            self.assertEqual(after[1], round(first+.25, 1))
+        self.assertEqual(d.eye_number({"CMG": 45}), ("CMG", 6.5))
+        for ring, row in d.EA.items():
+            self.assertEqual([d._eye_adjustment(ring, c) for c in plot.CUTS[::-1][:len(row)]], list(row))
+        self.assertEqual([d._eye_adjustment("B", c) for c in np.linspace(-41.5, -30.5, 6)],
+                         [0., .1, .2, .3, .4, .5])
+        # Selection follows the discrete B threshold even when rounded E is identical.
+        field = ellipse(6, 6, temp=-46., wall=-66., outer=36.0)
+        result = d.eye(field, .5)
+        self.assertEqual((result["E_level"], result["E"]), ("LG", 5.2))
+        self.assertIsNone(d._valid_eye(field, .5, "filled"))
+        field = ellipse(6, 6, temp=-46., wall=-66., outer=37.)
+        result = d._valid_eye(field, .5, "filled")
+        self.assertEqual((result["E_level"], result["E"]), ("B", 5.2))
+
+    def test_embedded_depth_ramp(self):
+        # Straight cold half-plane, edge 10.5 pixels from center.
+        t = np.full((61, 61), -66.)
+        t[:, 41:] = 10.
+        for i in range(11):
+            result = d.embc(t, (27 + 1.2*i)/10.5)
+            self.assertEqual(result["CF"], 4 + i/10)
+        self.assertIsNone(d.embc(t, 23.99/10.5)["CF"])
+        self.assertEqual(d.embc(t, 24/10.5)["CF"], 4.)
+        self.assertEqual(d.embc(t, 45/10.5)["CF"], 5.)
+        for level, (depth, number) in d.EMBC.items():
+            self.assertEqual(d._layer_number({level: depth}, d.EMBC),
+                             (level, max(4., round(number-.25, 1))))
+        for depth, expected in [(30, [4.2, 4.2, 4.3]), (36, [4.7, 4.8, 4.8])]:
+            values = [d.embc(t, (depth+delta)/10.5)["CF"] for delta in (-.001, 0, .001)]
+            self.assertEqual(values, expected)
+
     def test_bd(self):
         t = [-81, -80.5, -75.5, -69.5, -63.5, -53.5, -41.5, -30.5, 8.99, 9, 30, 35]
         self.assertEqual(plot.bd_gray(t).tolist(), [85,135,255,0,160,110,60,202,109,242,48,48])
@@ -37,7 +81,8 @@ class TestDT(unittest.TestCase):
     def test_thresholds(self):
         for level, limit, number in zip(["CMG","W","B","LG","MG","DG","OW"],
                                         [30,30,30,24,24,18,18], [6.5,6,5.5,5,4.5,4.5,4]):
-            self.assertEqual(d.eye_number({level: limit}), (level, number))
+            self.assertEqual(d.EYE[level], (limit, number))
+            self.assertEqual(d.eye_number({level: limit}), (level, max(4., round(number-.25, 1))))
             self.assertEqual(d.eye_number({level: limit-.01}), (None, None))
         for outer, expected in [(39, "LG"), (41, "B")]:
             t = np.where(R < 10, 10, np.where(R < outer, -65, -60))
@@ -47,7 +92,7 @@ class TestDT(unittest.TestCase):
         t = np.where(R < 10, 12., np.where(R < 15, -67, np.where(R < 40, -58, 20)))
         r = d.eye(t, .5)
         self.assertEqual((r["E_level"], r["ring"], r["E"], r["EA"], r["CF"]),
-                         ("LG", "B", 5, 1, 6))
+                         ("LG", "B", 4.8, 1, 5.8))
         self.assertLess(r["widths_nmi"]["B"], 6)
         self.assertGreater(r["widths_nmi"]["LG"], 24)
 
@@ -59,9 +104,9 @@ class TestDT(unittest.TestCase):
         self.assertAlmostEqual(narrow["ratio"], .5, delta=.04)
         self.assertEqual((narrow["raw_EA"], narrow["EA"]), (1, -.5))
         negative = d.eye(ellipse(18, 9, -59), .5)
-        self.assertEqual((negative["raw_EA"], negative["EA"]), (-.5, -.5))
+        self.assertEqual((negative["raw_EA"], negative["EA"]), (-.3, -.5))
         weak = d.eye(ellipse(18, 9, wall=-45), .5)
-        self.assertEqual((weak["E"], weak["EA"]), (4.5, 0))
+        self.assertEqual((weak["E"], weak["EA"]), (4.2, 0))
 
     def test_eye_geometry_and_start(self):
         gap = np.where(R < 15 + 5*np.cos(5*np.arctan2(Y, X)), 15., -72.)
@@ -80,7 +125,7 @@ class TestDT(unittest.TestCase):
         self.assertEqual(d.find_eye(field, .5, with_stage=True), ((220, 236), False))
         report = measure_fields(field, centered)
         self.assertEqual((report["center_source"], report["pattern"], report["CF"]),
-                         ("ir_eye", "eye", 4.5))
+                         ("ir_eye", "eye", 4.2))
         np.testing.assert_allclose(report["center"], hsd.xy_to_latlon(8*hsd.NMI_KM, 0, 15, 140))
         self.assertEqual((report["eye_c"], report["E_level"]), (14., "MG"))
         self.assertGreaterEqual(report["widths_nmi"]["MG"], 55)
@@ -99,7 +144,7 @@ class TestDT(unittest.TestCase):
         self.assertAlmostEqual(d.diameters(outer*dr)[0], 92, delta=1)
         report = measure_fields(field, centered)
         self.assertEqual((report["center_source"], report["ring"], report["E_level"],
-                          report["eye_c"], report["CF"]), ("ir_eye", "DG", "MG", 10., 4.5))
+                          report["eye_c"], report["CF"]), ("ir_eye", "DG", "MG", 10., 4.2))
         self.assertAlmostEqual(report["major_nmi"], 74, delta=1)
         self.assertGreaterEqual(report["widths_nmi"]["MG"], 42)
         np.testing.assert_allclose(report["center"], hsd.xy_to_latlon(8*hsd.NMI_KM, 0, 15, 140))
@@ -213,14 +258,14 @@ class TestDT(unittest.TestCase):
         t[np.hypot(X+15, Y) < 11] = -48.
         result = d.shear(t, .5)
         self.assertAlmostEqual(result["distance_nmi"], 30, delta=.5)
-        self.assertEqual(result["CF"], 2.5)
+        self.assertEqual(result["CF"], 2.6)
 
     def test_shear_measures_lg_core_under_anvil(self):
         anvil = np.where(R < 70, -35., 18.)
         anvil[R < 55] = -48.
         for offset, radius, temp, distance, cf in [(55, 15, -57., 40, 2.5),
-                                                    (35, 15, -53.5, 20, 3.),
-                                                    (15, 25, -57., -10, 3.),
+                                                    (35, 15, -53.5, 20, 2.8),
+                                                    (15, 25, -57., -10, 3.3),
                                                     (5, 30, -57., -25, 3.5)]:
             with self.subTest(distance=distance):
                 field = np.where(np.hypot(X-offset, Y) < radius, temp, anvil)
@@ -238,18 +283,19 @@ class TestDT(unittest.TestCase):
     def test_shear_lg_area_and_pixel_edge_limits(self):
         field = np.full((101, 101), -45.)
         field[43:57, 38:63] = -53.5  # 14 x 25 nmi
-        self.assertEqual(d.shear(field, 1)["CF"], 3.)
+        self.assertEqual(d.shear(field, 1)["CF"], 3.2)
         field[43, 38] = -45.
         self.assertEqual(d.shear(field, 1)["CF"], 2.5)
-        for step, col, edge in [(8, 48, -20), (4, 58, 30)]:
+        for step, col, edge, cf in [(8, 48, -20, 3.5), (2, 53, 5, 3.),
+                                    (4, 58, 30, 2.6), (1, 88, 37.5, 2.5)]:
             field.fill(-45.)
             field[:, col:] = -57.
             result = d.shear(field, step)
-            self.assertEqual((result["distance_nmi"], result["CF"]), (edge, 3.))
+            self.assertEqual((result["distance_nmi"], result["CF"]), (edge, cf))
             self.assertEqual(result["ruler"], dict(dx_nmi=edge, dy_nmi=0.))
 
     def test_embedded(self):
-        for offset, expected in [(10, 5), (18, 4.5), (24, 4), (30, None)]:
+        for offset, expected in [(10, 4.8), (18, 4.2), (24, 4.), (30, None)]:
             dist = np.hypot(X-offset, Y)
             t = np.where(dist < 47, -66, np.where(dist < 50, -59, np.where(dist < 52, -37, 22)))
             r = d.embc(t, .5)
@@ -342,7 +388,7 @@ class TestDT(unittest.TestCase):
                 self.assertGreater((end-start).min()*dr, 40)
                 self.assertEqual(d._wall_geometry(start*dr, max_major=None) is None, bridge == 240)
                 result = d.eye(field, .5)
-                self.assertEqual((result["ring"], result["E_level"], result["E"]), ("CMG", "W", 6))
+                self.assertEqual((result["ring"], result["E_level"], result["E"]), ("CMG", "W", 6.2))
                 widths = result["widths_nmi"]
                 self.assertAlmostEqual(widths["CMG"], 29, delta=1)
                 self.assertAlmostEqual(widths["W"], 33 if fallback else 42, delta=1)
@@ -365,7 +411,7 @@ class TestDT(unittest.TestCase):
         t = np.select([R < 10, R < 18, R < 23, R < 58], [15, -68, -58, -68], 25)
         result = d.eye(t, .5)
         self.assertAlmostEqual(result["widths_nmi"]["B"], 35, delta=1)
-        self.assertEqual((result["E_level"], result["E"]), ("B", 5.5))
+        self.assertEqual((result["E_level"], result["E"]), ("B", 5.2))
         self.assertAlmostEqual(result["major_nmi"], 20, delta=1)
         # A cold bridge forces both paths to share a seed.
         t[(X > 0) & (abs(Y) < 2) & (R >= 18) & (R < 23)] = -68
@@ -393,10 +439,10 @@ class TestDT(unittest.TestCase):
                 self.assertAlmostEqual(result["major_nmi"], 20, delta=1)
 
     def test_offset_cloud_filled_pinhole(self):
-        for peak, level, wall, number, ea in [(-46., "MG", -72., 6., 0.),
-                                              (-58., "LG", -78., 6.5, 0.),
-                                              (-38., "DG", -66., 5.5, 0.),
-                                              (-58., "LG", -66., 5.5, -.5)]:
+        for peak, level, wall, number, ea in [(-46., "MG", -72., 5.8, .3),
+                                              (-58., "LG", -78., 6.4, 0.),
+                                              (-38., "DG", -66., 5.2, .2),
+                                              (-58., "LG", -66., 5.2, -.2)]:
             with self.subTest(peak=peak, wall=wall):
                 centered = ellipse(3, 3, temp=peak, wall=wall, outer=45)
                 field = np.roll(centered, 16, axis=1)
@@ -431,7 +477,7 @@ class TestDT(unittest.TestCase):
         initial = np.roll(ellipse(6, 6, temp=-46., wall=-72., outer=45), 16, axis=1)
         weak = ellipse(6, 6, temp=-46., wall=-72., outer=32)
         self.assertEqual(d.find_eye(initial, .5), (160, 176))
-        self.assertEqual(d.eye(weak, .5)["E"], 5.)
+        self.assertEqual(d.eye(weak, .5)["E"], 4.9)
         report = measure_fields(initial, weak)
         self.assertEqual(report["center_source"], "initial_guess")
         self.assertNotEqual(report["pattern"], "eye")
@@ -445,7 +491,7 @@ class TestDT(unittest.TestCase):
             outside = np.roll(centered, (24, 24), axis=(0, 1))
             rejected = measure_fields(np.full_like(R, 18.), outside, mw_fix=True)
         self.assertEqual((report["center_source"], report["pattern"], report["CF"]),
-                         ("mw_archer", "eye", 6.5))
+                         ("mw_archer", "eye", 6.4))
         np.testing.assert_allclose(report["center"], hsd.xy_to_latlon(8*hsd.NMI_KM, 0, *target))
         self.assertEqual(rejected["center"], target)
         self.assertNotEqual(rejected["pattern"], "eye")
@@ -480,7 +526,7 @@ class TestDT(unittest.TestCase):
         self.assertLess(result["widths_nmi"]["LG"], 20)
 
     def test_weak_cloud_filled_eye_only_at_fixed_center(self):
-        for peak, outer, number in [(-60., 34, 4.5), (-46., 42, 5.)]:
+        for peak, outer, number in [(-60., 34, 4.3), (-46., 42, 5.)]:
             filled = ellipse(15, 15, temp=peak, wall=-67, outer=outer)
             fixed = measure_fields(filled)
             self.assertEqual((fixed["center_source"], fixed["E"]), ("initial_guess", number))
@@ -506,4 +552,4 @@ class TestDT(unittest.TestCase):
                 self.assertEqual(d.find_eye(field, .5), (300, 314))
                 report = measure_fields(field, centered)
                 self.assertEqual((report["center_source"], report["pattern"], report["CF"]),
-                                 ("ir_eye", "eye", 6.5))
+                                 ("ir_eye", "eye", 6.8 if peak == -46 else 6.5))

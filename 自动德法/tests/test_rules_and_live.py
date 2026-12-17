@@ -152,6 +152,51 @@ class Bulletin(unittest.TestCase):
 
 
 class Rules(unittest.TestCase):
+    def test_tenths_and_wind_pressure_tables(self):
+        self.assertEqual(r.grade(3.1 + 1e-10), 3.1)
+        self.assertEqual(r.expand_seed([3.1, 3.5]), [3.1, 3.3, 3.5, 3.5])
+        for table, anchors, key in [
+            (r.WIND, [25, 25, 30, 35, 45, 55, 65, 77, 90, 102, 115, 127, 140, 155, 170], "wind_1min_kt"),
+            (r.JMA, [22, 29, 36, 43, 50, 57, 64, 71, 78, 85, 93, 100, 107, 115, 122], "wind_jma_10min_kt"),
+            (r.KOBA_MSLP, [1005, 1002, 998, 993, 987, 981, 973, 965, 956, 947, 937, 926, 914, 901, 888],
+             "mslp_koba_hpa"),
+        ]:
+            self.assertEqual(table, anchors)
+            values = []
+            for i in range(71):
+                ci = (10+i)/10
+                out = r.analyze([], dict(utc=at(0), pattern="eye", CF=ci))
+                self.assertEqual((out["FT"], out["CI"]), (ci, ci))
+                j, k = divmod(i, 5)
+                expected = round(((5-k)*anchors[j]+k*anchors[min(14, j+1)])/5)
+                self.assertEqual(out[key], expected)
+                self.assertIsInstance(out[key], int)
+                values.append(out[key])
+            self.assertEqual(values, sorted(values, reverse=table is r.KOBA_MSLP))
+        self.assertEqual(dt.replay_seed("jma", 53), [3.2])
+        self.assertEqual(dt.replay_seed("jtwc", 51), [3.3])
+
+    def test_tenth_archive_and_bulletin_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            inputs = dict(utc=at(0), pattern="eye", CF=3.2, track_wind_kt=48, track_source="jtwc")
+            r.record("Test", inputs, directory=directory)
+            saved = r.load_history("Test", directory=directory)[1][-1]
+            self.assertEqual((saved["CI"], saved["mslp_koba_hpa"]), (3.2, 985))
+            for key in ("wind_1min_kt", "wind_jma_10min_kt", "mslp_koba_hpa"):
+                del saved[key]
+            message = r.format_bulletin(dict(saved, storm="Test"))
+            self.assertIn("1-min 49 kt  JMA 10-min 53 kt  Koba MSLP 985 hPa", message)
+            self.assertIn("| 49 | 48 | +1 |", r._timeline("Test", [dict(saved, mslp_koba_hpa=985)]))
+
+    def test_bf_tenths(self):
+        data = dict(utc=at(0), pattern="eye", CF=5.1)
+        for i in range(11):
+            self.assertEqual(r.analyze([], dict(data, bf=i/10))["DT"], (51+i)/10)
+        for bad in (-.1, .15, 1.1):
+            with self.assertRaises(ValueError):
+                r.analyze([], dict(data, bf=bad))
+
     def test_unanchored_drop(self):
         history = rows((0, 5.), (12, 4.5))
         history[0]["structure"] = dict(raw_dt=5., mg_frac=.95, core_p10_c=-80.)
@@ -232,7 +277,7 @@ class Rules(unittest.TestCase):
         self.assertEqual((out["FT"], out["CI"]), (6.5, 6.5))
         self.assertIn("RI 突破 规则 8", out["triggers"][-1])
         weak = r.analyze(rows((0, 6), (12, 6.5), (18, 6)), dict(utc=at(24), CF=5))
-        self.assertEqual((weak["FT_cont"], weak["CI"], weak["wind_1min_kt"]), (5.25, 6, 115))
+        self.assertEqual((weak["FT_cont"], weak["CI"], weak["wind_1min_kt"]), (5.25, 6.2, 120))
 
     def sequence(self, values, rule):
         hist = []
@@ -273,7 +318,7 @@ class Rules(unittest.TestCase):
         self.assertEqual([row["FT"] for row in hist], [1, 1.5, 2, 2.5, 2.5])
         reset = r.analyze(hist, dict(utc=at(30), init=True, CF=8, allow_ri=True))
         self.assertEqual((reset["FT"], reset["CI"]), (1.5, 1.5))
-        for bad in [0, 1.2, 8.5]:
+        for bad in [0, 1.25, 8.5]:
             with self.assertRaises(ValueError):
                 r.grade(bad)
 
@@ -318,7 +363,7 @@ class FlexibleWindows(unittest.TestCase):
     def test_interpolation(self):
         for gap in (9, 15):
             hist = rows((0, 4), (gap, 5))
-            self.assertEqual(r.reference(hist, r.instant(at(24 + gap/4)), 24)["FT"], 4.5)
+            self.assertEqual(r.reference(hist, r.instant(at(24 + gap/4)), 24)["FT"], 4.3)
         self.assertIsNone(r.reference(rows((0, 3), (25, 4)), r.instant(at(36)), 24))
 
     def test_embc(self):
@@ -425,7 +470,7 @@ class Catchup(unittest.TestCase):
             out = self.run_cli(*opts, "--manual-dt", "3")
             self.assertEqual(len(out["backfilled"]), 2)
             # The 12 UTC fill recovers to 4.0, then six hours at sea allow a 0.75 drop.
-            self.assertEqual((out["DT"], out["FT_cont"], out["FT"], out["CI"]), (3, 3.25, 3, 4))
+            self.assertEqual((out["DT"], out["FT_cont"], out["FT"], out["CI"]), (3, 3.25, 3.2, 4))
             self.render.assert_called_once()
             self.assertEqual(self.path.read_text(encoding="utf-8"), self.raw)
 
@@ -582,8 +627,8 @@ class Seed(unittest.TestCase):
     def test_seed_and_followup(self):
         for values, expected in [
             ([4.5], [4.5]*4),
-            ([4, 5.5], [4, 4.5, 5.5, 5.5]),
-            ([5.5, 4], [5.5, 5, 4, 4]),
+            ([4, 5.5], [4, 4.7, 5.5, 5.5]),
+            ([5.5, 4], [5.5, 4.8, 4, 4]),
             ([4, 4.5, 5, 3.5], [4, 4.5, 5, 3.5]),
         ]:
             with self.subTest(values=values):
@@ -595,15 +640,15 @@ class Seed(unittest.TestCase):
                 follow = self.insert(6)
                 for frame in (first, follow):
                     self.assertEqual(frame["DT"], 4)
-                    self.assertEqual(frame["FT"], round(frame["FT_cont"]*2)/2)
+                    self.assertEqual(frame["FT"], round(frame["FT_cont"], 1))
                 self.path.unlink()
 
     def test_weakening(self):
         first = self.insert(0, seed=[6, 5.5])
         history = json.loads(self.path.read_bytes())
-        self.assertEqual([row["FT"] for row in history[:-1]], [6, 6, 5.5, 5.5])
-        self.assertEqual([row["CI"] for row in history[:-1]], [6]*4)
-        self.assertEqual((first["FT"], first["CI"]), (5, 5.5))
+        self.assertEqual([row["FT"] for row in history[:-1]], [6, 5.8, 5.5, 5.5])
+        self.assertEqual([row["CI"] for row in history[:-1]], [6, 6, 6, 5.8])
+        self.assertEqual((first["FT"], first["CI"]), (4.8, 5.5))
         self.assertEqual(self.insert(6)["CI"], 5.)
 
     def test_replace_and_protect(self):
@@ -636,7 +681,7 @@ class Seed(unittest.TestCase):
             ("测试", True, [4], "--seed 与 --init 互斥"),
             ("测试", False, [4]*3, count_error),
             ("测试", False, [4]*5, count_error),
-            ("测试", False, [4, 4.2], "步长 0.5"),
+            ("测试", False, [4, 4.21], "步长 0.1"),
             ("测试", False, [8.5], "1.0–8.0"),
         ]:
             with self.subTest(values=values, error=error):

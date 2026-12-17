@@ -62,6 +62,37 @@ class LandMask(unittest.TestCase):
 
 
 class LandRules(unittest.TestCase):
+    def test_koba_accumulates_from_peak_and_trough(self):
+        for rule in ("1984", "beven"):
+            history = [row(0, 5.8, CI=5.8)]
+            # Set a new high, revisit the dead band, then fall in hourly tenths.
+            for h, ft in enumerate((6., 5.8, 6., 5.9, 5.8, 5.7), 1):
+                self.assertEqual(rules._land_decay(history, ft, True), h == 6)
+                ci = rules.intensity(history, at(h), ft, rule, on_land=True)
+                self.assertEqual(ci, 5.7 if h == 6 else 6.)
+                history.append(row(h, ft, LAND, CI=ci))
+            self.assertEqual(ci, rules.intensity(history[:4], at(6), 5.7, rule, on_land=True))
+            for h, ft in enumerate((5.5, 5.7, 5.5, 5.6, 5.7, 5.8), 7):
+                self.assertEqual(rules._land_decay(history, ft, False), h < 12)
+                history.append(row(h, ft, SEA))
+                self.assertEqual(rules._land_decay(history), h < 12)
+        # A previous sea decline cannot start land decay on a flat landfall.
+        self.assertFalse(rules._land_decay([row(0, 7), row(1, 6)], 6, True))
+
+    def test_1984_confirmed_drop_clock_and_rebound(self):
+        history = [row(h, ft, CI=6.) for h, ft in enumerate((6., 5.9, 5.8, 6., 5.9, 5.8, 5.7, 4.))]
+        # The first confirmed drop was at 06Z. A 0.2 rebound is still weakening.
+        self.assertEqual(rules._water_ci(history, at(18), 4., "1984"), 6.)
+        history.append(row(18, 4.1, CI=6.))
+        self.assertEqual(rules._water_ci(history, at(19), 4.2, "1984"), 5.2)
+        history.append(row(19, 4.2, CI=6.))
+        self.assertEqual(rules._water_ci(history, at(20), 4.3, "1984"), 6.)
+        # A confirmed rebound persists through a dip, without restarting the clock.
+        for h, ft in enumerate((4.3, 4.2, 4.1), 20):
+            self.assertEqual(rules._water_ci(history, at(h), ft, "1984"), 6.)
+            history.append(row(h, ft, CI=6.))
+        self.assertEqual(rules._water_ci(history, at(23), 4., "1984"), 5.)
+
     def test_initial_guess_suspect_only_at_sea(self):
         history = [row(0, 5), row(18, 5)]
         data = dict(utc=at(24).isoformat(), CF=3., center=LAND, center_source="initial_guess",
@@ -125,7 +156,7 @@ class LandRules(unittest.TestCase):
                 land = analyze(history, hour, 1)
                 water = analyze(history, hour, 1, SEA)
                 self.assertAlmostEqual(water["FT_cont"] - land["FT_cont"], 1.5 * hour / 12)
-                self.assertEqual(land["CI"], land["FT"])
+                self.assertEqual(land["CI"], 6 if hour == .5 else land["FT"])
                 self.assertEqual(analyze(history, hour, 8)["FT_cont"],
                                  analyze(history, hour, 8, SEA)["FT_cont"])
         result = analyze(history, 6, 1, allow_ri=True)
@@ -181,7 +212,7 @@ class LandArchive(unittest.TestCase):
                 saved = json.loads(path.read_bytes())
                 self.assertEqual(len(saved), 3)
                 self.assertTrue(saved[1]["backfilled"])
-                self.assertEqual([r["FT"] for r in saved], [6, 5, 4.5] if disabled else [6, 4.5, 3])
+                self.assertEqual([r["FT"] for r in saved], [6, 5.2, 4.5] if disabled else [6, 4.5, 3])
                 expected_keys = set("utc center pattern ft_source ccc_source CF BF DT dt_clear ccc "
                                     "FT_cont FT CI ci_rule wind_1min_kt wind_jma_10min_kt "
                                     "mslp_koba_hpa triggers inputs bulletin".split())

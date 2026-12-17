@@ -81,6 +81,15 @@ class Structure(unittest.TestCase):
 
 
 class ContinuousTime(unittest.TestCase):
+    def test_offset_six_hour_frames(self):
+        history = [dict(utc=at(0), DT=2., dt_clear=True)]
+        for minutes in (360, 370, 380, 390, 400, 450, 451):
+            with self.subTest(minutes=minutes):
+                now = rules.instant(at(minutes/60))
+                # The average over the clipped line equals its value at age 3 h.
+                expected = 5 - 3 * 180 / minutes if minutes <= 450 else 5
+                self.assertAlmostEqual(rules._smooth_dt(history, now, 5.), expected)
+
     def test_kernel_integrates_intervals(self):
         def measured(hour, value):
             return dict(utc=at(hour), FT=value, DT=value, dt_clear=True)
@@ -116,7 +125,7 @@ class ContinuousTime(unittest.TestCase):
     def test_convergence_and_quantization(self):
         cases = [
             (3, 8, "shear", [3.5, 4, 4.5, 5], [3.5, 4, 4.5, 5]),
-            (3, 8, "eye", [4.5, 5.5, 6.25, 7], [4.5, 5.5, 6, 7]),
+            (3, 8, "eye", [4.5, 5.5, 6.25, 7], [4.5, 5.5, 6.2, 7]),
             (7, 1, "shear", [6.25, 5.5, 5, 4.5], [7, 6.5, 6, 5.5]),
         ]
         for initial, signal, pattern, expected, ci in cases:
@@ -126,13 +135,13 @@ class ContinuousTime(unittest.TestCase):
                     for minute in range(minutes, 1441, minutes):
                         data = frame(minute/60, signal, -60, pattern)
                         result = rules.analyze(history, data)
-                        self.assertEqual(result["FT"], round(result["FT_cont"]*2)/2)
-                        self.assertEqual(result["CI"] * 2 % 1, 0)
+                        self.assertEqual(result["FT"], round(round(result["FT_cont"], 10), 1))
+                        self.assertEqual(result["CI"] * 10 % 1, 0)
                         history.append(result)
                         if minute % 360 == 0:
                             target = expected[minute//360 - 1]
                             self.assertAlmostEqual(result["FT_cont"], target)
-                            self.assertEqual(result["FT"], round(target*2)/2)
+                            self.assertEqual(result["FT"], round(target, 1))
                             self.assertEqual(result["CI"], ci[minute//360 - 1])
 
     def test_short_pulse_at_different_densities(self):

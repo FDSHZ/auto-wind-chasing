@@ -63,10 +63,13 @@ class Cascade(unittest.TestCase):
 
     def test_borderline_microwave_then_ascat(self):
         self.args.storm = "A"
-        self.rows.append(dict(utc="2024-09-05T00:00Z", FT=3.5))
         self.calls.ascat_fix.return_value = dict(used=True, advected_center=[15, 141])
-        self.assertEqual(self.measure()["center_source"], "ascat_llcc")
-        self.assertEqual(self.order(), ["microwave_fix", "ascat_fix"])
+        for ft in (3.1, 3.2, 3.3, 3.4, 3.5):
+            with self.subTest(ft=ft):
+                self.calls.reset_mock()
+                self.rows[:] = [dict(utc="2024-09-05T00:00Z", FT=ft)]
+                self.assertEqual(self.measure()["center_source"], "ascat_llcc")
+                self.assertEqual(self.order(), ["microwave_fix", "ascat_fix"])
 
     def test_microwave_short_circuits_vis(self):
         for flags in (dict(ring_detected=True, confidence="medium"),
