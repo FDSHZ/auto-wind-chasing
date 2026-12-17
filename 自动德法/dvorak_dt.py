@@ -1141,6 +1141,8 @@ def catchup(args, parser, current):
             trend = anchor.get("trend")
         fills.append(dict(frame_inputs(frame), trend=trend,
                           ci_rule=args.ci_rule, rate=None))
+        if getattr(args, "no_land_rule", False):
+            fills[-1]["no_land_rule"] = True
         if not args.dry_run and not args.history_file:
             images[rules.stamp(frame["utc"])] = frame, field
     return fills, images
@@ -1490,6 +1492,7 @@ def main():
     parser.add_argument("--pt", type=rules.grade)
     parser.add_argument("--manual-dt", type=rules.grade)
     parser.add_argument("--ci-rule", choices=["beven", "1984"], default="beven")
+    parser.add_argument("--no-land-rule", action="store_true", help="关闭陆上衰减规则，按纯海面规则计算")
     parser.add_argument("--history-file", type=Path)
     ccc = parser.add_mutually_exclusive_group()
     ccc.add_argument("--ccc", action="store_true", help="强制进入 CCC")
@@ -1568,6 +1571,8 @@ def main():
             return
         if args.no_catchup:
             options.append("--no-catchup")
+        if args.no_land_rule:
+            options.append("--no-land-rule")
         if args.no_auto_fix:
             options.append("--no-auto-fix")
         elif args.auto_fix and not any(flag in options for flag in FIX_FLAGS):
@@ -1637,6 +1642,8 @@ def finish_frame(args, parser, report, t, directory=None, *, reset_history=False
         inputs = {k: vars(args)[k] for k in ("trend", "rate", "bf", "pt", "manual_dt",
                   "unclear_dt", "ccc", "no_ccc", "allow_ri", "init", "ci_rule")}
         inputs.update(frame_inputs(report))
+        if getattr(args, "no_land_rule", False):
+            inputs["no_land_rule"] = True
         fills, images = catchup(args, parser, report) if args.catchup else ([], {})
 
         def draw_fill(row):

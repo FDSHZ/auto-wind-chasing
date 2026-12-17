@@ -7,11 +7,14 @@ from pathlib import Path
 import re
 import tempfile
 
+import landmask
+
 WIND = [25, 25, 30, 35, 45, 55, 65, 77, 90, 102, 115, 127, 140, 155, 170]
 JMA = [22, 29, 36, 43, 50, 57, 64, 71, 78, 85, 93, 100, 107, 115, 122]
 KOBA_MSLP = [1005, 1002, 998, 993, 987, 981, 973, 965, 956, 947, 937, 926, 914, 901, 888]
 RATES = {"slow": .5, "normal": 1., "rapid": 1.5}
 HOUR = timedelta(hours=1)
+LAND_ALPHA = 1.5
 RECORDS = Path(__file__).resolve().parent / "记录"
 GEOMETRY = ("wraps", "distance_nmi", "major_nmi", "minor_nmi", "level", "depths_nmi",
             "E_level", "E", "widths_nmi", "ring", "eye_level", "eye_c", "raw_EA", "EA")
@@ -121,7 +124,44 @@ def advance(row, until):
     return bounded(row["FT"] + delta * steps / 2)
 
 
-def intensity(history, now, ft, rule):
+def _row_on_land(row):
+    center = row.get("center")
+    return bool(center and landmask.is_land(center[0], center[1]))
+
+
+def land_hours(history, now, on_land, start_time, *, land_rule=True):
+    """按右端点计时。种子不提供定位，首个实测点之前不计时。"""
+    if not land_rule or start_time >= now:
+        return 0.0
+    elapsed = timedelta()
+    end = now
+    for row in reversed(history):
+        if row.get("seeded"):
+            continue
+        start = instant(row["utc"])
+        if start >= end:
+            continue
+        if on_land:
+            elapsed += end - max(start, start_time)
+        if start <= start_time:
+            break
+        end, on_land = start, _row_on_land(row)
+    return elapsed / HOUR
+
+
+def _land_decay(history, ft=None, on_land=False):
+    # The most recent land drop or sea rebound determines the state.
+    for row in reversed(history):
+        if ft is not None:
+            if on_land and ft < row["FT"]:
+                return True
+            if not on_land and ft > row["FT"]:
+                return False
+        ft, on_land = row["FT"], _row_on_land(row)
+    return False
+
+
+def _water_ci(history, now, ft, rule):
     if rule == "beven":
         peak = max([ft] + [r["FT"] for r in history if now - 12*HOUR <= instant(r["utc"]) <= now])
         return min(peak, ft + 1)
@@ -143,6 +183,43 @@ def intensity(history, now, ft, rule):
         return last
     old = match(history, now, 24)
     return min(last, ft + (.5 if old and old["FT"] - ft == .5 else 1))
+
+
+def intensity(history, now, ft, rule, *, on_land=False, land_rule=True):
+    water_ci = _water_ci(history, now, ft, rule)
+    if land_rule and history and _land_decay(history, ft, on_land):
+        prev = history[-1]
+        prev_ci = prev.get("CI", prev["FT"])
+        return min(water_ci, bounded(max(ft, prev_ci + ft - prev["FT"])))
+    return water_ci
+
+
+def _rule8_refs(history, now, first_day):
+    """固定窗优先，其余时次从近到远。对齐只影响海面变幅，不改变实际计时。"""
+    windows = {6: .5 if first_day else 1., 12: 1.5, 18: 2., 24: 2.5}
+    nearest = {}
+    outside = []
+    for ref in reversed(history):
+        elapsed = now - instant(ref["utc"])
+        gap = elapsed / HOUR
+        if gap > 25.5:
+            break
+        hours = round(gap / 6) * 6
+        if hours in windows and abs(gap - hours) <= 1.5:
+            distance = abs(elapsed - hours * HOUR)
+            # Scan backwards, so ties go to the earlier row as in match().
+            if hours not in nearest or distance <= nearest[hours][0]:
+                nearest[hours] = distance, ref
+            continue
+        if gap <= 0:
+            continue
+        width = .5 + gap / 12
+        if first_day and gap < 12:
+            width = .5 + max(0, gap - 6) / 6
+        outside.append((ref, f"{gap:.1f}h", width, 2))
+    for hours, (_, ref) in nearest.items():
+        yield ref, f"{hours}h", windows[hours], 1
+    yield from outside
 
 
 def eye_allowed(history, now):
@@ -248,6 +325,8 @@ def auto_ccc(current, frames):
 
 def analyze(history, data):
     now = instant(data["utc"])
+    land_rule = not data.get("no_land_rule")
+    on_land = land_rule and _row_on_land(data)
     if data.get("init"):
         history = []
     triggers = []
@@ -300,7 +379,7 @@ def analyze(history, data):
         trend = trend or ("D" if first_day else "S")
     rate, met = forecast(trend)
     suspect = False
-    if (prev and dt is None and not ccc and not data.get("unclear_dt")
+    if (prev and not on_land and dt is None and not ccc and not data.get("unclear_dt")
             and data.get("center_source") == "initial_guess" and current
             and current.get("mg_frac", 0) >= .85
             and current.get("core_p10_c") is not None and current["core_p10_c"] <= -75):
@@ -391,28 +470,24 @@ def analyze(history, data):
                 data = dict(data, structure=current)
         else:
             limits = []
-            windows = {6: 1., 12: 1.5, 18: 2., 24: 2.5}
-            for hours, width in windows.items():
-                ref = match(history, now, hours)
-                if ref:
-                    if hours == 6 and first_day:
-                        width = .5
-                    limits.append((f"{hours}h ±{width}", ref["FT"]-width, ref["FT"]+width))
-            for ref in reversed(history):
-                gap = (now - instant(ref["utc"])) / HOUR
-                if gap > 24:
-                    break
-                if gap <= 0 or any(abs(gap - h) <= 1.5 for h in windows):
-                    continue
-                width = .5 + gap / 12
-                if first_day and gap < 12:
-                    width = .5 + max(0, gap - 6) / 6
-                limits.append((f"{gap:.1f}h ±{width:.2f}", ref["FT"]-width, ref["FT"]+width))
+            for ref, period, up_w, precision in _rule8_refs(history, now, first_day):
+                h_land = land_hours(history, now, on_land, instant(ref["utc"]), land_rule=land_rule)
+                dn_w = up_w + LAND_ALPHA * h_land / 12
+                if dn_w > up_w:
+                    label = f"{period} -{dn_w:.2f}/+{up_w:.{precision}f}"
+                else:
+                    label = f"{period} ±{up_w:.{precision}f}"
+                limits.append((label, ref["FT"]-dn_w, ref["FT"]+up_w))
             if age <= 24 and history[0]["FT"] == 1:
                 limits.append(("首日 T1.0 上限", 1., 2.5))
             low = max((x[1] for x in limits), default=1.)
             high = min((x[2] for x in limits), default=8.)
-            limits.append(("MET ±1.0", met-1, met+1))
+            h_land_24 = land_hours(history, now, on_land, now - 24 * HOUR, land_rule=land_rule)
+            met_lo = met - 1.0 - LAND_ALPHA * h_land_24 / 12
+            if land_rule and ft <= prev["FT"] and (on_land or _land_decay(history)):
+                met_lo = min(met_lo, prev["FT"])
+            met_label = "MET ±1.0" if met_lo == met-1 else f"MET -{met-met_lo:.2f}/+1.0"
+            limits.append((met_label, met_lo, met+1))
             ri = data.get("allow_ri")
             for label, lo, hi in limits:
                 if not lo <= ft <= hi:
@@ -422,12 +497,13 @@ def analyze(history, data):
                 high_step = math.floor(high * 2 + 1e-9) / 2
                 if low_step > high_step:
                     raise ValueError("规则 8 交集为空，请复核历史与趋势")
-                if high_step < met-1 or low_step > met+1:
-                    triggers.append("规则 8 速率约束优先于 MET ±1.0")
-                ft = max(met-1, min(ft, met+1))
+                if high_step < met_lo or low_step > met+1:
+                    triggers.append("规则 8 速率约束优先于 " + met_label)
+                # Land hours can put the MET floor between two legal half grades.
+                ft = max(math.ceil(met_lo * 2 - 1e-9) / 2, min(ft, met+1))
                 ft = max(low_step, min(ft, high_step))
     rule = data.get("ci_rule", "beven")
-    ci = intensity(history, now, ft, rule)
+    ci = intensity(history, now, ft, rule, on_land=on_land, land_rule=land_rule)
     index = int(ci*2)-2
     return dict(utc=stamp(data["utc"]), center=data.get("center"), pattern=data.get("pattern"),
                 trend_source=trend_source, ccc_source=ccc_source,
@@ -671,8 +747,10 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
                 row["backfilled"] = True
                 row["triggers"].append("自动回补帧")
         elif "CI" not in row or replay:
+            land_rule = not row.get("inputs", data).get("no_land_rule")
             row["CI"] = intensity(result[start:], instant(utc), row["FT"],
-                                  row.get("ci_rule", data.get("ci_rule", "beven")))
+                                  row.get("ci_rule", data.get("ci_rule", "beven")),
+                                  on_land=land_rule and _row_on_land(row), land_rule=land_rule)
         if utc == key:
             current = row
             if cold_start:
