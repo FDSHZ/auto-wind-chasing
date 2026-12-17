@@ -4,6 +4,7 @@ from io import StringIO
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
@@ -200,7 +201,6 @@ class Cascade(unittest.TestCase):
     def test_catchup_only_uses_sensors_at_endpoint(self):
         self.args.storm = "A"
         self.args.band = 13
-        self.args.trend = "S"
         self.args.ci_rule = "beven"
         self.args.dry_run = True
         self.args.local = None
@@ -237,6 +237,8 @@ class Cascade(unittest.TestCase):
         self.assertEqual(self.order(), [])
 
     def test_interactive_defaults(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(rules, "RECORDS", Path(folder)))
         live = dict(status="ok", storms=[dict(source="JMA", id="01", name="A",
                                               utc=self.args.utc, center=self.args.center)])
         for entry, answers in [("1", ["1", "", "l"]), ("2", [self.args.utc+" 15 140", ""]),

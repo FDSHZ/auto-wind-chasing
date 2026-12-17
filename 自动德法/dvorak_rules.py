@@ -12,7 +12,12 @@ import landmask
 WIND = [25, 25, 30, 35, 45, 55, 65, 77, 90, 102, 115, 127, 140, 155, 170]
 JMA = [22, 29, 36, 43, 50, 57, 64, 71, 78, 85, 93, 100, 107, 115, 122]
 KOBA_MSLP = [1005, 1002, 998, 993, 987, 981, 973, 965, 956, 947, 937, 926, 914, 901, 888]
-RATES = {"slow": .5, "normal": 1., "rapid": 1.5}
+WINDOW_H = 6.
+HOLD_H = 6.
+DECAY = 1 / 12
+UP = .5 / 6
+DOWN = 1 / 8
+EYE_UP = 1.5 / 6
 HOUR = timedelta(hours=1)
 LAND_ALPHA = 1.5
 RECORDS = Path(__file__).resolve().parent / "记录"
@@ -108,51 +113,31 @@ def reference(history, now, hours, triggers=None):
             return {"FT": bounded(math.floor(raw * 2 + .5) / 2)}
 
 
-def rate_for(history, trend):
-    if trend != "S" and len(history) >= 2:
-        changes = []
-        for row in history[-2:]:
-            old = reference(history, instant(row["utc"]), 24)
-            if not old:
-                return "normal"
-            changes.append((row["FT"] - old["FT"]) * (1 if trend == "D" else -1))
-        if min(changes) > 1:
-            return "rapid"
-        if all(0 < d < 1 for d in changes):
-            return "slow"
-    return "normal"
-
-
-def advance(row, until):
-    hours = (until - instant(row["utc"])) / HOUR
-    delta = {"S": 0, "D": 1, "W": -1}[row.get("trend", "D")]
-    steps = math.floor(hours * RATES[row.get("rate", "normal")] / 12 + .5)
-    return bounded(row["FT"] + delta * steps / 2)
-
-
 def _row_on_land(row):
     center = row.get("center")
     return bool(center and landmask.is_land(center[0], center[1]))
 
 
-def land_hours(history, now, on_land, start_time, *, land_rule=True):
-    """按右端点计时。种子不提供定位，首个实测点之前不计时。"""
-    if not land_rule or start_time >= now:
-        return 0.0
+def _land_path(history, now, on_land, *, land_rule, since=None):
+    """Accumulate right-endpoint land exposure once, skipping unlocated seeds."""
     elapsed = timedelta()
     end = now
     for row in reversed(history):
-        if row.get("seeded"):
-            continue
         start = instant(row["utc"])
-        if start >= end:
-            continue
-        if on_land:
-            elapsed += end - max(start, start_time)
-        if start <= start_time:
+        if land_rule and not row.get("seeded") and start < end:
+            if on_land:
+                elapsed += end - (max(start, since) if since else start)
+            end, on_land = start, _row_on_land(row)
+        yield row, start, elapsed / HOUR
+        if since and start <= since and not row.get("seeded"):
             break
-        end, on_land = start, _row_on_land(row)
-    return elapsed / HOUR
+
+
+def land_hours(history, now, on_land, start_time, *, land_rule=True):
+    if not land_rule or start_time >= now:
+        return 0.
+    path = _land_path(history, now, on_land, land_rule=True, since=start_time)
+    return max((hours for _, _, hours in path), default=0.)
 
 
 def _land_decay(history, ft=None, on_land=False):
@@ -200,34 +185,6 @@ def intensity(history, now, ft, rule, *, on_land=False, land_rule=True):
     return water_ci
 
 
-def _rule8_refs(history, now, first_day):
-    """固定窗优先，其余时次从近到远。对齐只影响海面变幅，不改变实际计时。"""
-    windows = {6: .5 if first_day else 1., 12: 1.5, 18: 2., 24: 2.5}
-    nearest = {}
-    outside = []
-    for ref in reversed(history):
-        elapsed = now - instant(ref["utc"])
-        gap = elapsed / HOUR
-        if gap > 25.5:
-            break
-        hours = round(gap / 6) * 6
-        if hours in windows and abs(gap - hours) <= 1.5:
-            distance = abs(elapsed - hours * HOUR)
-            # Scan backwards, so ties go to the earlier row as in match().
-            if hours not in nearest or distance <= nearest[hours][0]:
-                nearest[hours] = distance, ref
-            continue
-        if gap <= 0:
-            continue
-        width = .5 + gap / 12
-        if first_day and gap < 12:
-            width = .5 + max(0, gap - 6) / 6
-        outside.append((ref, f"{gap:.1f}h", width, 2))
-    for hours, (_, ref) in nearest.items():
-        yield ref, f"{hours}h", windows[hours], 1
-    yield from outside
-
-
 def eye_allowed(history, now):
     prior = [row for row in history if instant(row["utc"]) < now]
     if not any(not row.get("seeded") for row in prior):
@@ -252,63 +209,6 @@ def pattern_features(features, selected):
                 has_eye=selected["pattern"] == "eye")
 
 
-def trend_baseline(frames):
-    # Frames are ordered from oldest to newest. Never substitute constrained FT.
-    for age, features, _ in frames:
-        if age == 24:
-            return features
-    for (a, left, _), (b, right, _) in zip(frames, frames[1:]):
-        if a > 24 > b and a-b <= 24:
-            f = (a-24)/(a-b)
-            return {k: left[k]*(1-f) + right[k]*f
-                    for k in ("raw_dt", "core_p10_c", "mg_frac", "symmetry")
-                    if left.get(k) is not None and right.get(k) is not None}
-    return next((s for age, s, _ in frames if 5.5 <= age <= 25.5), None)
-
-
-def auto_trend(current, frames, *, ignore_raw=False):
-    base = trend_baseline(frames)
-    if not base:
-        return None
-    if (current.get("raw_dt") is None and current.get("mg_frac", 1) < .05
-            and current.get("dg_frac", 1) < .10
-            and ((not ignore_raw and base.get("raw_dt") is not None and base["raw_dt"] >= 2)
-                 or base.get("mg_frac", 0) >= .2)):
-        return "W"
-
-    def change(old, key):
-        if ignore_raw and key == "raw_dt":
-            return 0.
-        if current.get(key) is None or old.get(key) is None:
-            return 0.
-        return current[key] - old[key]
-
-    def clip(value):
-        return max(-1., min(1., value))
-
-    # Cap each supporting signal so a cold pulse alone cannot change trend.
-    net = change(base, "raw_dt")
-    score = (net - .35*clip(change(base, "core_p10_c")/10)
-             + .35*clip(change(base, "mg_frac")/.3)
-             + .2*clip(change(base, "symmetry")/.3))
-    # Require independent confirmation of a recent reversal.
-    for age, old, _ in reversed(frames):
-        if not 5.5 <= age <= 12.5:
-            continue
-        delta = change(old, "raw_dt")
-        eye_change = int(current.get("has_eye", current.get("pattern") == "eye")) - int(
-            old.get("has_eye", old.get("pattern") == "eye"))
-        cooling = -change(old, "core_p10_c")
-        if abs(delta) >= .75 and (delta*eye_change > 0 or
-                                  cooling*math.copysign(1, delta) >= 6):
-            # A reversal that only undoes an earlier move is a pause on
-            # the daily scale. Avoid extrapolating it for a full day.
-            if net*delta <= 0:
-                return "S"
-            return "D" if delta > 0 else "W"
-    return "D" if score >= .65 else "W" if score <= -.65 else "S"
-
-
 def auto_ccc(current, frames):
     radius = current.get("cdo_radius_nmi", 0)
     if (current.get("pattern") == "eye" or current.get("has_eye")
@@ -329,6 +229,94 @@ def auto_ccc(current, frames):
     return False
 
 
+def _continuous(row):
+    return row.get("FT_cont", row["FT"])
+
+
+def _smooth_dt(history, now, dt):
+    """Integrate the piecewise linear clear DT trace over the trailing window."""
+    age, value = 0., dt
+    total = 0.
+    for row in reversed(history):
+        if not row.get("dt_clear") or row.get("DT") is None:
+            break
+        end = (now - instant(row["utc"])) / HOUR
+        if end <= age or end - age > WINDOW_H:
+            break
+        stop = min(end, WINDOW_H)
+        left = value + (row["DT"] - value) * (stop - age) / (end - age)
+        total += (value + left) * (stop - age) / 2
+        age, value = stop, left
+        if stop == WINDOW_H:
+            break
+    return total / age if age else dt
+
+
+def _inertia(history, now, cold):
+    if not history:
+        return 1., "无基准"
+    prev = history[-1]
+    elapsed = (now - instant(prev["utc"])) / HOUR
+    if cold:
+        # Only the part of this interval still inside the hold is free of decay.
+        anchor = next((r for r in reversed(history) if r.get("dt_clear", True) or r.get("ccc")), None)
+        since = (now - instant((anchor or history[0])["utc"])) / HOUR
+        elapsed = min(elapsed, max(0., since - HOLD_H))
+    return _continuous(prev) - elapsed * DECAY, "慢衰减" if elapsed else "遮蔽保持"
+
+
+def _rule8(history, now, target, eye, on_land, land_rule, allow_ri, triggers):
+    """Intersect continuous bounds. An earlier RI exemption cannot force a reversal."""
+    first = history[0]
+    first_day = first["FT"] <= 1.5 and now - instant(first["utc"]) <= 24 * HOUR
+    previous = _continuous(history[-1])
+    low, high = 1., 8.
+    for row, start, inland in _land_path(history, now, on_land, land_rule=land_rule):
+        h = (now - start) / HOUR
+        if h > 24 and row is not history[-1]:
+            break
+        base = _continuous(row)
+        up = UP * h
+        if eye:
+            up = min(EYE_UP * h, 1 + h / 8)
+        down = min(DOWN * h, .5 + h / 12)
+        if first_day:
+            up, down = min(up, h / 12), min(down, h / 12)
+        down += LAND_ALPHA * inland / 12
+        low = max(low, min(previous, base - down))
+        high = min(high, max(previous, base + up))
+    if first_day and first["FT"] == 1:
+        high = min(high, max(previous, 2.5))
+    limited = max(low, min(target, high))
+    if abs(target - limited) > 1e-9:
+        triggers.append(("RI 突破 " if allow_ri else "触发 ") + f"规则 8 [{low:.2f}, {high:.2f}]")
+    return target if allow_ri else limited
+
+
+def _select_pattern(history, now, inputs):
+    # Backfills and edits can change both history gates after measurement.
+    if "auto_patterns" not in inputs:
+        return inputs
+    patterns = inputs["auto_patterns"]
+    if "eye" in patterns and eye_allowed(history, now):
+        choice = "eye"
+    elif "embc" in patterns and embc_allowed(history, now):
+        choice = "embc"
+    else:
+        choice = "fallback"
+    inputs = inputs.copy()
+    inputs.pop("auto_bf", None)
+    inputs.pop("cold_start_ok", None)
+    selected = patterns[choice]
+    for field in GEOMETRY:
+        inputs.pop(field, None)
+    inputs.update({k: selected[k] for k in ("pattern", "CF", "auto_bf", "cold_start_ok", *GEOMETRY)
+                   if k in selected})
+    if "structure" in inputs:
+        inputs["structure"] = pattern_features(inputs["structure"], selected)
+    return inputs
+
+
 def analyze(history, data):
     now = instant(data["utc"])
     land_rule = not data.get("no_land_rule")
@@ -337,183 +325,96 @@ def analyze(history, data):
         history = []
     triggers = []
     prev = history[-1] if history else None
-    old = reference(history, now, 24, triggers)
-    age = (now - instant(history[0]["utc"])) / HOUR if history else 0
-    first_day = not prev or (age <= 24 and history[0]["FT"] <= 1.5)
+    data = _select_pattern(history, now, data)
     current = data.get("structure")
     frames = []
     if current:
-        for row in history:
+        for row in reversed(history):
+            age = (now - instant(row["utc"])) / HOUR
+            if age > 18:
+                break
             features = row.get("inputs", {}).get("structure") or row.get("structure")
             if features and not row.get("seeded"):
-                frames.append(((now-instant(row["utc"]))/HOUR, features, row))
-    pattern_triggers = []
+                frames.append((age, features, row))
+        frames.reverse()
     ccc = bool(data.get("ccc"))
     ccc_source = "manual" if ccc or data.get("no_ccc") else None
     if ccc_source is None and current and auto_ccc(current, frames):
         ccc = True
         ccc_source = "auto"
-        pattern_triggers.append("自动识别 CCC")
+        triggers.append("自动识别 CCC")
     cf = data.get("CF")
     dt = data.get("manual_dt")
     if data.get("pattern") == "embc" and dt is None and not ccc:
-        if not embc_allowed(history, now, pattern_triggers):
+        if not embc_allowed(history, now, triggers):
             cf = None
-            pattern_triggers.append("EMBC 未启用：12h 前 FT 未达 3.5")
+            triggers.append("EMBC 未启用：12h 前 FT 未达 3.5")
         if current:
             # Keep the measured CF for replay, but compare only the effective CF.
             current = pattern_features(current, dict(data, CF=cf))
             data = dict(data, structure=current)
 
-    def forecast(trend):
-        rate = data.get("rate") or rate_for(history, trend)
-        if not prev:
-            met = 1.
-        elif old:
-            met = bounded(old["FT"] + {"D": 1, "W": -1, "S": 0}[trend] * RATES[rate])
-        elif age < 24:
-            met = advance(dict(history[0], trend=trend, rate=rate), now)
-        else:
-            met = prev["FT"]
-        return rate, met
-
-    trend = data.get("trend")
-    trend_source = "manual"
-    if trend is None:
-        trend = auto_trend(current, frames)
-        trend_source = "auto" if trend else "default"
-        trend = trend or ("D" if first_day else "S")
-    rate, met = forecast(trend)
-    suspect = False
-    if (prev and not on_land and dt is None and not ccc and not data.get("unclear_dt")
-            and data.get("center_source") == "initial_guess" and current
-            and current.get("mg_frac", 0) >= .85
-            and current.get("core_p10_c") is not None and current["core_p10_c"] <= -75):
-        # A spurious W can lower MET enough to hide the drop. Test the
-        # structure-only forecast before accepting that weakening signal.
-        candidate = trend
-        if trend_source == "auto" and trend == "W":
-            candidate = auto_trend(current, frames, ignore_raw=True)
-        candidate_rate, baseline = forecast(candidate)
-        mature = baseline >= 4 or any(ref and ref["FT"] >= 4 for ref in
-                                      (old, reference(history, now, 18), reference(history, now, 12)))
-        if mature and (cf is None or baseline - cf >= 1):
-            suspect = True
-            trend, rate, met = candidate, candidate_rate, baseline
-
-    bf = data.get("bf") or 0.
-    if bf not in (0., .5, 1.):
+    pattern = data.get("pattern")
+    manual = dt is not None
+    bf = data.get("bf")
+    if bf not in (None, 0., .5, 1.):
         raise ValueError("BF 仅支持 0.5 或 1.0")
-    if data.get("pattern") in ("curved_band", "shear"):
+    if pattern in ("eye", "embc") and not ccc and not manual and cf is not None and cf >= 4:
+        if bf is None:
+            bf = data.get("auto_bf", 0.)
+            if bf:
+                triggers.append(f"自动外带 BF +{bf:.1f}")
+    else:
         if bf:
-            pattern_triggers.append("曲带型和风切型不计外带 BF，已忽略人工 BF")
+            triggers.append("不符合外带条件，已忽略人工 BF")
         bf = 0.
-    elif (data.get("bf") is None and data.get("pattern") in ("eye", "embc")
-          and not ccc and dt is None and cf is not None and 4 <= cf < met
-          and data.get("auto_bf", 0) > 0):
-        bf = min(data["auto_bf"], met-cf)
-        pattern_triggers.append(f"自动外带 BF +{bf:.1f}")
-    elif bf and (ccc or cf is None or cf < 4 or cf >= met):
-        pattern_triggers.append("BF 未计入，须非 CCC 且 4.0 ≤ CF < MET")
-        bf = 0.
-    elif bf and cf + bf > met:
-        bf = min(bf, met - cf)
-        pattern_triggers.append("BF 截断至 CF + BF = MET")
-    if dt is None and cf is not None:
-        dt = bounded(cf + bf)
-    pt = data.get("pt")
-    if pt is not None:
-        pt = grade(pt)
-    if dt is not None:
+    if ccc:
+        dt = None
+    elif manual:
         dt = grade(dt)
-    clear = dt is not None and not data.get("unclear_dt") and not ccc and not suspect
-    # Rule 8 can leave FT far above a rebounding DT. Compare after BF:
-    # even rapid W gives MET >= old FT - 1.5 >= DT, so BF still fits.
-    if (clear and old and data.get("trend") is None
-            and data.get("manual_dt") is None and cf is not None):
-        lag = old["FT"] - dt
-        if lag >= 1.5 and trend != "W":
-            trend, trend_source = "W", "auto"
-            rate, met = forecast(trend)
-        elif 1. <= lag < 1.5 and trend == "D":
-            trend, trend_source = "S", "auto"
-            rate, met = forecast(trend)
-    if trend_source == "auto":
-        triggers.append("自动趋势 " + trend)
-    if prev and not old and age >= 24:
-        triggers.append("缺少 24h 记录，MET 暂取前次 FT")
+    elif cf is not None:
+        dt = grade(bounded(cf + bf))
+
+    core = (current or {}).get("core_p10_c")
+    cold = core is not None and core <= -75 and current.get("mg_frac", 0) >= .85
+    suspect = (prev is not None and not on_land and not manual and not ccc
+               and not data.get("unclear_dt") and data.get("center_source") == "initial_guess"
+               and cold and prev["FT"] >= 4 and (cf is None or prev["FT"] - cf >= 1))
     if suspect:
         triggers.append("无物理定心且深对流维持，DT 存疑回退")
-    triggers.extend(pattern_triggers)
-
+    clear = dt is not None and not data.get("unclear_dt") and not suspect
     if ccc:
-        dt = pt = None
         base = next((row for row in reversed(history) if not row.get("ccc")), None)
-        if base and base["FT"] <= 3.0:
-            ft = advance(base, min(now, instant(base["utc"]) + 12 * HOUR))
-            triggers.append("CCC 沿前期趋势至 12h 后持平")
-        else:
-            ft = base["FT"] if base else 1.
-            triggers.append("CCC 保持")
+        target = _continuous(base) if base else 1.
+        source = "CCC 保持"
+    elif not clear:
+        target, source = _inertia(history, now, cold)
+    elif manual or pattern == "eye":
+        target, source = dt, "人工 DT" if manual else "眼型直通"
     else:
-        if clear:
-            ft, source = dt, "DT"
-        elif pt is not None and pt != met:
-            ft, source = pt, "PT"
-        else:
-            ft, source = met, "MET"
-        triggers.append("初选 " + source)
-        if not prev and can_cold_start(data):
-            met = ft = dt
+        target, source = _smooth_dt(history, now, dt), "短窗 DT"
+    triggers.append(source)
+    target = bounded(target)
+    if not ccc:
+        if prev:
+            target = _rule8(history, now, target, clear and pattern == "eye", on_land,
+                            land_rule, data.get("allow_ri"), triggers)
+        elif can_cold_start(data):
             triggers.append("BDO 冷启动")
-        elif not prev:
-            ft = min(ft, 1.5)
-            triggers.append("首评 FT ≤ 1.5")
-            if current and current.get("raw_dt") is not None and current["raw_dt"] > ft:
-                # Keep measured CF/DT for display, but align trend baseline with the capped FT.
-                current = dict(current, raw_dt=ft)
-                data = dict(data, structure=current)
         else:
-            limits = []
-            for ref, period, up_w, precision in _rule8_refs(history, now, first_day):
-                h_land = land_hours(history, now, on_land, instant(ref["utc"]), land_rule=land_rule)
-                dn_w = up_w + LAND_ALPHA * h_land / 12
-                if dn_w > up_w:
-                    label = f"{period} -{dn_w:.2f}/+{up_w:.{precision}f}"
-                else:
-                    label = f"{period} ±{up_w:.{precision}f}"
-                limits.append((label, ref["FT"]-dn_w, ref["FT"]+up_w))
-            if age <= 24 and history[0]["FT"] == 1:
-                limits.append(("首日 T1.0 上限", 1., 2.5))
-            low = max((x[1] for x in limits), default=1.)
-            high = min((x[2] for x in limits), default=8.)
-            h_land_24 = land_hours(history, now, on_land, now - 24 * HOUR, land_rule=land_rule)
-            met_lo = met - 1.0 - LAND_ALPHA * h_land_24 / 12
-            if land_rule and ft <= prev["FT"] and (on_land or _land_decay(history)):
-                met_lo = min(met_lo, prev["FT"])
-            met_label = "MET ±1.0" if met_lo == met-1 else f"MET -{met-met_lo:.2f}/+1.0"
-            limits.append((met_label, met_lo, met+1))
-            ri = data.get("allow_ri")
-            for label, lo, hi in limits:
-                if not lo <= ft <= hi:
-                    triggers.append(("RI 突破 " if ri else "触发 ") + label)
-            if not ri:
-                low_step = math.ceil(low * 2 - 1e-9) / 2
-                high_step = math.floor(high * 2 + 1e-9) / 2
-                if low_step > high_step:
-                    raise ValueError("规则 8 交集为空，请复核历史与趋势")
-                if high_step < met_lo or low_step > met+1:
-                    triggers.append("规则 8 速率约束优先于 " + met_label)
-                # Land hours can put the MET floor between two legal half grades.
-                ft = max(math.ceil(met_lo * 2 - 1e-9) / 2, min(ft, met+1))
-                ft = max(low_step, min(ft, high_step))
+            target = min(target, 1.5)
+            triggers.append("首评 FT ≤ 1.5")
+    # Suppress floating-point drift at exact quarter-grade ties.
+    quarter = round(target * 4) / 4
+    if abs(target - quarter) < 1e-10:
+        target = quarter
+    ft = bounded(round(target * 2) / 2)
     rule = data.get("ci_rule", "beven")
     ci = intensity(history, now, ft, rule, on_land=on_land, land_rule=land_rule)
     index = int(ci*2)-2
     return dict(utc=stamp(data["utc"]), center=data.get("center"), pattern=data.get("pattern"),
-                trend_source=trend_source, ccc_source=ccc_source,
-                CF=cf, BF=bf, DT=dt, dt_clear=clear, ccc=ccc, trend=trend, rate=rate,
-                MET=met, PT=pt, FT=ft, CI=ci, ci_rule=rule, wind_1min_kt=WIND[index],
+                ccc_source=ccc_source, CF=cf, BF=bf, DT=dt, dt_clear=clear, ccc=ccc,
+                ft_source=source, FT_cont=target, FT=ft, CI=ci, ci_rule=rule, wind_1min_kt=WIND[index],
                 wind_jma_10min_kt=JMA[index], mslp_koba_hpa=KOBA_MSLP[index],
                 triggers=triggers, inputs=data)
 
@@ -537,8 +438,8 @@ def _change(report, history):
         if day:
             base, hours = day, 24
     delta = report["FT"]-base["FT"]
-    trend = "D" if delta > 0 else "W" if delta < 0 else "S"
-    return f"{trend}{delta:+.1f}/{hours:g}HRS"
+    direction = "D" if delta > 0 else "W" if delta < 0 else "S"
+    return f"{direction}{delta:+.1f}/{hours:g}HRS"
 
 
 def format_bulletin(report, history=None):
@@ -562,7 +463,7 @@ def format_bulletin(report, history=None):
         index = int(ci*2)-2
         header += f"T{r['FT']:.1f}/{ci:.1f}/{_change(r, history or [])}"
         triggers = "、".join(r.get("triggers", [])) or "无"
-        rules = (f"MET {number(r.get('MET'))}  {r.get('trend', '-')}/{r.get('rate', '-')}  "
+        rules = (f"{r.get('ft_source', '历史')}  FT_cont {r.get('FT_cont', r['FT']):.2f}  "
                  f"CI {r.get('ci_rule', '-')}  triggers {triggers}")
         intensity = (f"CI {ci:.1f}  1-min {r.get('wind_1min_kt', WIND[index])} kt  "
                      f"JMA 10-min {r.get('wind_jma_10min_kt', JMA[index])} kt  "
@@ -723,28 +624,7 @@ def record(storm, data, *, seed=None, dry_run=False, history_file=None, director
             start = len(result)
         replay = instant(utc) >= instant(earliest)
         if replay and not row.get("seeded") and "inputs" in row:
-            inputs = row["inputs"]
-            # Backfills and edits can change both history gates after measurement.
-            if "auto_patterns" in inputs:
-                patterns = inputs["auto_patterns"]
-                history = result[start:]
-                if "eye" in patterns and eye_allowed(history, instant(utc)):
-                    choice = "eye"
-                elif "embc" in patterns and embc_allowed(history, instant(utc)):
-                    choice = "embc"
-                else:
-                    choice = "fallback"
-                inputs = inputs.copy()
-                inputs.pop("auto_bf", None)
-                inputs.pop("cold_start_ok", None)
-                selected = patterns[choice]
-                for field in GEOMETRY:
-                    inputs.pop(field, None)
-                inputs.update({k: selected[k] for k in ("pattern", "CF", "auto_bf", "cold_start_ok", *GEOMETRY)
-                               if k in selected})
-                if "structure" in inputs:
-                    inputs["structure"] = pattern_features(inputs["structure"], selected)
-            row = analyze(result[start:], inputs)
+            row = analyze(result[start:], row["inputs"])
             if row["inputs"].get("backfilled"):
                 row["backfilled"] = True
                 row["triggers"].append("自动回补帧")

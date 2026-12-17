@@ -5,6 +5,7 @@ from contextlib import ExitStack, redirect_stdout
 from tempfile import TemporaryDirectory
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
+from itertools import groupby
 from urllib.error import HTTPError
 import sys
 import json
@@ -1156,11 +1157,7 @@ def catchup(args, parser, current):
             continue
         if getattr(args, "official", False):
             align_slot(frame, slot)
-        trend = args.trend
-        if trend is None and not anchor.get("inputs", {}).get("structure"):
-            trend = anchor.get("trend")
-        fills.append(dict(frame_inputs(frame), trend=trend,
-                          ci_rule=args.ci_rule, rate=None))
+        fills.append(dict(frame_inputs(frame), ci_rule=args.ci_rule))
         if getattr(args, "no_land_rule", False):
             fills[-1]["no_land_rule"] = True
         if not args.dry_run and not args.history_file:
@@ -1178,11 +1175,16 @@ def tropical_point(point, source):
         status == "DB" and (point.get("wind_kt") or 0) >= 20)
 
 
-def _dense_replay_points(eligible, step):
-    interval = timedelta(hours=step)
-    tick = timedelta(minutes=10)
-    if interval < tick or interval % tick:
+def _dense_interval(step):
+    ticks = round(step * 6)
+    if ticks < 1 or abs(step - ticks / 6) >= 1e-3:
         raise ValueError("--step 小于 6 小时时须为 10 分钟的正整数倍")
+    return timedelta(minutes=10 * ticks)
+
+
+def _dense_replay_points(eligible, step):
+    interval = _dense_interval(step)
+    tick = timedelta(minutes=10)
     first = eligible[0][0]
     origin = first.replace(hour=0, minute=0, second=0, microsecond=0)
     if timedelta(days=1) % interval:
@@ -1193,7 +1195,8 @@ def _dense_replay_points(eligible, step):
         # Start each segment at the next grid slot, keeping the same phase across gaps.
         slot = t0 + (origin - t0) % interval
         if slot == t0:
-            selected.append(p0)
+            if hsd.on_disk(p0["lat"], p0["lon"]):
+                selected.append(p0)
             slot += interval
         if i + 1 == len(eligible):
             break
@@ -1201,10 +1204,16 @@ def _dense_replay_points(eligible, step):
         if t1 - t0 > 24 * rules.HOUR:
             continue
         while slot < t1:
-            lat, lon = interpolate_center([p0["lat"], p0["lon"]], [p1["lat"], p1["lon"]],
-                                          (slot - t0) / (t1 - t0))
+            fraction = (slot - t0) / (t1 - t0)
+            lat, lon = interpolate_center([p0["lat"], p0["lon"]], [p1["lat"], p1["lon"]], fraction)
             if hsd.on_disk(lat, lon):
-                selected.append(hsd.track_point(slot, lat, lon, wind=None))
+                point = hsd.track_point(slot, lat, lon, wind=None)
+                a, b = p0.get("wind_kt"), p1.get("wind_kt")
+                if a and b:
+                    point["seed_wind_kt"] = a + (b - a) * fraction
+                elif a or b:
+                    point["seed_wind_kt"] = a or b
+                selected.append(point)
             slot += interval
     return selected
 
@@ -1216,6 +1225,18 @@ def replay_points(track, step=6., start=None, end=None):
         raise ValueError("--start 不能晚于 --end")
     operational = rules.instant("2015-07-07T00:00Z")
     points = track["points"]
+    if step < 6:
+        # Keep the original grid phase and both bracketing fixes, even off disk.
+        selected = []
+        for valid, segment in groupby(points, lambda p: tropical_point(p, track["source"])):
+            if not valid:
+                continue
+            anchors = [(rules.instant(p["utc"]), p) for p in segment]
+            anchors = [(time, p) for time, p in anchors if time >= operational]
+            if anchors:
+                selected.extend(_dense_replay_points(anchors, step))
+        return [p for p in selected if (not lower or rules.instant(p["utc"]) >= lower)
+                and (not upper or rules.instant(p["utc"]) <= upper)]
     if upper is None:
         last = next((p for p in reversed(points) if tropical_point(p, track["source"])), None)
         if last is None:
@@ -1236,8 +1257,6 @@ def replay_points(track, step=6., start=None, end=None):
         eligible.append((time, point))
     if not eligible:
         return []
-    if step < 6:
-        return _dense_replay_points(eligible, step)
     # Anchor the grid at UTC midnight, retaining the original fixes (no interpolation).
     origin = eligible[0][0].replace(hour=0, minute=0, second=0, microsecond=0)
     interval = step * 3600
@@ -1284,7 +1303,7 @@ def replay(args, parser, track):
     _, rows = rules.load_history(args.storm, args.history_file, reset=args.init)
     completed = [rules.instant(row["utc"]) for row in rows if not row.get("seeded")]
     dense = args.step < 6
-    margin = (.5 * args.step if dense else 1.5) * rules.HOUR
+    margin = _dense_interval(args.step) / 2 if dense else 1.5 * rules.HOUR
     with ExitStack() as stack:
         directory = None
         # Keep the old archive intact until the first successful measurement.
@@ -1312,10 +1331,11 @@ def replay(args, parser, track):
             if directory or frame.init:
                 frame.history_file = history
             wind = point.get("wind_kt")
+            seed_wind = wind if wind is not None else point.get("seed_wind_kt")
             auto_seed = (not rows and not summary["processed_frames"] and not frame.init
-                         and frame.seed is None and wind is not None and wind >= 35)
+                         and frame.seed is None and seed_wind is not None and seed_wind >= 35)
             if auto_seed:
-                frame.seed = replay_seed(track["source"], wind)
+                frame.seed = replay_seed(track["source"], seed_wind)
             try:
                 report, field = measure_replay(frame, parser, target)
             except (OSError, HTTPException, EOFError, struct.error, ValueError) as exc:
@@ -1492,7 +1512,7 @@ def interactive_args(entry, tracks=None):
     if entry == "1":
         args.extend(active_options(fix, storm))
     elif storm:
-        prompt = "可选规则参数（如 --trend D --rate rapid）："
+        prompt = "可选规则参数（如 --manual-dt 4.5）："
         if not (rules.RECORDS / f"{storm}.json").exists():
             prompt = "首次建档规则参数（初生扰动直接回车，清晰成眼台风自动冷启动，其余半途起报输 --seed，也可指定 --seed 4.5 5.0）："
         elif entry == "2":
@@ -1503,8 +1523,8 @@ def interactive_args(entry, tracks=None):
                 rows = []
             anchor = center_fix.last_fix(rows, now)
             if anchor and now - rules.instant(anchor["utc"]) > 7.5 * rules.HOUR:
-                prompt = "检测到距上次定位已超 6h，可选规则参数（加 --catchup 自动补齐中间整点，如 --catchup --trend D）："
-        args.extend(shlex.split(input(prompt[:-1] + "，趋势和 CCC 自动判断，可用 --trend、--ccc 或 --no-ccc 覆写，默认自动定心，可加 --no-auto-fix 或指定 --ascat-fix、--mw-fix、--vis-fix：")))
+                prompt = "检测到距上次定位已超 6h，可选规则参数（加 --catchup 自动补齐中间整点）："
+        args.extend(shlex.split(input(prompt[:-1] + "，CCC 自动判断，可用 --ccc 或 --no-ccc 覆写，默认自动定心，可加 --no-auto-fix 或指定 --ascat-fix、--mw-fix、--vis-fix：")))
     if (entry != "1" or "--live" in args) and not any(flag in args for flag in FIX_FLAGS):
         args.append("--auto-fix")
     return args
@@ -1539,11 +1559,8 @@ def main():
     parser.add_argument("--mw-hours", type=float, default=6., help="微波过境前后搜索小时数")
     parser.add_argument("--seed", nargs="*", type=float, metavar="FT",
                         help="半途起报，留空按人工 DT 或当帧 BDO CF 冷启动，也可提供 1、2 或 4 个历史 FT 值")
-    parser.add_argument("--trend", choices=["D", "S", "W"])
-    parser.add_argument("--rate", choices=rules.RATES)
     parser.add_argument("--bf", type=float, choices=[.5, 1.])
     parser.add_argument("--no-bf", action="store_true", help="关闭自动外带测量")
-    parser.add_argument("--pt", type=rules.grade)
     parser.add_argument("--manual-dt", type=rules.grade)
     parser.add_argument("--ci-rule", choices=["beven", "1984"], default="beven")
     parser.add_argument("--no-land-rule", action="store_true", help="关闭陆上衰减规则，按纯海面规则计算")
@@ -1693,7 +1710,7 @@ def main():
 def finish_frame(args, parser, report, t, directory=None, *, reset_history=False):
     panel = report.pop("_panel", None)
     if args.storm:
-        inputs = {k: vars(args)[k] for k in ("trend", "rate", "bf", "pt", "manual_dt",
+        inputs = {k: vars(args)[k] for k in ("bf", "manual_dt",
                   "unclear_dt", "ccc", "no_ccc", "allow_ri", "init", "ci_rule")}
         inputs.update(frame_inputs(report))
         if getattr(args, "no_land_rule", False):

@@ -144,7 +144,7 @@ class Microwave(unittest.TestCase):
             self.assertEqual(info["motion"], "capped")
             self.assertAlmostEqual(report["center"][1], 141 + np.degrees(130/hsd.EARTH_KM))
             self.assertEqual(info["dt_hours"], 2.)
-            inputs = dict(dt.frame_inputs(report), trend="D")
+            inputs = dt.frame_inputs(report)
             rules.record("test", inputs, directory=Path(folder))
             _, saved = rules.load_history("test", directory=Path(folder))
             self.assertEqual(saved[-1]["inputs"]["mw_fix"], info)
@@ -250,7 +250,7 @@ class Microwave(unittest.TestCase):
         anchor = dict(utc="2026-01-02T00:00Z", center=[0, 139])
         self.args.storm = "test"
         self.args.band, self.args.cache = 13, None
-        self.args.trend, self.args.ci_rule, self.args.dry_run = "D", "beven", True
+        self.args.ci_rule, self.args.dry_run = "beven", True
         with (patch.object(rules, "load_history", return_value=(None, [anchor])),
               patch.object(hsd, "required_segments", return_value=[5]),
               patch.object(hsd, "download", return_value=(rules.instant("2026-01-02T06:00Z"), ["B13"]))):

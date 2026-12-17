@@ -69,6 +69,7 @@ class CachedBenchmark(unittest.TestCase):
         cls.addClassCleanup(cls.frames.clear)
 
     def setUp(self):
+        self.enterContext(patch.object(rules, "load_history", side_effect=AssertionError("archive read")))
         self._read_hsd = hsd.read_hsd
         self._vis_fix = center_fix.vis_fix
         for target in ("socket.socket.connect", "urllib.request.urlopen", "hsd_inputs.fetch",
@@ -83,7 +84,7 @@ class CachedBenchmark(unittest.TestCase):
         tracking = history is not None
         args = argparse.Namespace(utc=now.isoformat(), center=center, local=paths, cache=CACHE,
                                   pattern=pattern, no_auto_eye=False, search=45, output=None,
-                                  storm="T2421" if tracking else None, seed=seed, no_panel=True,
+                                  storm="OfflineFixture" if tracking else None, seed=seed, no_panel=True,
                                   ascat_fix=tracking, ascat_hours=5., vis_fix=vis_fix)
         with patch.object(center_fix, "fix_history", return_value=history):
             return dt.measure(args, argparse.ArgumentParser())[0]
@@ -128,16 +129,14 @@ class CachedBenchmark(unittest.TestCase):
         self.enterContext(patch.object(ascat, "download", lambda key, token:
                                        ascat.unpack((CACHE / "ascat" / (key+".zip")).read_bytes())))
         seed = [2.5, 3.]
-        history = rules.seed_history(START, rules.expand_seed(seed))
+        # Test the sensors in isolation. Never load an archive or fit rules to imagery.
+        sources, patterns = [], []
         for index, center in enumerate(KONG_REY):
             now = START + 12*index*rules.HOUR
+            history = rules.seed_history(now, rules.expand_seed(seed))
             report = self.measure(now, center, history, seed if not index else None)
-            history.append(rules.analyze(history, dt.frame_inputs(report)))
-        rows = history[-6:]
-        self.assertEqual([row["inputs"]["center_source"] for row in rows[:2]], ["ascat_llcc"]*2)
-        drop = rows[3]
-        self.assertEqual(drop["inputs"]["center_source"], "initial_guess")
-        self.assertFalse(drop["dt_clear"])
-        self.assertIn("初选 MET", drop["triggers"])
-        self.assertEqual((drop["trend"], drop["MET"], drop["FT"]), ("S", 5., 5.))
-        self.assertEqual([(r["pattern"], r["FT"]) for r in rows[-2:]], [("eye", 5.5), ("eye", 6.)])
+            sources.append(report["center_source"])
+            patterns.append(report["pattern"])
+        self.assertEqual(sources[:2], ["ascat_llcc"]*2)
+        self.assertEqual(sources[3], "initial_guess")
+        self.assertEqual(patterns[-2:], ["eye", "eye"])

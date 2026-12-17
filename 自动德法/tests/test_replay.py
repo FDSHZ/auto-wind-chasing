@@ -193,11 +193,11 @@ class Selection(unittest.TestCase):
                     self.assertIsNone(p["wind_kt"])
                     self.assertNotIn("track_wind_kt", p)
 
-    def test_dense_grid_clips_before_interpolation(self):
+    def test_dense_grid_clips_after_interpolation(self):
         data = track(point(0, status="LO"), point(1), point(7), point(13), point(19, status="EX"))
         self.assertEqual([p["utc"] for p in dt.replay_points(data, 3)],
                          [point(h)["utc"] for h in (3, 6, 9, 12)])
-        for start, end, hours in [(2, 14, (9, 12)), (0, 12, (0, 3, 6)), (2, 12, ())]:
+        for start, end, hours in [(2, 14, (3, 6, 9, 12)), (0, 12, (3, 6, 9, 12)), (2, 5, (3,))]:
             result = dt.replay_points(data, 3, point(start)["utc"], point(end)["utc"])
             self.assertEqual([p["utc"] for p in result], [point(h)["utc"] for h in hours])
         self.assertEqual(dt.replay_points(track(point(.5), point(1.5), point(3)), 1.5),
@@ -214,6 +214,22 @@ class Selection(unittest.TestCase):
         for step in (.01, .25):
             with self.assertRaisesRegex(ValueError, "10 分钟"):
                 dt.replay_points(data, step)
+
+    def test_decimal_tick_and_off_disk_anchor(self):
+        data = track(point(0), point(6))
+        for step, count in ((1/6, 37), (.1667, 37), (.3333, 19)):
+            result = dt.replay_points(data, step)
+            self.assertEqual(len(result), count)
+            self.assertEqual(result[-1], point(6))
+        data = track(point(0), dict(point(6), lon=150))
+        with patch.object(hsd, "on_disk", side_effect=lambda lat, lon: lon < 148):
+            result = dt.replay_points(data, 3, point(1)["utc"], point(5)["utc"])
+        self.assertEqual([p["utc"] for p in result], [point(3)["utc"]])
+
+    def test_dense_does_not_bridge_extratropical_segment(self):
+        data = track(point(0), point(6, status="EX"), point(12), point(18))
+        result = dt.replay_points(data, 3)
+        self.assertEqual([p["utc"] for p in result], [point(h)["utc"] for h in (0, 12, 15, 18)])
 
     def test_dense_short_arc_across_dateline(self):
         data = track(dict(point(0), lon=179), dict(point(6), lon=-179))
@@ -350,6 +366,18 @@ class Replay(unittest.TestCase):
             self.assertNotIn("track_source", row["inputs"])
         text = (self.folder / "ReplayTest_报文.md").read_text(encoding="utf-8")
         self.assertIn("对照汇总（3 帧，1m kt）", text)
+
+    def test_dense_seed_never_enters_comparison(self):
+        data = track(point(0, 45), point(6, 65))
+        result = self.execute(data, "--replay", "2630", "--step", "0.1667",
+                              "--start", point(3)["utc"], "--end", point(3.5)["utc"])
+        self.assertEqual(result["processed_frames"], 4)
+        rows = rules.load_history("ReplayTest")[1]
+        self.assertEqual([r["FT"] for r in rows if r.get("seeded")], [3.5]*4)
+        self.assertEqual([c.args[0].seed for c in self.measure.call_args_list], [[3.5], None, None, None])
+        for row in rows[4:]:
+            self.assertTrue({"track_wind_kt", "seed_wind_kt", "track_source"}.isdisjoint(row["inputs"]))
+        self.assertNotIn("对照汇总", (self.folder / "ReplayTest_报文.md").read_text(encoding="utf-8"))
 
     def test_dense_resume_skips_only_within_half_step(self):
         self.execute(track(point(0), point(1.5), point(3)), "--replay", "2630", "--step", "1.5")

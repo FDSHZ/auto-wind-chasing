@@ -117,7 +117,7 @@ class Archive(unittest.TestCase):
 
     def guesses(self, storm, official=True, start=-18):
         args = Namespace(storm=storm, official=official, band=13, cache=None, history_file=None,
-                         trend=None, ci_rule=None, dry_run=True)
+                         ci_rule=None, dry_run=True)
         rows = [dict(utc=at(start), center=[10, 130])]
         def frame(options, parser):
             return dict(utc=options.utc, center=options.center, pattern="curved", CF=3.), None
@@ -154,7 +154,7 @@ class Archive(unittest.TestCase):
             fetch.assert_not_called()
 
     def test_official_fallback_and_catchup(self):
-        self.save(dict(utc=at(-12), center=[14, 140], FT=3., CI=3., trend="S"))
+        self.save(dict(utc=at(-12), center=[14, 140], FT=3., CI=3.))
         calls = []
 
         def measure(args, parser):

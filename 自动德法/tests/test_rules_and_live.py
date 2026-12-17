@@ -158,12 +158,9 @@ class Rules(unittest.TestCase):
         data = dict(utc=at(24), pattern="shear", CF=3.5, center_source="initial_guess",
                     structure=dict(raw_dt=3.5, mg_frac=.85, core_p10_c=-75.))
         result = r.analyze(history, data)
-        self.assertEqual((result["trend"], result["dt_clear"], result["MET"], result["FT"]),
-                         ("S", False, 5., 5.))
-        self.assertIn("初选 MET", result["triggers"])
+        self.assertEqual((result["dt_clear"], result["FT"]), (False, 4.))
         self.assertEqual(result["inputs"]["structure"]["raw_dt"], 3.5)
         self.assertFalse(result["ccc"])
-        self.assertIn("初选 PT", r.analyze(history, dict(data, pt=4.5))["triggers"])
         missing = r.analyze(history, dict(data, CF=None, structure=dict(data["structure"], raw_dt=None)))
         self.assertIn("无物理定心且深对流维持，DT 存疑回退", missing["triggers"])
         for overrides in (dict(manual_dt=4.), dict(unclear_dt=True), dict(ccc=True)):
@@ -172,17 +169,17 @@ class Rules(unittest.TestCase):
         for source in ("ascat_llcc", "mw_archer", "vis_cloud_motion", "ir_eye"):
             with self.subTest(source=source):
                 row = r.analyze(history, dict(data, center_source=source))
-                self.assertEqual((row["trend"], row["dt_clear"], row["FT"]), ("W", True, 3.5))
+                self.assertEqual((row["dt_clear"], row["FT"]), (True, 3.5))
         for change in (dict(mg_frac=.849), dict(core_p10_c=-74.9), dict(core_p10_c=None)):
             with self.subTest(change=change):
                 row = r.analyze(history, dict(data, structure=dict(data["structure"], **change)))
-                self.assertEqual((row["trend"], row["dt_clear"], row["FT"]), ("W", True, 3.5))
+                self.assertEqual((row["dt_clear"], row["FT"]), (True, 3.5))
 
     def test_unanchored_maturity_and_drop_thresholds(self):
-        data = dict(utc=at(24), center_source="initial_guess", trend="S",
+        data = dict(utc=at(24), center_source="initial_guess",
                     structure=dict(mg_frac=.9, core_p10_c=-80.))
         for old, recent, cf, clear in [(3.5, 3.5, 2.5, True), (3.5, 4., 2.5, False),
-                                       (4., 3.5, 3., False), (4., 4., 3.5, True)]:
+                                       (4., 3.5, 3., True), (4., 4., 3.5, True)]:
             with self.subTest(old=old, recent=recent, cf=cf):
                 row = r.analyze(rows((0, old), (12, recent)), dict(data, CF=cf))
                 self.assertEqual(row["dt_clear"], clear)
@@ -194,36 +191,27 @@ class Rules(unittest.TestCase):
         self.assertTrue(r.eye_allowed(rows((0, 2), (18, 1.5)), now))
         self.assertTrue(r.eye_allowed(rows((12, 2.5), (18, 2)), now))
 
-    def test_rate_over_met(self):
-        for first, recent, trend, expected in [(3, 5, "W", 4), (5, 3, "D", 4)]:
-            out = r.analyze(rows((0, first), (18, recent)),
-                            dict(utc=at(24), trend=trend, manual_dt=7))
-            self.assertEqual(out["FT"], expected)
-            self.assertIn("规则 8 速率约束优先于 MET ±1.0", out["triggers"])
-
     def test_rebound_below_plateau(self):
         self.assertEqual(self.sequence([6, 5, 4.5, 5, 4], "1984"), [6, 6, 6, 6, 5])
 
     def test_bf(self):
-        for met, expected in [(5.5, 5.5), (5, 5)]:
-            out = r.analyze(rows((0, met)), dict(utc=at(24), CF=5., bf=.5, trend="S"))
-            self.assertEqual(out["DT"], expected)
-            self.assertEqual(out["BF"], expected-5)
-        self.assertEqual(r.analyze(rows((0, 4)), dict(utc=at(24), CF=3.5, bf=1))["BF"], 0)
-
-    def test_bf_cap(self):
-        out = r.analyze(rows((0, 4.5)), dict(utc=at(24), CF=4., bf=1.))
-        self.assertEqual((out["BF"], out["DT"], out["MET"]), (.5, 4.5, 4.5))
-        self.assertIn("BF 截断至 CF + BF = MET", out["triggers"])
+        for pattern in ("eye", "embc"):
+            hist = rows((0, 4), (12, 4))
+            data = dict(utc=at(24), pattern=pattern, CF=5., auto_bf=1.)
+            for flags, expected in [(dict(), (1., 6.)), (dict(bf=.5), (.5, 5.5)),
+                                    (dict(CF=7.5), (1., 8.)), (dict(CF=3.5), (0., 3.5)),
+                                    (dict(manual_dt=4.), (0., 4.)), (dict(ccc=True), (0., None))]:
+                out = r.analyze(hist, dict(data, **flags))
+                self.assertEqual((out["BF"], out["DT"]), expected)
 
     def test_embc_history(self):
         data = dict(utc=at(24), pattern="embc", CF=4., bf=.5)
-        for hist, pt, ft in [(rows((0, 4.5)), None, 4.5), (rows((0, 4.5), (12, 3)), 4., 4.)]:
-            out = r.analyze(hist, dict(data, pt=pt))
+        for hist, ft in [(rows((0, 4.5)), 2.5), (rows((0, 4.5), (12, 3)), 2.)]:
+            out = r.analyze(hist, data)
             self.assertEqual((out["CF"], out["BF"], out["DT"], out["dt_clear"], out["FT"]),
                              (None, 0, None, False, ft))
             self.assertIn("EMBC 未启用：12h 前 FT 未达 3.5", out["triggers"])
-            self.assertEqual(plot.storm_kind(out), "PT / MET")
+            self.assertEqual(plot.storm_kind(out), "无有效 DT")
         valid = r.analyze(rows((0, 4.5), (12, 3.5)), data)
         self.assertEqual((valid["CF"], valid["DT"], plot.storm_kind(valid)), (4., 4.5, "嵌入中心型"))
         manual = r.analyze([], dict(data, manual_dt=3.))
@@ -236,22 +224,15 @@ class Rules(unittest.TestCase):
         self.assertEqual(plot.display_time(out["utc"]), "2026-01-01 00:00   UTC")
         self.assertEqual(plot.display_time("LOCAL"), "LOCAL")
 
-    def test_intersection(self):
+    def test_window_and_exemption(self):
         hist = rows((0, 5), (18, 4.5))
         out = r.analyze(hist, dict(utc=at(24), manual_dt=6.5))
-        self.assertEqual((out["MET"], out["FT"]), (5, 5.5))
-        for hours, limit in [(6, 1), (12, 1.5), (18, 2)]:
-            hist = rows((0, 5), (24-hours+1.5, 5-limit))
-            self.assertEqual(r.analyze(hist, dict(utc=at(24), CF=6))["FT"], 5)
-
-    def test_xavier(self):
-        out = r.analyze(rows((0, 3.5)), dict(utc=at(24), trend="D", rate="rapid",
-                                            manual_dt=6.5, allow_ri=True))
-        self.assertEqual((out["MET"], out["FT"], out["CI"]), (5, 6.5, 6.5))
-        for label in ["MET", "24h"]:
-            self.assertIn("RI 突破 " + label, " ".join(out["triggers"]))
-        weak = r.analyze(rows((0, 6), (12, 6.5), (18, 6)), dict(utc=at(24), trend="W", CF=5))
-        self.assertEqual((weak["FT"], weak["CI"], weak["wind_1min_kt"]), (5, 6, 115))
+        self.assertEqual(out["FT"], 5)
+        out = r.analyze(hist, dict(utc=at(24), manual_dt=6.5, allow_ri=True))
+        self.assertEqual((out["FT"], out["CI"]), (6.5, 6.5))
+        self.assertIn("RI 突破 规则 8", out["triggers"][-1])
+        weak = r.analyze(rows((0, 6), (12, 6.5), (18, 6)), dict(utc=at(24), CF=5))
+        self.assertEqual((weak["FT_cont"], weak["CI"], weak["wind_1min_kt"]), (5.25, 6, 115))
 
     def sequence(self, values, rule):
         hist = []
@@ -276,14 +257,11 @@ class Rules(unittest.TestCase):
         self.assertEqual(self.sequence([6, 5.5, 5.5, 5.5, 5.5], "1984")[-1], 6)
 
     def test_ccc(self):
-        for initial, rate, expected in [(3.5, "normal", [3.5]*4), (2, "normal", [2.5]*4),
-                                        (3., "rapid", [3.5, 4., 4., 4.])]:
+        for initial in (2., 3., 3.5, 5.):
             hist = rows((0, initial))
-            hist[0].update(trend="D", rate=rate)
             for t in (6, 12, 18, 24):
                 hist.append(r.analyze(hist, dict(utc=at(t), ccc=True, manual_dt=7)))
-                self.assertEqual("CCC 沿前期趋势至 12h 后持平" in hist[-1]["triggers"], initial <= 3)
-            self.assertEqual([item["FT"] for item in hist[1:]], expected)
+            self.assertEqual([item["FT"] for item in hist[1:]], [initial]*4)
             self.assertIsNone(hist[-1]["DT"])
             self.assertEqual(plot.storm_kind(hist[-1]), "CCC")
         self.assertEqual(r.analyze([dict(utc=at(0), FT=2, ccc=True)], dict(utc=at(6), ccc=True))["FT"], 1.)
@@ -294,17 +272,10 @@ class Rules(unittest.TestCase):
             hist.append(r.analyze(hist, dict(utc=at(t), CF=8 if t else 1)))
         self.assertEqual([row["FT"] for row in hist], [1, 1.5, 2, 2.5, 2.5])
         reset = r.analyze(hist, dict(utc=at(30), init=True, CF=8, allow_ri=True))
-        self.assertEqual((reset["MET"], reset["FT"], reset["CI"]), (1, 1.5, 1.5))
+        self.assertEqual((reset["FT"], reset["CI"]), (1.5, 1.5))
         for bad in [0, 1.2, 8.5]:
             with self.assertRaises(ValueError):
                 r.grade(bad)
-
-    def test_rate_and_pt(self):
-        for change, rate in [(1.5, "rapid"), (-.5, "slow"), (1., "normal")]:
-            hist = rows((0, 4), (6, 4), (24, 4+change), (30, 4+change))
-            out = r.analyze(hist, dict(utc=at(36), trend="W" if change < 0 else "D",
-                                       manual_dt=2, unclear_dt=True, pt=4+change+.5))
-            self.assertEqual((out["rate"], out["FT"]), (rate, 4+change+.5))
 
     def test_replay(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -332,27 +303,22 @@ class Rules(unittest.TestCase):
             hist = rows((0, 5.5), (6, 5), (12, 4.5), (18, 3.5), (30, 7))
             raw = json.dumps(hist)
             file.write_text(raw, encoding="utf-8")
-            out = r.record("demo", dict(utc=at(24), manual_dt=4, ci_rule="1984",
-                                        trend="W", pt=5), history_file=file)
+            out = r.record("demo", dict(utc=at(24), manual_dt=4, ci_rule="1984"), history_file=file)
             self.assertEqual((out["FT"], out["CI"]), (4, 5.5))
             self.assertEqual(file.read_text(encoding="utf-8"), raw)
 
-    def test_missing_dt_and_empty_intersection(self):
+    def test_missing_dt_and_unclear(self):
         hist = rows((0, 4), (18, 4))
-        self.assertEqual(r.analyze(hist, dict(utc=at(24), pt=4.5))["FT"], 4.5)
-        self.assertEqual(r.analyze(hist, dict(utc=at(24), CF=5, unclear_dt=True))["FT"], 4)
-        with self.assertRaisesRegex(ValueError, "交集为空"):
-            r.analyze(rows((0, 2), (18, 7)), dict(utc=at(24), manual_dt=5))
+        for extra in (dict(), dict(CF=5, unclear_dt=True)):
+            result = r.analyze(hist, dict(utc=at(24), **extra))
+            self.assertEqual((result["dt_clear"], result["FT"]), (False, 3.5))
 
 
 class FlexibleWindows(unittest.TestCase):
-    def test_interpolation_and_rate(self):
+    def test_interpolation(self):
         for gap in (9, 15):
             hist = rows((0, 4), (gap, 5))
-            out = r.analyze(hist, dict(utc=at(24 + gap/4), trend="S"))
-            self.assertEqual(out["MET"], 4.5)
-            self.assertIn("24h 基准内插", out["triggers"])
-        self.assertEqual(r.rate_for(rows((0, 3), (15, 3), (27, 4.5), (33, 5)), "D"), "rapid")
+            self.assertEqual(r.reference(hist, r.instant(at(24 + gap/4)), 24)["FT"], 4.5)
         self.assertIsNone(r.reference(rows((0, 3), (25, 4)), r.instant(at(36)), 24))
 
     def test_embc(self):
@@ -367,16 +333,12 @@ class FlexibleWindows(unittest.TestCase):
         self.assertIn("EMBC 参考最近前序记录", out["triggers"])
 
     def test_continuous_limits(self):
-        for gap, width, change in [(9, 1.25, 1), (15, 1.75, 1.5), (3, .75, .5)]:
-            for sign in (1, -1):
-                hist = rows((0, 4 + sign), (24-gap, 4))
-                out = r.analyze(hist, dict(utc=at(24), manual_dt=4+3*sign))
-                self.assertEqual(out["FT"], 4 + sign*change)
-                self.assertIn(f"触发 {gap:.1f}h ±{width:.2f}", out["triggers"])
-        first = r.analyze(rows((0, 1.5)), dict(utc=at(9), manual_dt=5))
-        self.assertIn("触发 9.0h ±1.00", first["triggers"])
-        with self.assertRaisesRegex(ValueError, "交集为空"):
-            r.analyze(rows((0, 4), (20, 3.5), (21, 5)), dict(utc=at(24)))
+        for gap in (1/6, 3, 4.5, 9, 15):
+            hist = rows((0, 4))
+            up = r.analyze(hist, dict(utc=at(gap), manual_dt=8))
+            down = r.analyze(hist, dict(utc=at(gap), manual_dt=1))
+            self.assertAlmostEqual(up["FT_cont"], 4 + gap/12)
+            self.assertAlmostEqual(down["FT_cont"], 4 - min(gap/8, .5 + gap/12))
 
 
 class Catchup(unittest.TestCase):
@@ -385,7 +347,7 @@ class Catchup(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         directory = Path(folder.name)
         self.path = directory / "测试.json"
-        self.raw = json.dumps([dict(utc=at(0), FT=4, center=[12, 120], trend="S")])
+        self.raw = json.dumps([dict(utc=at(0), FT=4, center=[12, 120])])
         self.path.write_text(self.raw, encoding="utf-8")
         self.mock(r, "RECORDS", directory)
         self.download = self.mock(h, "download")
@@ -410,7 +372,7 @@ class Catchup(unittest.TestCase):
             dt.main()
             return json.loads(out.getvalue())
 
-    def test_numeric_seed_fallback_and_next_trend(self):
+    def test_numeric_seed_fallback_and_followup(self):
         self.mock(dt, "curved_band").return_value = dict(pattern="curved_band", CF=3.)
         first = self.run_cli("--seed", "2.5", "3.0", "--no-bf", hour=0)
         pool = first["inputs"]["auto_patterns"]
@@ -419,16 +381,16 @@ class Catchup(unittest.TestCase):
         self.assertEqual((first["pattern"], first["CF"]), ("curved_band", 3.))
         self.assertEqual(first["structure"]["raw_dt"], 3.)
         second = self.run_cli("--no-bf", hour=6)
-        self.assertIn("自动趋势 S", second["triggers"])
+        self.assertEqual(second["DT"], 3.)
 
-    def test_rejected_explicit_embc_and_next_trend(self):
+    def test_rejected_explicit_embc_and_followup(self):
         self.mock(dt, "curved_band").return_value = dict(pattern="curved_band", CF=3.)
         first = self.run_cli("--pattern", "embc", "--seed", "2.5", "3.0", "--no-bf", hour=0)
         self.assertIsNone(first["CF"])
         self.assertEqual(first["inputs"]["CF"], 4.5)
         self.assertIsNone(first["inputs"]["structure"]["raw_dt"])
         second = self.run_cli("--no-bf", hour=6)
-        self.assertIn("自动趋势 S", second["triggers"])
+        self.assertEqual(second["DT"], 3.)
         replay = r.analyze(rows((-12, 4)), first["inputs"])
         self.assertEqual(replay["inputs"]["structure"]["raw_dt"], 4.5)
 
@@ -442,8 +404,8 @@ class Catchup(unittest.TestCase):
         self.assertEqual(len(list(dt.missing_slots([], BASE, r.instant(at(48))))), 7)
 
     def test_backfills_and_isolation(self):
-        out = self.run_cli("--manual-dt", "6", "--pt", "5", "--bf", "1",
-                           "--rate", "rapid", "--ci-rule", "1984", "--allow-ri")
+        out = self.run_cli("--manual-dt", "6", "--bf", "1",
+                           "--ci-rule", "1984", "--allow-ri")
         self.assertEqual(out["backfilled"], [r.stamp(at(t)) for t in (6, 12)])
         self.assertEqual(out["DT"], 6)
         self.assertEqual(self.render.call_count, 3)
@@ -452,9 +414,9 @@ class Catchup(unittest.TestCase):
         for row in history[1:3]:
             self.assertIs(row["backfilled"], True)
             self.assertIn("自动回补帧", row["triggers"])
-            self.assertEqual((row["trend"], row["ci_rule"], row["rate"]), ("S", "1984", "normal"))
+            self.assertEqual(row["ci_rule"], "1984")
             self.assertFalse(set(row["inputs"]).intersection(
-                ("manual_dt", "pt", "bf", "allow_ri", "ccc", "unclear_dt", "seed")))
+                ("manual_dt", "bf", "allow_ri", "ccc", "unclear_dt", "seed")))
         self.assertEqual(self.run_cli()["backfilled"], [])
 
     def test_readonly(self):
@@ -462,8 +424,8 @@ class Catchup(unittest.TestCase):
             self.render.reset_mock()
             out = self.run_cli(*opts, "--manual-dt", "3")
             self.assertEqual(len(out["backfilled"]), 2)
-            # The 12 UTC fill at FT 4.5 limits the current drop to 3.5.
-            self.assertEqual((out["DT"], out["FT"], out["CI"]), (3, 3.5, 4.5))
+            # The 12 UTC fill recovers to 4.0, then six hours at sea allow a 0.75 drop.
+            self.assertEqual((out["DT"], out["FT_cont"], out["FT"], out["CI"]), (3, 3.25, 3, 4))
             self.render.assert_called_once()
             self.assertEqual(self.path.read_text(encoding="utf-8"), self.raw)
 
@@ -541,20 +503,20 @@ class Seed(unittest.TestCase):
         self.assertEqual([r.instant(row["utc"]) for row in saved], [BASE, BASE+6*r.HOUR])
 
     def insert(self, hour, **options):
-        data = dict(utc=at(hour), CF=4., pattern="embc", trend="S")
+        data = dict(utc=at(hour), CF=4., pattern="embc")
         return r.record("测试", data, directory=self.directory, **options)
 
     def test_eye_cold_start_and_followup(self):
         data = dict(utc=at(0), pattern="eye", CF=5.)
         first = r.record("测试", data, directory=self.directory)
-        self.assertEqual((first["MET"], first["FT"], first["CI"]), (5, 5, 5))
+        self.assertEqual((first["FT_cont"], first["FT"], first["CI"]), (5, 5, 5))
         self.assertIn("BDO 冷启动", first["triggers"])
         history = json.loads(self.path.read_bytes())
         self.assertEqual([(row["utc"], row["FT"]) for row in history if row.get("seeded")],
                          [(r.stamp(at(t)), 5) for t in (-24, -18, -12, -6)])
         self.assertEqual(history[-1], first)
         follow = self.insert(6)
-        self.assertEqual((follow["MET"], follow["DT"], follow["FT"]), (5, 4, 4))
+        self.assertEqual((follow["DT"], follow["FT"]), (4, 4.5))
         self.assertNotIn("BDO 冷启动", follow["triggers"])
         with self.assertRaisesRegex(ValueError, "已有其他时次的真实记录"):
             self.insert(6, seed=[])
@@ -563,10 +525,10 @@ class Seed(unittest.TestCase):
         data = dict(utc=at(0), pattern="eye", CF=5.)
         r.record("测试", data, directory=self.directory)
         rerun = r.record("测试", dict(data, manual_dt=6), directory=self.directory)
-        self.assertEqual(rerun["MET"], 6)
+        self.assertEqual(rerun["FT"], 6)
         self.assertEqual([row["FT"] for row in json.loads(self.path.read_bytes())], [6]*5)
         reset = r.record("测试", dict(data, init=True), directory=self.directory)
-        self.assertEqual((reset["MET"], reset["FT"], reset["CI"]), (1, 1.5, 1.5))
+        self.assertEqual((reset["FT"], reset["CI"]), (1.5, 1.5))
         self.assertNotIn("BDO 冷启动", reset["triggers"])
         self.assertEqual(json.loads(self.path.read_bytes()), [reset])
 
@@ -575,7 +537,7 @@ class Seed(unittest.TestCase):
         self.assertTrue(r.can_cold_start(data))
         self.assertTrue(r.can_cold_start(dict(data, CF=None, manual_dt=5.)))
         first = r.analyze([], data)
-        self.assertEqual((first["MET"], first["FT"], first["DT"]), (5, 5, 5))
+        self.assertEqual((first["FT_cont"], first["FT"], first["DT"]), (5, 5, 5))
         self.assertIn("BDO 冷启动", first["triggers"])
         self.assertEqual(r.analyze([], dict(data, init=True))["FT"], 1.5)
         for flags in (dict(ccc=True), dict(unclear_dt=True), dict(CF=None),
@@ -589,20 +551,20 @@ class Seed(unittest.TestCase):
     def test_embc_empty_seed(self):
         self.assertLessEqual(self.insert(0)["FT"], 1.5)
         first = self.insert(0, seed=[])
-        self.assertEqual((first["MET"], first["FT"], first["CI"]), (4, 4, 4))
+        self.assertEqual((first["FT_cont"], first["FT"], first["CI"]), (4, 4, 4))
         self.assertIn("BDO 冷启动", first["triggers"])
         history = json.loads(self.path.read_bytes())
         self.assertEqual([row["FT"] for row in history if row.get("seeded")], [4]*4)
 
     def test_empty_seed_cli(self):
-        argv = ["dvorak_dt.py", "--storm", "X", "--seed", "--trend", "D", "--center", "12", "120"]
+        argv = ["dvorak_dt.py", "--storm", "X", "--seed", "--center", "12", "120"]
         report = dict(utc=at(0), center=[12, 120], pattern="embc", CF=4., png="test.png")
         with (patch.object(sys, "argv", argv), patch.object(r, "RECORDS", self.directory),
               patch.object(dt, "measure", return_value=(report, None)), patch.object(plot, "render"),
               patch.object(sys, "stdout", StringIO()) as stdout):
             dt.main()
         out = json.loads(stdout.getvalue())
-        self.assertEqual((out["storm"], out["trend"], out["MET"], out["FT"]), ("X", "D", 5, 4))
+        self.assertEqual((out["storm"], out["FT"]), ("X", 4))
         self.assertIn("BDO 冷启动", out["triggers"])
 
     def test_empty_seed_requires_clear_value(self):
@@ -615,7 +577,7 @@ class Seed(unittest.TestCase):
         self.assertFalse(self.path.exists())
         for values, expected in [(dict(manual_dt=5), 5), (dict(CF=4, manual_dt=6), 6), (dict(CF=9), 8)]:
             out = r.record("测试", dict(data, **values), seed=[], directory=self.directory)
-            self.assertEqual((out["MET"], out["FT"]), (expected, expected))
+            self.assertEqual((out["FT_cont"], out["FT"]), (expected, expected))
 
     def test_seed_and_followup(self):
         for values, expected in [
@@ -631,9 +593,9 @@ class Seed(unittest.TestCase):
                                  [r.stamp(at(t)) for t in range(-24, 1, 6)])
                 self.assertEqual([row["FT"] for row in history if row.get("seeded")], expected)
                 follow = self.insert(6)
-                for frame, met in zip((first, follow), expected[:2]):
-                    self.assertEqual((frame["MET"], frame["DT"]), (met, 4))
-                    self.assertNotIn("缺少 24h 记录，MET 暂取前次 FT", frame["triggers"])
+                for frame in (first, follow):
+                    self.assertEqual(frame["DT"], 4)
+                    self.assertEqual(frame["FT"], round(frame["FT_cont"]*2)/2)
                 self.path.unlink()
 
     def test_weakening(self):
@@ -642,7 +604,7 @@ class Seed(unittest.TestCase):
         self.assertEqual([row["FT"] for row in history[:-1]], [6, 6, 5.5, 5.5])
         self.assertEqual([row["CI"] for row in history[:-1]], [6]*4)
         self.assertEqual((first["FT"], first["CI"]), (5, 5.5))
-        self.assertEqual(self.insert(6)["CI"], 5.5)
+        self.assertEqual(self.insert(6)["CI"], 5.)
 
     def test_replace_and_protect(self):
         self.insert(0, seed=[6])
@@ -657,12 +619,12 @@ class Seed(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_readonly(self):
-        self.assertEqual(self.insert(0, seed=[4], dry_run=True)["MET"], 4)
+        self.assertEqual(self.insert(0, seed=[4], dry_run=True)["CI"], 4)
         self.assertFalse(self.path.exists())
         self.insert(0, seed=[4])
         before = self.path.read_bytes()
         for options in (dict(dry_run=True), dict(history_file=self.path)):
-            self.assertEqual(self.insert(0, seed=[5], **options)["MET"], 5)
+            self.assertEqual(self.insert(0, seed=[5], **options)["CI"], 5)
             self.assertEqual(self.path.read_bytes(), before)
 
     def test_invalid_seed(self):

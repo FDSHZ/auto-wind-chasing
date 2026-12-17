@@ -40,7 +40,7 @@ class Rulers(unittest.TestCase):
                 text, bounds = labels.pop()
                 kind = "眼型" if ea is None else f"眼型 (E 5.5 / EA {ea:+.1f})"
                 self.assertEqual(" ".join(text.split()), kind + f" DT {report['DT']:.1f} "
-                                 f"MET {report['MET']:.1f} FT {report['FT']:.1f} CI {report['CI']:.1f}")
+                                 f"连续 FT {report['FT_cont']:.2f} FT {report['FT']:.1f} CI {report['CI']:.1f}")
                 self.assertLessEqual(bounds[2], 1245)
 
     def assert_ruler_draws(self, result):
@@ -189,11 +189,11 @@ class Panels(unittest.TestCase):
         base = Path(dt.__file__).resolve().parent
         with patch.object(plot, "render"):
             argv = ["dt", "--local", "fixture", "--utc", UTC, "--center", "15", "130",
-                    "--storm", "T2421", "--pattern", "shear", "--dry-run"]
+                    "--storm", "Fixture", "--pattern", "shear", "--dry-run"]
             with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as out:
                 dt.main()
             self.assertEqual(json.loads(out.getvalue())["png"],
-                             str(base / "出图/T2421/T2421_20260602_0000_B13_BD.png"))
+                             str(base / "出图/Fixture/Fixture_20260602_0000_B13_BD.png"))
             argv = ["dt", "--local", "fixture", "--utc", UTC, "--center", "15", "130",
                     "--pattern", "shear"]
             with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as out:

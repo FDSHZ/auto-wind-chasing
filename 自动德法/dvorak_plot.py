@@ -51,7 +51,7 @@ def storm_kind(report):
         return "嵌入中心型"
     if report["CF"] is not None and report["pattern"] in ("curved_band", "shear"):
         return "曲带型" if report["pattern"] == "curved_band" else "风切型"
-    return "PT / MET"
+    return "无有效 DT"
 
 
 def cross(draw, x, y, guess=False):
@@ -341,12 +341,11 @@ def render(path, t, center, step, report):
             e, ea = (r.get(k, r["inputs"].get(k)) for k in ("E", "EA"))
             if e is not None and ea is not None:
                 kind += f" (E {e:.1f} / EA {ea:+.1f})"
-        line1 = (f"{kind}      DT {dt}      MET {r['MET']:.1f}      "
+        line1 = (f"{kind}      DT {dt}      连续 FT {r.get('FT_cont', r['FT']):.2f}      "
                  f"FT {r['FT']:.1f}      CI {r['CI']:.1f}")
-        trend = ("自动 " if r.get("trend_source") == "auto" else "") + r["trend"]
         line2 = (f"1min  {r['wind_1min_kt']} kt        JMA 10min  {r['wind_jma_10min_kt']} kt"
                  f"        Koba {r['mslp_koba_hpa']} hPa"
-                 f"        趋势 {trend}  /  {r['rate']}        CI  /  {r['ci_rule']}")
+                 f"        {r.get('ft_source', '历史')}        CI  /  {r['ci_rule']}")
     elif r["pattern"] == "eye":
         line1 = (f"眼型    {r['E_level']} 最窄 {r['widths_nmi'][r['E_level']]:.1f} nmi"
                  f"     E# {r['E']:.1f}     EA {r['EA']:+.1f}     CF {r['CF']:.1f}    {bf}")

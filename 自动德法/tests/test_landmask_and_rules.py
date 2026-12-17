@@ -26,7 +26,7 @@ def row(hour, ft, center=SEA, **options):
 
 
 def analyze(history, hour, ft, center=LAND, **options):
-    data = dict(utc=at(hour).isoformat(), center=center, manual_dt=ft, trend="S")
+    data = dict(utc=at(hour).isoformat(), center=center, manual_dt=ft)
     return rules.analyze(history, dict(data, **options))
 
 
@@ -65,17 +65,17 @@ class LandRules(unittest.TestCase):
     def test_initial_guess_suspect_only_at_sea(self):
         history = [row(0, 5), row(18, 5)]
         data = dict(utc=at(24).isoformat(), CF=3., center=LAND, center_source="initial_guess",
-                    structure=dict(mg_frac=.9, core_p10_c=-80), trend="S")
+                    structure=dict(mg_frac=.9, core_p10_c=-80))
         land = rules.analyze(history, data)
         self.assertTrue(land["dt_clear"])
-        self.assertIn("初选 DT", land["triggers"])
+        self.assertEqual(land["ft_source"], "短窗 DT")
         suspect = "无物理定心且深对流维持，DT 存疑回退"
         self.assertNotIn(suspect, land["triggers"])
         for inputs in (dict(data, center=SEA), dict(data, no_land_rule=True)):
             result = rules.analyze(history, inputs)
             self.assertFalse(result["dt_clear"])
             self.assertIn(suspect, result["triggers"])
-            self.assertIn("初选 MET", result["triggers"])
+            self.assertEqual(result["ft_source"], "遮蔽保持")
 
     def test_koba_landfall_and_existing_ci_gap(self):
         for rule in ("beven", "1984"):
@@ -117,51 +117,38 @@ class LandRules(unittest.TestCase):
         self.assertEqual(rules.land_hours(history[:1], at(0), True, at(-6)), 0)
         self.assertEqual(rules.land_hours(history, at(15), False, at(13)), 0)
 
-    def test_asymmetric_limits_and_alignment(self):
+    def test_asymmetric_limits_and_ri(self):
         self.assertEqual(rules.LAND_ALPHA, 1.5)
         history = [row(0, 6)]
-        for hour, minimum, label in ((6, 4.5, "6h -1.75/+1.0"), (9, 4., "9.0h -2.38/+1.25"),
-                                     (12, 3.5, "12h -3.00/+1.5"), (18, 3., "18h -4.25/+2.0")):
+        for hour in (.5, 4.5, 6, 9, 12, 18):
             with self.subTest(hour=hour):
-                result = analyze(history, hour, 1)
-                self.assertEqual((result["FT"], result["CI"]), (minimum, minimum))
-                self.assertIn("触发 " + label, result["triggers"])
-                self.assertEqual(analyze(history, hour, 8)["FT"], analyze(history, hour, 8, SEA)["FT"])
-        # Use the actual 4.5 h, even though the 6 h window was selected.
-        result = analyze([row(0, 5), row(1.5, 6)], 6, 1, allow_ri=True)
-        self.assertIn("RI 突破 6h -1.56/+1.0", result["triggers"])
-        self.assertEqual(len([s for s in result["triggers"] if "6h " in s]), 1)
-        self.assertEqual(analyze(history, 6, 8, trend="D")["FT"], 7)
-        self.assertEqual(analyze(history, 9, 8, trend="D")["FT"], 7)
-
-    def test_tied_windows_and_met_24h_cutoff(self):
-        # The older of two equally close fixes wins. The other is not a free-gap limit.
-        history = [row(0, 6), row(3, 4)]
-        result = analyze(history, 7.5, 8, SEA, allow_ri=True)
-        self.assertEqual(result["triggers"], ["初选 DT", "RI 突破 6h ±1.0", "RI 突破 MET ±1.0"])
-        self.assertEqual(analyze(history, 7.5, 8, SEA)["FT"], 7)
-        # A 25.5 h reference still matches the 24 h window, but MET counts only 24 h.
-        result = analyze([row(0, 8)], 25.5, 1)
-        self.assertIn("触发 24h -5.69/+2.5", result["triggers"])
-        self.assertIn("触发 MET -4.00/+1.0", result["triggers"])
-        self.assertEqual(result["FT"], 4)
+                land = analyze(history, hour, 1)
+                water = analyze(history, hour, 1, SEA)
+                self.assertAlmostEqual(water["FT_cont"] - land["FT_cont"], 1.5 * hour / 12)
+                self.assertEqual(land["CI"], land["FT"])
+                self.assertEqual(analyze(history, hour, 8)["FT_cont"],
+                                 analyze(history, hour, 8, SEA)["FT_cont"])
+        result = analyze(history, 6, 1, allow_ri=True)
+        self.assertEqual(result["FT"], 1.)
+        self.assertIn("RI 突破 规则 8", result["triggers"][-1])
 
     def test_sea_exit_keeps_elapsed_land_hours(self):
-        history = [row(0, 7)]
-        for h in (6, 12, 18, 24, 30):
-            history.append(analyze(history, h, 1, LAND if h <= 12 else SEA, trend="W", rate="rapid"))
-        self.assertEqual([r["FT"] for r in history], [7, 5.5, 4, 3.5, 3, 2.5])
-        for i, label in enumerate(("12h -3.00/+1.5", "18h -3.50/+2.0", "24h -4.00/+2.5"), 2):
-            self.assertIn("触发 " + label, history[i]["triggers"])
-        self.assertIn("触发 6h ±1.0", history[3]["triggers"])
+        for minutes in (10, 60, 180, 360):
+            history = [row(0, 7)]
+            checkpoints = []
+            for minute in range(minutes, 1441, minutes):
+                center = LAND if minute <= 720 else SEA
+                history.append(analyze(history, minute/60, 1, center))
+                if minute % 360 == 0:
+                    checkpoints.append(history[-1]["FT_cont"])
+            for actual, expected in zip(checkpoints, [5.5, 4, 3.5, 3]):
+                self.assertAlmostEqual(actual, expected)
 
-    def test_met_peak_cannot_force_rebound(self):
+    def test_no_forced_rebound_after_exemption(self):
         history = [row(0, 7), row(6, 5.5, LAND), row(12, 4, LAND), row(18, 3.5)]
         for center in (SEA, LAND):
-            steady = analyze(history, 24, 3.5, center, trend="D")
-            self.assertEqual((steady["MET"], steady["FT"]), (8, 3.5))
-        self.assertEqual(analyze(history, 24, 4, SEA, trend="D")["FT"], 4.5)
-        self.assertEqual(analyze([row(0, 7), row(18, 5)], 24, 5, trend="D")["FT"], 5)
+            self.assertEqual(analyze(history, 24, 3.5, center)["FT"], 3.5)
+        self.assertEqual(analyze(history, 24, 4, SEA)["FT"], 4)
 
     def test_disabled_rule_matches_water_without_mask(self):
         history = [row(0, 6), row(6, 5.5, LAND), row(9, 5)]
@@ -170,8 +157,7 @@ class LandRules(unittest.TestCase):
             disabled = analyze(history, 15, 1, no_land_rule=True)
         baseline = analyze(water, 15, 1, SEA)
         self.assertEqual(disabled, dict(baseline, center=LAND, inputs=disabled["inputs"]))
-        self.assertIn("触发 6h ±1.0", disabled["triggers"])
-        self.assertIn("触发 9.0h ±1.25", disabled["triggers"])
+        self.assertEqual(disabled["FT_cont"], 5.5 - 9/8)
 
 
 class LandArchive(unittest.TestCase):
@@ -184,7 +170,7 @@ class LandArchive(unittest.TestCase):
                 path = Path(folder) / "X.json"
                 path.write_text(json.dumps([row(0, 6, CI=6)]), encoding="utf-8")
                 argv = ["dt", "--storm", "X", "--catchup", "--utc", at(12).isoformat(),
-                        "--trend", "S", "--center", "16", "121"]
+                        "--center", "16", "121"]
                 if disabled:
                     argv.append("--no-land-rule")
                 with (patch.object(sys, "argv", argv), patch.object(sys, "stdout", StringIO()),
@@ -195,9 +181,9 @@ class LandArchive(unittest.TestCase):
                 saved = json.loads(path.read_bytes())
                 self.assertEqual(len(saved), 3)
                 self.assertTrue(saved[1]["backfilled"])
-                self.assertEqual([r["FT"] for r in saved], [6, 5, 5] if disabled else [6, 4.5, 3.5])
-                expected_keys = set("utc center pattern trend_source ccc_source CF BF DT dt_clear ccc "
-                                    "trend rate MET PT FT CI ci_rule wind_1min_kt wind_jma_10min_kt "
+                self.assertEqual([r["FT"] for r in saved], [6, 5, 4.5] if disabled else [6, 4.5, 3])
+                expected_keys = set("utc center pattern ft_source ccc_source CF BF DT dt_clear ccc "
+                                    "FT_cont FT CI ci_rule wind_1min_kt wind_jma_10min_kt "
                                     "mslp_koba_hpa triggers inputs bulletin".split())
                 for r in saved[1:]:
                     self.assertEqual(set(r) - {"backfilled"}, expected_keys)

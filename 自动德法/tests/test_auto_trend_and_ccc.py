@@ -4,7 +4,6 @@ import json
 from pathlib import Path
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -38,13 +37,7 @@ class Structure(unittest.TestCase):
         self.assertIsNone(features["raw_dt"])
         prior = row(frame(0, 2., 15, mg_frac=.01))
         result = rules.analyze([prior], current)
-        self.assertEqual((result["trend"], result["trend_source"]), ("W", "auto"))
-        for raw, mg, expected in [(None, .2, "W"), (1.5, .19, "S"), (None, 0., "S")]:
-            base = dict(raw_dt=raw, mg_frac=mg)
-            self.assertEqual(rules.auto_trend(features, [(24, base, {})]), expected)
-        for changes in (dict(mg_frac=.05), dict(dg_frac=.1), dict(raw_dt=2.)):
-            self.assertEqual(rules.auto_trend(dict(features, **changes),
-                                              [(24, prior["inputs"]["structure"], prior)]), "S")
+        self.assertEqual((result["ft_source"], result["FT"]), ("慢衰减", 1.))
 
     def test_flat_anvil_and_small_spiral(self):
         y, x = np.mgrid[150:-150.5:-.5, -150:150.5:.5]
@@ -86,126 +79,86 @@ class Structure(unittest.TestCase):
         shield = np.where(x > 18 + .002*y*y, np.maximum(-75., -42.-x/2), 15.)
         self.assertEqual(dt.classify(shield, .5, 15)["pattern"], "shear")
 
-    def test_trends_and_lag(self):
-        history = [row(frame(0, 4, -55))]
-        for hour, raw, temp in [(6, 5, -65), (12, 6, -72)]:
-            result = rules.analyze(history, frame(hour, raw, temp, "eye"))
-            self.assertEqual((result["trend"], result["trend_source"]), ("D", "auto"))
-            self.assertIn("自动趋势 D", result["triggers"])
-            history.append(result)
-        pause = rules.analyze(history, frame(18, 4, -50))
-        self.assertEqual(pause["trend"], "S")
-        collapse = rules.analyze(history[1:], frame(18, 4, -50))
-        self.assertEqual(collapse["trend"], "W")
-        self.assertGreater(collapse["CI"], collapse["FT"])
-        steady = rules.analyze(history[:1], frame(24, 4, -65))
-        self.assertIn("自动趋势 S", steady["triggers"])
 
-    def test_reversals_and_interpolation(self):
-        for early, peak, now in [(4, 6, 4.5), (6, 4, 5.5)]:
-            history = [row(frame(0, early, -60)), row(frame(12, peak, -12*peak))]
-            self.assertEqual(rules.analyze(history, frame(24, now, -60))["trend"], "S")
-        history = [row(frame(0, 3, -60)), row(frame(12, 5, -60))]
-        self.assertEqual(rules.analyze(history, frame(30, 4, -60))["trend"], "S")
+class ContinuousTime(unittest.TestCase):
+    def test_kernel_integrates_intervals(self):
+        def measured(hour, value):
+            return dict(utc=at(hour), FT=value, DT=value, dt_clear=True)
 
-    def test_weakening_while_ft_catches_up(self):
-        history = [dict(row(frame(hour, raw, -50)), FT=ft)
-                   for hour, raw, ft in [(0, 7.5, 7.5), (12, 2., 6.5), (24, 1.5, 5.5)]]
-        for hour, raw, met, ft in [(30, 2.5, 6., 5.), (36, 3., 5., 4.),
-                                   (42, 2.5, 4.5, 3.5), (48, 3., 4., 3.)]:
-            data = frame(hour, raw, -50)
-            if hour == 36:
-                manual = rules.analyze(history, dict(data, trend="D"))
-                self.assertEqual((manual["trend_source"], manual["trend"], manual["MET"]),
-                                 ("manual", "D", 7.5))
-                self.assertNotIn("自动趋势 W", manual["triggers"])
-            result = rules.analyze(history, data)
-            self.assertEqual((result["trend_source"], result["trend"]), ("auto", "W"))
-            self.assertEqual([t for t in result["triggers"] if t.startswith("自动趋势")],
-                             ["自动趋势 W"])
-            self.assertEqual((result["DT"], result["MET"], result["FT"]), (raw, met, ft))
-            history.append(result)
+        sparse = [measured(0, 3), measured(4, 3)]
+        dense = sparse[:1] + [measured(i/6, 3) for i in range(1, 25)]
+        for history in (sparse, dense):
+            data = dict(frame(6, 6, -70), allow_ri=True)
+            for pattern in ("shear", "curved_band"):
+                result = rules.analyze(history, dict(data, pattern=pattern))
+                self.assertAlmostEqual(result["FT_cont"], 3.5)
+                self.assertEqual(result["DT"], 6.)
+            for flags in (dict(pattern="eye"), dict(manual_dt=6)):
+                self.assertEqual(rules.analyze(history, dict(data, **flags))["FT_cont"], 6)
+        # Clip the oldest linear segment at the window boundary.
+        hist = [measured(0, 2), measured(4, 4), measured(6, 4)]
+        result = rules.analyze(hist, dict(frame(8, 4, -65), allow_ri=True))
+        self.assertAlmostEqual(result["FT_cont"], 4 - 1/6)
 
-    def test_rebound_while_ft_still_lags(self):
-        history = [dict(row(frame(0, 2., -50)), FT=4.5)]
-        for raw, manual, trend, met in [(3.5, None, "S", 4.5), (4., None, "D", 5.5),
-                                        (3.5, "D", "D", 5.5)]:
-            with self.subTest(raw=raw, manual=manual):
-                data = dict(frame(24, raw, -50), trend=manual)
-                result = rules.analyze(history, data)
-                self.assertEqual((result["trend"], result["MET"]), (trend, met))
-                self.assertEqual(result["trend_source"], "manual" if manual else "auto")
-                self.assertEqual([t for t in result["triggers"] if t.startswith("自动趋势")],
-                                 [] if manual else ["自动趋势 " + trend])
+    def test_slow_decay_and_hold(self):
+        for cold, expected in [(False, [4.5, 4, 3.5, 3]), (True, [5, 4.5, 4, 3.5])]:
+            for step in (1/6, 1, 3, 6):
+                history = [row(frame(0, 5, -80))]
+                checkpoints = []
+                for i in range(1, int(24/step)+1):
+                    data = frame(i*step, None, -80 if cold else -35, mg_frac=.95)
+                    history.append(rules.analyze(history, data))
+                    if i % int(6/step) == 0:
+                        checkpoints.append(history[-1]["FT"])
+                self.assertEqual(checkpoints, expected)
+        self.assertEqual(rules.analyze(history, frame(96, None, 10))["FT"], 1.)
 
-    def test_weakening_needs_clear_objective_dt(self):
-        history = [dict(row(frame(0, 2., -50)), FT=4.5)]
-        data = frame(24, 3., -50)
-        self.assertEqual(rules.analyze(history, data)["trend"], "W")
-        for flags in (dict(ccc=True), dict(unclear_dt=True), dict(manual_dt=2.),
-                      dict(CF=None), dict(CF=4.)):
-            with self.subTest(flags=flags):
-                self.assertEqual(rules.analyze(history, dict(data, **flags))["trend"], "D")
-        result = rules.analyze([dict(utc=at(0), FT=4.5)], data)
-        self.assertEqual((result["trend_source"], result["trend"], result["MET"]),
-                         ("auto", "W", 3.5))
+    def test_convergence_and_quantization(self):
+        cases = [
+            (3, 8, "shear", [3.5, 4, 4.5, 5], [3.5, 4, 4.5, 5]),
+            (3, 8, "eye", [4.5, 5.5, 6.25, 7], [4.5, 5.5, 6, 7]),
+            (7, 1, "shear", [6.25, 5.5, 5, 4.5], [7, 6.5, 6, 5.5]),
+        ]
+        for initial, signal, pattern, expected, ci in cases:
+            for minutes in (10, 60, 180, 360):
+                with self.subTest(pattern=pattern, initial=initial, minutes=minutes):
+                    history = [dict(utc=at(0), FT=initial)]
+                    for minute in range(minutes, 1441, minutes):
+                        data = frame(minute/60, signal, -60, pattern)
+                        result = rules.analyze(history, data)
+                        self.assertEqual(result["FT"], round(result["FT_cont"]*2)/2)
+                        self.assertEqual(result["CI"] * 2 % 1, 0)
+                        history.append(result)
+                        if minute % 360 == 0:
+                            target = expected[minute//360 - 1]
+                            self.assertAlmostEqual(result["FT_cont"], target)
+                            self.assertEqual(result["FT"], round(target*2)/2)
+                            self.assertEqual(result["CI"], ci[minute//360 - 1])
 
-    def test_weakening_uses_dt_including_band(self):
-        data = dict(frame(24, 4., -50, "eye"), auto_bf=1.)
-        for old, expected in [(6., ("S", 6.)), (6.5, ("W", 5.))]:
-            history = [dict(row(frame(0, 4., -50, "eye")), FT=old)]
-            result = rules.analyze(history, dict(data, rate="rapid"))
-            self.assertEqual((result["trend"], result["MET"]), expected)
-            self.assertEqual((result["BF"], result["DT"]), (1., 5.))
-            self.assertLessEqual(result["DT"], result["MET"])
-            self.assertEqual(result["triggers"].count("自动外带 BF +1.0"), 1)
+    def test_short_pulse_at_different_densities(self):
+        # A three-hour pulse contributes 3 T h at every sampling density.
+        for minutes in (10, 30, 60):
+            hist = []
+            for m in range(0, 360, minutes):
+                value = 4 if 90 <= m < 270 else 3
+                hist.append(dict(utc=at(m/60), FT=3, DT=value, dt_clear=True))
+            result = rules.analyze(hist, dict(frame(6, 3, -70), allow_ri=True))
+            self.assertAlmostEqual(result["FT_cont"], 3.5)
 
-    def test_no_ft_comparison(self):
-        for ft, expected in [(1, "D"), (4.5, "S")]:
-            history = [dict(utc=at(0), FT=ft)]
-            result = rules.analyze(history, frame(6, 6, -75))
-            self.assertEqual((result["trend"], result["trend_source"]), (expected, "default"))
-        history = [row(frame(0, 6, -75))]
-        self.assertEqual(rules.analyze(history, dict(utc=at(6), CF=3))["trend_source"], "default")
-
-    def test_measured_catchup(self):
-        anchor = dict(row(frame(0, 4, -55)), center=[15, 120], trend="W")
-        args = SimpleNamespace(storm="X", history_file=None, trend=None, band=13,
-                               cache=None, ci_rule="beven", dry_run=True)
-        with (patch.object(rules, "load_history", return_value=(None, [anchor])),
-              patch.object(dt, "measure", return_value=(frame(6, 5, -65), None))):
-            fills, _ = dt.catchup(args, None, frame(12, 6, -72))
-        self.assertIsNone(fills[0]["trend"])
-        self.assertEqual(rules.analyze([anchor], fills[0])["trend"], "D")
-
-    def test_first_assessment_cap_aligns_trend_baseline(self):
+    def test_archive_preserves_measurement_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            first = frame(0, 3.0, -77, mg_frac=.67, dg_frac=.78, symmetry=.55)
-            first["auto_patterns"] = dict(fallback=dict(pattern="shear", CF=3.0))
-            r0 = rules.record("S1", first, directory=directory)
-            self.assertEqual((r0["CF"], r0["DT"], r0["FT"]), (3.0, 3.0, 1.5))
-            self.assertEqual(r0["inputs"]["structure"]["raw_dt"], 1.5)
-
-            r6 = rules.record("S1", frame(6, 2.0, -68, mg_frac=.42, dg_frac=.58, symmetry=.55), directory=directory)
-            self.assertNotEqual(r6["trend"], "W")
-            self.assertEqual(r6["FT"], 2.0)
-
-            rules.record("S1", frame(12, 2.5, -69, mg_frac=.45, dg_frac=.60, symmetry=.60), directory=directory)
-            rules.record("S1", frame(18, 2.5, -70, mg_frac=.40, dg_frac=.56, symmetry=.60), directory=directory)
-            r24 = rules.record("S1", frame(24, 3.0, -68, mg_frac=.30, dg_frac=.48, symmetry=.62), directory=directory)
-            self.assertNotEqual(r24["trend"], "W")
-            self.assertEqual(r24["FT"], 3.0)
-
-            # Replaying the storm archive from frame 0 is idempotent.
-            replay_r0 = rules.record("S1", first, directory=directory)
-            self.assertEqual((replay_r0["FT"], replay_r0["inputs"]["structure"]["raw_dt"]), (1.5, 1.5))
-            _, rows = rules.load_history("S1", directory=directory)
-            self.assertEqual([r["FT"] for r in rows], [1.5, 2.0, 2.5, 2.5, 3.0])
-
-            # Genuine convective collapse at +24h still triggers weakening trend W.
-            collapsed = rules.analyze(rows[:4], frame(24, 1.0, -35, mg_frac=.02, dg_frac=.08, symmetry=.10))
-            self.assertEqual((collapsed["trend"], collapsed["trend_source"]), ("W", "auto"))
+            first = frame(0, 3, -77)
+            result = rules.record("S1", first, directory=directory)
+            self.assertEqual((result["DT"], result["FT"]), (3, 1.5))
+            self.assertEqual(result["inputs"]["structure"]["raw_dt"], 3)
+            for hour in range(1, 7):
+                rules.record("S1", frame(hour, 3, -68), directory=directory)
+            before = rules.load_history("S1", directory=directory)[1]
+            self.assertAlmostEqual(before[1]["FT_cont"], 1.5 + 1/12)
+            self.assertEqual(before[-1]["FT"], 2)
+            rules.record("S1", first, directory=directory)
+            self.assertEqual(rules.load_history("S1", directory=directory)[1], before)
 
 
 class CloudCover(unittest.TestCase):
@@ -248,16 +201,16 @@ class CloudCover(unittest.TestCase):
         self.assertTrue(rules.analyze([prior], data)["ccc"])
         self.assertTrue(rules.analyze([], dict(data, ccc=True))["ccc"])
 
-    def test_cli_veto_and_manual_trend(self):
+    def test_cli_veto(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/"rows.json"
             path.write_text(json.dumps([self.eye]), encoding="utf-8")
             argv = ["dt", "--storm", "X", "--center", "15", "120", "--history-file",
-                    str(path), "--no-ccc", "--trend", "D"]
+                    str(path), "--no-ccc"]
             with (patch.object(sys, "argv", argv), patch.object(plot, "render"),
                   patch.object(dt, "measure", return_value=(self.disk, None)),
                   patch.object(sys, "stdout", StringIO()) as stdout):
                 dt.main()
             out = json.loads(stdout.getvalue())
             self.assertEqual((out["ccc"], out["ccc_source"]), (False, "manual"))
-            self.assertEqual((out["trend"], out["trend_source"]), ("D", "manual"))
+            self.assertTrue(out["dt_clear"])

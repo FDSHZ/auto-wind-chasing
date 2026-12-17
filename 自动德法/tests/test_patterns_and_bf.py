@@ -231,13 +231,13 @@ class Integration(unittest.TestCase):
             self.assertEqual(result["BF"], 0.)
             self.assertTrue(any("忽略人工 BF" in msg for msg in result["triggers"]))
 
-    def test_auto_cap_and_silence(self):
-        for met, expected in ((4., 0.), (4.5, .5), (5., 1.)):
-            history = [dict(utc="2026-06-01T00:00Z", FT=met)]
+    def test_auto_bf_independent_of_history(self):
+        for previous in (4., 4.5, 5.):
+            history = [dict(utc="2026-06-01T00:00Z", FT=previous)]
             data = dict(utc=UTC, pattern="eye", CF=4., auto_bf=1.)
             result = rules.analyze(history, data)
-            self.assertEqual((result["BF"], result["DT"]), (expected, met))
+            self.assertEqual((result["BF"], result["DT"]), (1., 5.))
             messages = [s for s in result["triggers"] if "BF" in s]
-            self.assertEqual(messages, [f"自动外带 BF +{expected:.1f}"] if expected else [])
+            self.assertEqual(messages, ["自动外带 BF +1.0"])
             for pattern in ("curved_band", "shear"):
                 self.assertEqual(rules.analyze(history, dict(data, pattern=pattern))["BF"], 0.)
