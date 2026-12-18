@@ -1,35 +1,60 @@
-# 追风（热带气旋追踪与分析工作区）
+# 追风
 
-用于热带气旋动力学学习、卫星定强参考与 89/91 GHz 微波过境实测制图的个人工作区。
+> **非官方气象诊断工具，仅供科研与气象爱好者学习交流，防台减灾请以官方预警为准。**
 
-## 目录结构
+追风用葵花卫星红外影像和极轨卫星微波观测分析热带气旋。首次使用可选择微波制图，直接按回车，用随附的 AMSR2 实测数据离线出图。
 
-### 1. `参考资料/` — 笔记与速查手册
-- `从斜压到受切热带气旋｜风迷气象学复习笔记.pdf`（18 页）：大气环流、PV/VRW、受切涡旋倾斜与 Xavier (04P) 卫星交叉判读
-- `德沃夏克分析法｜教程版.pdf`（12 页）：CSC 定位、DT/MET/PT 到 FT/CI 全流程与复盘记录方法
-- `气候指数｜追风速查手册.pdf`（7 页）：MJO/BSISO、ENSO、IOD/IOBW、PMM/PDO/IPO、AMM/ATL3/AMV、D20/WWV/TCHP 速查
-- `热带气旋与垂直风切变：从位涡反演到涡旋韧性及舒力基个例.pdf`（30 页）：垂直风切变动力学与舒力基（2626 / 25W）个例
+| 入口 | 功能 | 输出 |
+| --- | --- | --- |
+| 1 [自动德法](自动德法/自动德法说明.md) | 查询活跃风暴、分析历史单帧、复盘完整路径、管理风暴档案，或拖入本地 HSD 分段 | `自动德法/出图/`、`自动德法/记录/` |
+| 2 [微波制图](微波制图/微波制图说明.md) | 绘制 89/91 GHz 单幅色块图或四联诊断图，支持 AMSR2、AMSR3、GMI、SSMIS 和 MWI | `微波制图/出图/` |
 
-### 2. `论文/` — 垂直风切变与涡旋动力学核心文献
-- DeMaria (1996, JAS) — *The Effect of Vertical Shear on Tropical Cyclone Intensity Change*（已补充可检索 OCR 文本层）
-- Montgomery & Kallenbach (1997, QJRMS) — *A theory for vortex Rossby-waves and its application to spiral bands and intensity changes in hurricanes*
-- Jones (2004, JAS) — *On the Ability of Dry Tropical-Cyclone-like Vortices to Withstand Vertical Shear*
-- Reasor, Montgomery & Grasso (2004, JAS) — *A New Look at the Problem of Tropical Cyclones in Vertical Shear Flow*
-- Li & Wang (2017, JAS) — *A Numerical Study of Outer Rainband Formation in a Sheared Tropical Cyclone*
-- Rios-Berrios et al. (2024, JAS) — *A Review of the Interactions between Tropical Cyclones and Environmental Vertical Wind Shear*
+## 安装
 
-### 3. `微波制图/` — 89 / 91 GHz 卫星微波制图工具
-支持 GCOM-W AMSR2、GOSAT-GW AMSR3、GPM GMI、DMSP SSMIS（F16/F17/F18，含 NOAA CLASS `.NS` 二进制 SDR）与 WSF-M1 MWI 的原生色块图及四联足迹重采样诊断图。
+建议使用 Python 3.11 或更新版本。在仓库根目录打开终端，按系统选择一组命令。两套工具共用根目录的 `.venv`。
 
-- 详细说明：[微波制图/微波制图说明.md](微波制图/微波制图说明.md)
-- 双击交互启动：`微波制图/微波制图.command`
-- 出图归档：`微波制图/出图/<年份编号-风暴名>/`（命名规范：`<风暴名> <编号>｜<传感器> <通道>｜<YYYYMMDD HHMMZ>.png`），临时测试图置于 `微波制图/出图/测试/`
-- 回归测试：`cd 微波制图 && ./.venv/bin/python -m unittest discover -s tests -v`
+**Windows PowerShell**
 
-### 4. `自动德法/` — 葵花 8 / 9 号自动德法诊断与复盘工具
-基于 Himawari-8/9 红外 HSD 制作 BD 增强与定心证据图，支持四级自动定心（红外眼、ASCAT、微波、低云导风）、四类云型与外带客观测量、历史全周期复盘及 MET / FT / CI / Koba 气压推算。
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
 
-- 详细说明：[自动德法/自动德法说明.md](自动德法/自动德法说明.md)
-- 双击交互启动：`自动德法/自动德法.command`（菜单 1–4 涵盖活跃风暴归档/速览、历史单帧、全周期复盘、档案改名及拖入本地分段）
-- 出图与记录：`自动德法/出图/<风暴ID>/`、`自动德法/记录/<风暴ID>.json` 及 `<风暴ID>_报文.md`
-- 回归测试：`./微波制图/.venv/bin/python -m unittest discover -s 自动德法/tests -v`
+**macOS / Linux**
+
+```sh
+python3 -m venv .venv
+./.venv/bin/python -m pip install -r requirements.txt
+```
+
+## 启动
+
+Windows 双击 **`自动追风.bat`**，macOS 双击 **`自动追风.command`**。启动器依次查找 `ZHUIFENG_PYTHON` 指定的解释器、已激活的虚拟环境或 Conda 环境、根目录 `.venv`、系统 Python。macOS 也可双击各子目录内的同名 `.command` 直达对应菜单。
+
+在已激活的环境中，从仓库根目录运行以下任一命令。未激活时，将 `python` 换成安装步骤中的解释器路径。
+
+```sh
+python zhuifeng.py
+python zhuifeng.py --dvorak
+python zhuifeng.py --microwave
+python zhuifeng.py --microwave --demo --comparison --no-preview
+```
+
+总菜单和德法菜单直接回车退出。微波菜单直接回车绘制单幅示例，输入 `2` 绘制四联示例，也可拖入本地文件。加 `--no-preview` 只保存图片。若中文显示为方框，可将环境变量 `ZHUIFENG_FONT` 设为支持中文的字体文件路径。
+
+## 数据与可选账号
+
+**葵花红外实况、历史复盘、低云导风和本地微波制图均无需账号。** 在线查询和下载需要网络。
+
+仅在使用极轨近实时数据时配置对应服务。NASA PPS 微波过境使用 `PPS_EMAIL`，EUMETSAT ASCAT 海面风使用 `EUMETSAT_KEY` 和 `EUMETSAT_SECRET`。可设置环境变量，或复制 [配置模板](.env.example) 为根目录的 `.env` 后填写。请勿提交个人凭据。
+
+## 回归测试
+
+在仓库根目录使用安装好依赖的 Python 分别运行两组测试。
+
+```sh
+python -m unittest discover -s 微波制图/tests
+python -m unittest discover -s 自动德法/tests
+```
+
+代码采用 [MIT 许可证](LICENSE)。

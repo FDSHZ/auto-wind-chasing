@@ -1,12 +1,17 @@
 """BD enhancement, measurement rulers and auxiliary center panels."""
 from datetime import timedelta
 import math
+from pathlib import Path
+import sys
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 import dvorak_rules as rules
 from hsd_inputs import NMI_KM, local_xy
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from zhuifeng_common import font
 
 CENTER_LABELS = {"ir_eye": "红外眼", "ascat_llcc": "ASCAT", "mw_archer": "微波",
                  "vis_cloud_motion": "低云导风", "initial_guess": "初猜"}
@@ -23,17 +28,6 @@ def bd_gray(t):
     value = np.where(t >= -30.5, 202-93*(t+30.5)/39.5, value)
     value = np.where(t >= 9, np.maximum(48, 242-194*(t-9)/21), value)
     return np.rint(np.where(np.isfinite(t), value, 32)).astype("uint8")
-
-
-def font(size, bold=False):
-    weight = "Medium" if bold else "Light"
-    for name, index in [(f"/System/Library/Fonts/STHeiti {weight}.ttc", 1),
-                        ("/System/Library/Fonts/PingFang.ttc", 0), ("msyh.ttc", 0)]:
-        try:
-            return ImageFont.truetype(name, size, index=index)
-        except OSError:
-            pass
-    return ImageFont.load_default(size=size)
 
 
 def display_time(utc):

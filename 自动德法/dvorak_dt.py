@@ -11,7 +11,6 @@ import sys
 import json
 import re
 import shlex
-import subprocess
 from pathlib import Path
 import struct
 
@@ -21,6 +20,7 @@ import center_fix
 import dvorak_plot as plot
 import dvorak_rules as rules
 import hsd_inputs as hsd
+from zhuifeng_common import open_preview, split_dragged_paths
 
 PLOTS = Path(__file__).resolve().parent / "出图"
 
@@ -1503,8 +1503,8 @@ def interactive_args(entry, tracks=None):
         return ["--rename", input("旧风暴 ID：").strip(), input("新风暴 ID：").strip()]
     if entry == "3":
         value = input("JMA 编号、JTWC 编号或本地路径文件：").strip()
-        if not Path(value).is_file() and not Path(value).drive:
-            value = " ".join(shlex.split(value))
+        if not Path(value).is_file():
+            value = " ".join(split_dragged_paths(value))
         track = hsd.replay_track(value)
         if tracks is not None:
             tracks[value] = track
@@ -1535,7 +1535,7 @@ def interactive_args(entry, tracks=None):
         args.extend(["--center", *map(str, fix["center"])])
     else:
         if entry != "2":
-            args.extend(["--local", *shlex.split(entry)])
+            args.extend(["--local", *split_dragged_paths(entry)])
         fields = input("UTC 纬度 经度（如 2024-10-27T12:00Z 16.6 131.5）：").split()
         if entry != "2" and len(fields) == 2:
             fields.insert(0, "latest")
@@ -1698,7 +1698,7 @@ def main():
         summary = replay(args, parser, tracks[args.replay])
         print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
         if (preview or args.preview) and summary["last_frame"]:
-            subprocess.run(["/usr/bin/open", summary["last_frame"]["png"]], check=True)
+            open_preview(summary["last_frame"]["png"])
         return
     if args.live:
         rows = center_fix.fix_history(args)
@@ -1739,7 +1739,7 @@ def main():
         print(report["bulletin"], file=sys.stderr)
     print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
     if preview:
-        subprocess.run(["/usr/bin/open", report["png"]], check=True)
+        open_preview(report["png"])
 
 
 def finish_frame(args, parser, report, t, directory=None, *, reset_history=False):

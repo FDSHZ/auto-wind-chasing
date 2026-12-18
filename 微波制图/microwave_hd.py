@@ -9,10 +9,13 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 from microwave_inputs import INSTRUMENTS, read_scene, sensor_key
 from pps_nrt import CACHE, fetch_overpass
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from zhuifeng_common import font
 
 EARTH_KM = 6371.0088
 TANGENT_FWHM_KM = 3.0
@@ -276,20 +279,6 @@ def palette_grid(values, low, high):
     anchors = np.linspace(0, 1, len(PALETTE))
     rgb = np.stack([np.interp(normal, anchors, np.array(PALETTE)[:, i]) for i in range(3)], axis=-1)
     return np.where(np.isfinite(values)[..., None], rgb, MISSING).astype(np.uint8)
-
-
-def font(size, bold=False):
-    candidates = [
-        "/System/Library/Fonts/STHeiti Medium.ttc" if bold else "/System/Library/Fonts/STHeiti Light.ttc",
-        "NotoSansCJK-Regular.ttc",
-        "DejaVuSans.ttf",
-    ]
-    for file in candidates:
-        try:
-            return ImageFont.truetype(file, size, index=1 if file.startswith("/System") else 0)
-        except OSError:
-            continue
-    return ImageFont.load_default(size=size)
 
 
 def render(panels, axis, path, title, subtitle, unit_label, scale, chinese):

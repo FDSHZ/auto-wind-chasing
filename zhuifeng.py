@@ -1,0 +1,170 @@
+"""追风交互入口。使用当前 Python 启动两个独立的诊断程序。"""
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+
+from zhuifeng_common import open_preview, split_dragged_paths
+
+ROOT = Path(__file__).resolve().parent
+MICROWAVE = ROOT / "微波制图"
+SAMPLE = MICROWAVE / "示例数据" / "AMSR2_海上对流_20260126T0244Z_89GHz.h5"
+
+
+def run_dvorak(options, entry):
+    args = [sys.executable, str(ROOT / "自动德法" / "dvorak_dt.py")]
+    if options.auto_fix is not None:
+        args.append("--auto-fix" if options.auto_fix else "--no-auto-fix")
+    if not options.no_preview:
+        args.append("--preview")
+    return subprocess.run([*args, "--print-bulletin", "--interactive", entry]).returncode
+
+
+def storm_args(command):
+    print("正在查询 JMA / JTWC…", flush=True)
+    # Windows pipes can otherwise encode JSON using the local code page.
+    result = subprocess.run([*command, "--list-storms"], check=True, stdout=subprocess.PIPE,
+                            encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    data = json.loads(result.stdout)
+    print(data["status"])
+    rows = data["storms"]
+    if not rows:
+        raise ValueError("请试用选项 3 手填经纬度。")
+    for i, row in enumerate(rows, 1):
+        print(i, row["source"], row["id"], row["name"], row["utc"], *row["center"])
+    choice = input("请选择序号并回车：").strip()
+    if not choice.isdecimal() or not 1 <= int(choice) <= len(rows):
+        raise ValueError("序号无效。")
+    row = rows[int(choice) - 1]
+    return ["--center", *map(str, row["center"]), "--storm-name", f"{row['id']} {row['name']}"]
+
+
+def manual_args():
+    fields = input("纬度 经度 [UTC]，例如 -12.5 150.2 2026-01-26T02:44Z（省略时间取最新）：").split()
+    if len(fields) not in (2, 3):
+        raise ValueError("请依次填写纬度、经度和可选的 UTC 时间。")
+    return ["--center", *fields[:2], "--utc", fields[2] if len(fields) == 3 else "latest"]
+
+
+def local_args(entry, options):
+    path = Path(os.path.expanduser(entry))
+    if not path.is_file():
+        paths = split_dragged_paths(entry)
+        if len(paths) != 1 or not Path(paths[0]).is_file():
+            raise ValueError("请拖入一个可读取的微波数据文件。")
+        path = Path(paths[0])
+    sensor = options.sensor
+    if sensor == "auto":
+        sensor = input("仪器（回车自动，也可填 AMSR2、AMSR3、GMI、F16、F17、F18 或 MWI）：").strip() or "auto"
+    if not options.comparison:
+        options.comparison = input("版式（回车用单幅色块图，输入 2 用四联诊断图）：").strip() == "2"
+    channel, width = ("H", "220") if options.comparison else ("PCT", "100")
+    channel = input(f"通道 H、V 或 PCT（回车默认 {channel}）：").strip().upper() or channel
+    width = input(f"画面宽度，单位 km（回车默认 {width}）：").strip() or width
+    center = options.center
+    if not center:
+        if options.auto_center:
+            print("回车优先使用文件内置中心，无内置中心则整轨搜索台风并精确定心。"
+                  "输入纬度 经度可在附近自动吸附微波中心。\n末尾加「固定」或 lock 可锁定坐标，例如 12.5 130.2 固定。")
+        else:
+            print("自动定心已关闭。回车使用文件内置中心，无内置中心则使用扫描带中部。")
+        center = input("裁图中心（纬度 经度，南纬、西经用负数）：").split()
+        if len(center) == 3 and center[-1] in ("固定", "lock"):
+            center.pop()
+            options.auto_center = False
+        if center and len(center) != 2:
+            raise ValueError("请填写纬度和经度，坐标后只能追加「固定」或 lock。")
+    label = input("图上的风暴名称或过境时刻（可直接回车）：").strip()
+    args = [str(path.resolve()), "--sensor", sensor, "--width-km", width,
+            "--channel", channel, "--label", label]
+    if center:
+        args.extend(["--center", *center])
+    return args
+
+
+def run_microwave(options):
+    command = [sys.executable, str(MICROWAVE / "microwave_hd.py")]
+    entry = "" if options.demo else input(
+        "\n89 / 91 GHz 微波制图\n"
+        "1 选择全球活跃气旋，3 手填经纬度，自动下载最近微波过境。\n"
+        "回车运行单幅色块示例，输入 2 运行四联诊断示例。\n"
+        "也可以拖入 .nc、.h5、.h5.gz、.npz 或 NOAA CLASS .NS 文件，再按回车。\n文件或选项："
+    ).strip()
+    if entry in ("1", "3"):
+        args = ["--nrt", "--sensor", options.sensor]
+        args.extend(storm_args(command) if entry == "1" else manual_args())
+    elif entry in ("", "2"):
+        options.comparison = options.comparison or entry == "2"
+        args = [str(SAMPLE), "--center", "-6.16", "-21.80", "--label",
+                "热带大西洋  /  2026-01-26 约 02:44 UTC"]
+        if options.comparison:
+            args.extend(["--width-km", "220", "--channel", "H", "--range", "125", "265"])
+        else:
+            args.extend(["--width-km", "93", "--channel", "PCT"])
+    else:
+        args = local_args(entry, options)
+    if entry not in ("", "2") and options.auto_center:
+        args.append("--auto-center")
+    layout, name = ("comparison", "四联诊断") if options.comparison else ("native", "单幅色块")
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output = MICROWAVE / "出图" / f"微波_{name}_{stamp}_{secrets.token_hex(3)}.png"
+    output.parent.mkdir(parents=True, exist_ok=True)
+    print(f"\n正在生成{name}图…", flush=True)
+    result = subprocess.run([*command, *args, "--layout", layout, "--zh", "--out", str(output)])
+    if result.returncode:
+        print("出图失败。请根据上面的提示核对文件和扫描范围。", file=sys.stderr)
+        return result.returncode
+    print(f"\n已保存到：{output}")
+    if not options.no_preview:
+        open_preview(output)
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--dvorak", dest="mode", action="store_const", const="1", help="自动德法")
+    modes.add_argument("--microwave", dest="mode", action="store_const", const="2", help="微波制图")
+    parser.add_argument("--no-preview", action="store_true", help="保存后不打开图片")
+    parser.add_argument("--auto-fix", action=argparse.BooleanOptionalAction, help="德法自动定心")
+    mw = parser.add_argument_group("微波制图")
+    mw.add_argument("--demo", action="store_true", help="直接绘制随附的 AMSR2 示例")
+    mw.add_argument("--auto-center", action=argparse.BooleanOptionalAction, default=True)
+    mw.add_argument("--comparison", action="store_true", help="四联诊断图")
+    mw.add_argument("--sensor", default="auto", help="仪器类型")
+    mw.add_argument("--center", nargs=2, metavar=("LAT", "LON"), help="本地文件裁图中心")
+    options = parser.parse_args(argv)
+    try:
+        mode = options.mode or input("1 自动德法 / 2 微波制图（直接回车退出）：").strip()
+        if not mode:
+            return 0
+        if mode == "1":
+            print("1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘，4 风暴档案改名，直接回车退出\n"
+                  "也可直接拖入同一时次的 .DAT 或 .DAT.bz2 文件", file=sys.stderr)
+            entry = input().strip()
+            if not entry:
+                return 0
+            status = run_dvorak(options, entry)
+        elif mode == "2":
+            status = run_microwave(options)
+        else:
+            raise ValueError("请选择 1 或 2。")
+    except EOFError:
+        return 0
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        print(exc, file=sys.stderr)
+        status = 1
+    if sys.stdin.isatty():
+        try:
+            input("\n按回车结束…")
+        except EOFError:
+            pass
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

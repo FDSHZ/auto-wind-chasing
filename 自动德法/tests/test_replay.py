@@ -255,7 +255,7 @@ class Replay(unittest.TestCase):
         self.fetch = self.enterContext(patch.object(hsd, "replay_track"))
         self.measure = self.enterContext(patch.object(dt, "measure", side_effect=self.frame))
         self.render = self.enterContext(patch.object(plot, "render"))
-        self.preview = self.enterContext(patch.object(dt.subprocess, "run"))
+        self.preview = self.enterContext(patch.object(dt, "open_preview"))
         self.eye = None
 
     def frame(self, args, parser):
@@ -463,11 +463,29 @@ class Replay(unittest.TestCase):
         self.assertEqual(result["failed_frames"], 1)
         self.assertIn("警告", self.logs)
         self.assertEqual(result["last_frame"]["utc"], point(12)["utc"])
-        self.preview.assert_called_once_with(["/usr/bin/open", point(12)["utc"]+".png"], check=True)
+        self.preview.assert_called_once_with(point(12)["utc"]+".png")
         self.preview.reset_mock()
         result = self.execute(track(point(6), point(12)), "--replay", "2630", "--preview")
         self.assertEqual(result["skipped_frames"], 2)
         self.preview.assert_not_called()
+
+    def test_single_frame_preview(self):
+        self.measure.side_effect = None
+        self.measure.return_value = ({"png": "单帧.png"}, None)
+        with patch.object(dt, "finish_frame"):
+            self.execute(None, "--center", "12", "135", "--preview")
+        self.preview.assert_called_once_with("单帧.png")
+
+    def test_dragged_files_and_track(self):
+        paths = [str(self.folder / name) for name in ("第一 段.DAT", "第二 段.DAT.bz2")]
+        entry = " ".join(f'"{path}"' for path in paths)
+        with patch("builtins.input", side_effect=["12 135", ""]):
+            self.assertEqual(dt.interactive_args(entry)[:3], ["--local", *paths])
+        path = str(self.folder / "台风 路径.txt")
+        self.fetch.return_value = track(point(0))
+        with patch("builtins.input", side_effect=[f'"{path}"', "", ""]), redirect_stdout(StringIO()):
+            self.assertEqual(dt.interactive_args("3")[:2], ["--replay", path])
+        self.fetch.assert_called_once_with(path)
 
     def test_menu(self):
         data = track(point(0), point(6), point(12))

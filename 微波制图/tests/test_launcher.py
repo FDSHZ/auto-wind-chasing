@@ -1,0 +1,195 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+import zhuifeng as launcher
+import zhuifeng_common as desktop
+
+
+class Desktop(unittest.TestCase):
+    def test_windows_drag(self):
+        text = r'"C:\台风 资料\一.DAT" D:\轨道\二.DAT.bz2 "\\host\共享 目录\三.DAT"'
+        self.assertEqual(desktop.split_dragged_paths(text, "nt"),
+                         [r"C:\台风 资料\一.DAT", r"D:\轨道\二.DAT.bz2", r"\\host\共享 目录\三.DAT"])
+        with self.assertRaises(ValueError):
+            desktop.split_dragged_paths(r'"C:\未结束', "nt")
+
+    def test_posix_drag(self):
+        text = r'''~/a\ b.h5 "目录 1/双引号" '目录 2/单引号' '''
+        self.assertEqual(desktop.split_dragged_paths(text, "posix"),
+                         [os.path.expanduser("~/a b.h5"), "目录 1/双引号", "目录 2/单引号"])
+
+    def test_preview(self):
+        path = Path("中文 图.png")
+        for platform, viewer in (("darwin", "/usr/bin/open"), ("linux", "xdg-open"), ("win32", None)):
+            with (self.subTest(platform=platform), patch.object(sys, "platform", platform),
+                  patch.object(os, "startfile", create=True) as start, patch.object(subprocess, "run") as run):
+                desktop.open_preview(path)
+                if viewer:
+                    run.assert_called_once_with([viewer, str(path)], check=True)
+                    start.assert_not_called()
+                    run.side_effect = subprocess.CalledProcessError(1, viewer)
+                else:
+                    start.assert_called_once_with(str(path))
+                    run.assert_not_called()
+                    start.side_effect = OSError()
+                with redirect_stderr(StringIO()) as errors:
+                    desktop.open_preview(path)
+                self.assertIn(str(path), errors.getvalue())
+
+    def test_font_override_and_fallback(self):
+        with (patch.dict(os.environ, ZHUIFENG_FONT="我的字体.ttf", WINDIR=r"D:\Win"),
+              patch.object(sys, "platform", "win32"), patch("PIL.ImageFont.truetype") as load):
+            load.side_effect = [OSError(), "loaded"]
+            self.assertEqual(desktop.font(14, True), "loaded")
+            self.assertEqual([c.args[0] for c in load.call_args_list],
+                             ["我的字体.ttf", r"D:\Win\Fonts\msyhbd.ttc"])
+            self.assertEqual([name for name, _ in desktop.font_candidates()][1:4],
+                             [r"D:\Win\Fonts\msyh.ttc", r"D:\Win\Fonts\msyhbd.ttc", r"D:\Win\Fonts\simhei.ttf"])
+        with patch.object(sys, "platform", "linux"):
+            names = dict(desktop.font_candidates())
+            self.assertIn("NotoSansCJK-Regular.ttc", names)
+            self.assertIn("wqy-zenhei.ttc", names)
+        with patch.object(sys, "platform", "darwin"):
+            self.assertIn("/System/Library/Fonts/PingFang.ttc", dict(desktop.font_candidates()))
+
+
+class Menu(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(launcher, "MICROWAVE", self.folder))
+        self.enterContext(patch.object(sys.stdin, "isatty", return_value=False))
+        self.enterContext(redirect_stdout(StringIO()))
+        self.errors = self.enterContext(redirect_stderr(StringIO()))
+        self.preview = self.enterContext(patch.object(launcher, "open_preview"))
+        self.run = self.enterContext(patch.object(subprocess, "run"))
+        self.run.return_value.returncode = 0
+
+    def invoke(self, answers, *flags, status=0):
+        with patch("builtins.input", side_effect=answers):
+            self.assertEqual(launcher.main(list(flags)), status, self.errors.getvalue())
+        return self.run.call_args.args[0] if self.run.called else []
+
+    def test_empty_and_dvorak(self):
+        self.invoke([""])
+        self.invoke([""], "--dvorak")
+        self.run.assert_not_called()
+        cmd = self.invoke(["1", "3"], "--no-preview", "--no-auto-fix")
+        self.assertEqual(cmd[2:], ["--no-auto-fix", "--print-bulletin", "--interactive", "3"])
+        self.assertFalse((self.folder / "出图").exists())
+
+    def test_both_demos(self):
+        cmd = self.invoke(["2", ""])
+        self.assertIn(str(launcher.SAMPLE), cmd)
+        self.assertIn("native", cmd)
+        self.assertIn("PCT", cmd)
+        self.assertIn("93", cmd)
+        self.assertNotIn("--auto-center", cmd)
+        self.preview.assert_called_once_with(Path(cmd[-1]))
+        self.preview.reset_mock()
+        cmd = self.invoke(["2"], "--microwave", "--no-preview")
+        self.assertIn("comparison", cmd)
+        self.assertIn("220", cmd)
+        self.assertEqual(cmd[cmd.index("--range")+1:cmd.index("--layout")], ["125", "265"])
+        self.preview.assert_not_called()
+        cmd = self.invoke([], "--microwave", "--demo", "--comparison")
+        self.assertIn("comparison", cmd)
+        self.assertIn("-6.16", cmd)
+
+    def test_storm_selection(self):
+        row = dict(source="JTWC", id="12W", name="测试", utc="00Z", center=[-12, 153.2])
+        self.run.return_value.stdout = json.dumps(dict(status="ok", storms=[row]))
+        cmd = self.invoke(["1", "1"], "--microwave", "--sensor", "GMI")
+        self.assertEqual(self.run.call_args_list[0].args[0][-1], "--list-storms")
+        self.assertEqual(cmd[2:11], ["--nrt", "--sensor", "GMI", "--center", "-12", "153.2",
+                                     "--storm-name", "12W 测试", "--auto-center"])
+
+    def test_no_storm_or_bad_index(self):
+        row = dict(source="JMA", id="12", name="A", utc="00Z", center=[10, 130])
+        for storms, choice in (([], ""), ([row], "0"), ([row], "x")):
+            self.run.reset_mock()
+            self.run.return_value.stdout = json.dumps(dict(status="ok", storms=storms))
+            self.invoke(["1", choice], "--microwave", status=1)
+            self.run.assert_called_once()
+        self.preview.assert_not_called()
+
+    def test_manual(self):
+        cmd = self.invoke(["3", "-12 150"], "--microwave", "--no-auto-center")
+        self.assertIn("latest", cmd)
+        self.assertNotIn("--auto-center", cmd)
+        cmd = self.invoke(["3", "15 135 2026-01-26T02:44Z"], "--microwave", "--no-auto-center", "--auto-center")
+        self.assertIn("2026-01-26T02:44Z", cmd)
+        self.assertIn("--auto-center", cmd)
+
+    def test_local(self):
+        path = self.folder / "一个 文件.h5"
+        path.touch()
+        for suffix in ("固定", "lock"):
+            cmd = self.invoke([f'"{path}"', "", "2", "", "", f"-12 130 {suffix}", "观测"],
+                              "--microwave")
+            self.assertEqual(cmd[2:13], [str(path.resolve()), "--sensor", "auto", "--width-km", "220",
+                                         "--channel", "H", "--label", "观测", "--center", "-12"])
+            self.assertIn("comparison", cmd)
+            self.assertNotIn("--auto-center", cmd)
+        cmd = self.invoke([str(path), "", "v", "140", ""], "--microwave", "--sensor", "F18",
+                          "--center", "12", "-130")
+        for value in ("native", "F18", "V", "140", "-130", "--auto-center"):
+            self.assertIn(value, cmd)
+
+    def test_failures_skip_preview(self):
+        self.invoke(["3", "12"], "--microwave", status=1)
+        self.invoke(["missing.h5"], "--microwave", status=1)
+        self.run.assert_not_called()
+        self.run.return_value.returncode = 2
+        self.invoke([], "--microwave", "--demo", status=2)
+        self.preview.assert_not_called()
+
+
+class Shell(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("zsh"), "需要 zsh")
+    def test_lookup_and_forwarding(self):
+        folder = Path(self.enterContext(TemporaryDirectory())).resolve() / "路径 空格"
+        env = dict(os.environ, PATH=str(folder), VIRTUAL_ENV=str(folder / "virtual"),
+                   CONDA_PREFIX=str(folder / "conda"), ZHUIFENG_PYTHON=str(folder / "override"))
+        candidates = ["override", "virtual/bin/python", "conda/bin/python", "python3", "python"]
+        for name in candidates:
+            stub = folder / name
+            stub.parent.mkdir(parents=True, exist_ok=True)
+            stub.write_text('#!/bin/zsh\nprint -rl -- "$0" "$@"\n', encoding="utf-8")
+            stub.chmod(0o755)
+        shutil.copy2(ROOT / "自动追风.command", folder)
+        for name in candidates:
+            result = subprocess.run([str(folder / "自动追风.command"), "--sensor", "a b"], env=env,
+                                    capture_output=True, encoding="utf-8", check=True)
+            self.assertEqual(result.stdout.splitlines(), [str(folder / name), str(folder / "zhuifeng.py"),
+                                                          "--sensor", "a b"])
+            (folder / name).unlink()
+        for module, flag in (("自动德法", "--dvorak"), ("微波制图", "--microwave")):
+            result = subprocess.run([str(ROOT / module / (module + ".command")), "--no-preview"],
+                                    env=dict(env, ZHUIFENG_PYTHON=sys.executable), input="\n" if flag == "--dvorak" else "",
+                                    capture_output=True, encoding="utf-8", check=True)
+            self.assertIn("直接回车退出" if flag == "--dvorak" else "89 / 91 GHz", result.stderr + result.stdout)
+
+    def test_windows_lookup_order(self):
+        script = (ROOT / "自动追风.bat").read_text(encoding="utf-8")
+        keys = ["%ZHUIFENG_PYTHON%", "%VIRTUAL_ENV%", "%CONDA_PREFIX%", r"%~dp0.venv\Scripts\python.exe",
+                "py -3", "python3.exe", " python.exe"]
+        positions = [script.index(key) for key in keys]
+        self.assertEqual(positions, sorted(positions))
+
+    @unittest.skipUnless(os.name == "nt", "需要 Windows cmd")
+    def test_windows_entry(self):
+        result = subprocess.run(["cmd.exe", "/d", "/c", "自动追风.bat", "--dvorak"], cwd=ROOT,
+                                env=dict(os.environ, ZHUIFENG_PYTHON=sys.executable), input="\n",
+                                capture_output=True, encoding="utf-8", timeout=10, check=True)
+        self.assertIn("直接回车退出", result.stderr)
