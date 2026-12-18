@@ -34,6 +34,20 @@ class GeometryTests(unittest.TestCase):
 
         np.testing.assert_array_equal(x_centers[owner[10] == 1], [-2.5, -1.5, -0.5, 0.5])
 
+    def test_spacing_matched_arc_has_no_internal_gaps(self):
+        angles = np.linspace(-0.6, 0.6, 7)[None, :]
+        swath = Swath(20 * np.cos(angles), 20 * np.sin(angles),
+                      np.full_like(angles, 210), "A")
+        samples = native_samples(swath, width=48, spacing_matched=True)
+        self.assertEqual((samples[0, -2], samples[-1, -1]), (1.5, 1.5))
+        owner = draw_native_blocks(samples, width=48, size=480)
+
+        # Stay inside the 5 km beam and away from the two open ends of the arc.
+        axis = (np.arange(480) + 0.5) * 0.1 - 24
+        x, y = np.meshgrid(axis, -axis)
+        interior = (abs(np.hypot(x, y) - 20) < 2) & (abs(np.arctan2(y, x)) < 0.4)
+        self.assertEqual(np.count_nonzero(owner[interior] < 0), 0)
+
     def test_rectangular_footprints_keep_equal_pixel_scale(self):
         size = (990, 860)
         extent = native_extent(99, size)
@@ -82,15 +96,16 @@ class GeometryTests(unittest.TestCase):
 
     def test_integer_labels_and_luma_boundary(self):
         samples = np.array([[-5, 0, 1, 0, 164.6, 2, 2], [0, 0, 1, 0, 225, 2, 2],
-                            [5, 0, 1, 0, 225.1, 2, 2]])
-        colors = np.array([[64] * 3, [65] * 3, [250] * 3])
+                            [5, 0, 1, 0, 225.1, 2, 2], [-5, 4, 1, 0, 211, 2, 2]])
+        colors = np.array([[64] * 3, [65] * 3, [250] * 3, [254, 8, 4]])
         plot = Image.new("RGB", (200, 120))
         owner = draw_native_blocks(samples, 20, plot.size)
         with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw:
             count = add_native_labels(plot, owner, samples, (20, 12), colors, 225)
-        self.assertEqual(count, 2)
+        self.assertEqual(count, 3)
         self.assertEqual([(call.args[1], call.args[2], call.kwargs["fill"]) for call in draw.call_args_list],
-                         [((50, 60), "165", "#ffffff"), ((100, 60), "225", "#101014")])
+                         [((50, 60), "165", "#ffffff"), ((50, 20), "211", "#101014"),
+                          ((100, 60), "225", "#101014")])
 
     def test_dense_scan_arcs_keep_every_label(self):
         x = np.arange(-12, 13)[None, :] * 4.4

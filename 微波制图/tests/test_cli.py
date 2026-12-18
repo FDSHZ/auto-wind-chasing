@@ -11,13 +11,13 @@ from PIL import Image, ImageChops, ImageDraw
 
 PROJECT = Path(__file__).resolve().parents[1]
 SAMPLES = PROJECT / "示例数据"
-sys.path.insert(0, str(PROJECT.parent))
-from zhuifeng_common import font
+sys.path.insert(0, str(PROJECT))
+from microwave_hd import chart_font
 
 
 def text_mask(text, size):
     mask = Image.new("L", (1200, 60))
-    ImageDraw.Draw(mask).text((0, 0), text, font=font(size), fill=255, anchor="lt")
+    ImageDraw.Draw(mask).text((0, 0), text, font=chart_font(text, size), fill=255, anchor="lt")
     return mask.crop(mask.getbbox())
 
 

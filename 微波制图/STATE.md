@@ -7,7 +7,7 @@
 
 ## 1. 锁定基线与生效口径
 
-- **运行环境与测试**：独立仓库 `/Users/wuyun/Desktop/shenhanzhe/追风/自动追风`（`main` 分支，Python 统一用仓库根 `./.venv/bin/python` `3.13.3`）；离线单测 `微波制图/tests` 66 项（含跨平台启动器、缺包中文指引、经典横幅等比例 `native` 版式、白底四联诊断图与中文字体回退），macOS 全绿 0 失败。
+- **运行环境与测试**：独立仓库 `/Users/wuyun/Desktop/shenhanzhe/追风/自动追风`（`main` 分支，Python 统一用仓库根 `./.venv/bin/python` `3.13.3`）；离线单测 `微波制图/tests` 67 项（含跨平台启动器、缺包中文指引、经典横幅等比例 `native` 版式与弯曲弧无缝拼接、白底四联诊断图与中文字体回退），macOS 全绿 0 失败。
 - **多传感器支持口径**：GCOM-W `AMSR2`（`.h5`）、GOSAT-GW `AMSR3`（`.h5`）、GPM `GMI`（`.h5`）、DMSP `SSMIS`（`F16/F17/F18`，含 NOAA CLASS `.NS` 二进制 SDR 与 `.nc`）、WSF-M1 `MWI`（`.nc`）；支持 `PCT / H / V` 通道单幅原生色块图（`native`）与四联足迹重采样诊断图（`comparison`）。
 - **客观微波定心核心规则**：① 强切变微波定心采用 `V-H` 极化差 + 冰核钝化 + 同文件 `36.5 / 37 GHz` 低频穿透联合定心，抗深对流冰散射假中心偏移；② `--nrt` 裸露低层环流自动切换 `H` 通道并扩幅裁图；③ 与 `自动德法/center_fix.py` 协同提供无环中置信微波 ↔ `Δt = 0` 高置信 `vis_fix` 仲裁。
 - **跨平台字体与预览底座**：统一复用仓库根目录 `zhuifeng_common.py`（支持 `ZHUIFENG_FONT` 覆盖，依次回退 macOS `STHeiti/PingFang`、Windows `%WINDIR%\Fonts` `msyhbd/msyh/simhei`、Linux `NotoSansCJK/WenQuanYi`；看图按 `darwin / win32 / linux` 自动分发，失败仅提示保存路径不崩进程）。
@@ -19,7 +19,7 @@
 
 ## 3. 当前焦点与灵感暂存
 
-- **当前焦点（`--layout native` 经典风迷科研版式对齐完成，公开仓库 `auto-wind-chasing` 待推送就绪）**：单幅色块图已对齐为 `990×860` 1:1 等比例横幅画框、单行紧凑标题、十进制度短划虚线经纬网、默认 `≤ 225 K` 三位整数逐格密排（`luma < 65` 反白）与右侧竖排 `Brightness Temperature (K)` 色标轴；`Jelawat` 与单喇叭 `GMI` 两张 `175 km` 样图视觉核验 PASS，全仓单测全绿待推送。
+- **当前焦点（`--layout native` 经典风迷科研版式对齐与三项视觉精修完成，公开仓库 `auto-wind-chasing` 待推送就绪）**：单幅色块图已对齐为 `990×860` 1:1 等比例横幅画框、弯曲弧外凸侧无缝分割、默认 `≤ 225 K` 三位整数密排（`luma < 65 & max(RGB) < 140` 仅暗藏青冷核反白）、`chart_font` 紧凑西文/度数标注与右侧竖排 `Brightness Temperature (K)` 色标轴；两张 `175 km` 样图视觉核验全部 PASS，全仓单测全绿待推送。
 - **灵感暂存**：① 眼壁置换（ERC）期提取微波双/单眼墙结构分，为 `自动德法` 脚本外多源综合定强上层协同提供结构依据；② 视需求扩展更多极轨微波源的统一足迹核与色标微调。
 
 ## 4. 关键入口路径

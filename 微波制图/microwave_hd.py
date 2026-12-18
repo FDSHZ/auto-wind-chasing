@@ -4,12 +4,13 @@
 import argparse
 import json
 import math
+import os
 import sys
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from microwave_inputs import INSTRUMENTS, read_scene, sensor_key
 from pps_nrt import CACHE, fetch_overpass
@@ -384,8 +385,17 @@ def native_samples(swath, width, spacing_matched, instrument=None, size=None):
         distance = np.hypot(dx, dy)
         neighbors = np.isfinite(swath.tb[:, :-1]) & np.isfinite(swath.tb[:, 1:])
         adjacent = neighbors & (distance > 0) & (distance <= gap)
-        left[:, 1:] = np.where(adjacent, distance / 2, half_width)
-        right[:, :-1] = np.where(adjacent, distance / 2, half_width)
+        cx = np.divide(dx, distance, out=np.zeros_like(distance), where=adjacent)
+        cy = np.divide(dy, distance, out=np.zeros_like(distance), where=adjacent)
+        tx0, tx1 = tx[:, :-1], tx[:, 1:]
+        ty0, ty1 = ty[:, :-1], ty[:, 1:]
+        turn = np.maximum.reduce((abs(tx0 * ty1 - ty0 * tx1),
+                                  abs(tx0 * cy - ty0 * cx), abs(tx1 * cy - ty1 * cx)))
+        # Overlap the outside of bends so beam distance decides the shared edge.
+        extra = np.where(adjacent & (turn > 1e-6), (across_km / 2) * turn * 1.25 + 0.05 * distance, 0.0)
+        shared = np.where(adjacent, distance / 2 + extra, half_width)
+        left[:, 1:] = shared
+        right[:, :-1] = shared
     margin = max(5, math.hypot(max(half_width, gap / 2) if spacing_matched else half_width, across_km / 2))
     visible = ((abs(swath.x) <= width_x / 2 + margin) & (abs(swath.y) <= width_y / 2 + margin)
                & np.isfinite(swath.tb) & np.isfinite(tx) & np.isfinite(ty))
@@ -476,6 +486,35 @@ def draw_geo_grid(plot, width, center):
     return labels
 
 
+def chart_font(text, size, bold=False):
+    """Prefer proportional Latin glyphs for native chart text, including degrees."""
+    if os.environ.get("ZHUIFENG_FONT") or not all(ord(c) < 128 or c == "°" for c in text):
+        return font(size, bold)
+
+    if sys.platform == "darwin":
+        arial = "Arial Bold.ttf" if bold else "Arial.ttf"
+        candidates = [("/System/Library/Fonts/Helvetica.ttc", int(bold)),
+                      (f"/System/Library/Fonts/Supplemental/{arial}", 0)]
+    elif sys.platform == "win32":
+        folder = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        names = ("arialbd.ttf", "segoeuib.ttf") if bold else ("arial.ttf", "segoeui.ttf")
+        candidates = [(str(folder / name), 0) for name in names]
+    else:
+        root = Path("/usr/share/fonts/truetype")
+        dejavu = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+        liberation = "LiberationSans-Bold.ttf" if bold else "LiberationSans-Regular.ttf"
+        candidates = [(str(root / "dejavu" / dejavu), 0), (liberation, 0)]
+    for name, index in candidates:
+        try:
+            face = ImageFont.truetype(name, size, index=index)
+            # Some Helvetica versions load but fail to measure glyphs at 7 px.
+            face.getbbox(text)
+            return face
+        except OSError:
+            continue
+    return font(size, bold)
+
+
 def add_native_labels(plot, owner, samples, width, colors, cutoff):
     if cutoff is None:
         return 0
@@ -485,7 +524,7 @@ def add_native_labels(plot, owner, samples, width, colors, cutoff):
     # A box diagonal smaller than the sample spacing fits at any scan angle.
     fonts = []
     for size in range(20, 6, -1):
-        face = font(size)
+        face = chart_font("888", size)
         x0, y0, x1, y1 = face.getbbox("888")
         fonts.append((math.hypot(x1 - x0, y1 - y0), face))
     occupied = np.zeros(owner.shape, dtype=bool)
@@ -510,7 +549,7 @@ def add_native_labels(plot, owner, samples, width, colors, cutoff):
                 continue
             luma = float(np.dot(colors[idx], (0.2126, 0.7152, 0.0722)))
             draw.text((px, py), label, font=face, anchor="mm",
-                      fill="#ffffff" if luma < 65 else "#101014")
+                      fill="#ffffff" if luma < 65 and int(np.max(colors[idx])) < 140 else "#101014")
             area[:] = True
             count += 1
             break
@@ -549,12 +588,12 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
         title = "模拟眼墙  /  原始扫描色块"
     if annotation:
         title += "  " + " ".join(annotation.splitlines())
-    title_font = font(28)
+    title_font = chart_font(title, 28)
     while title_font.getlength(title) > plot_w and title_font.size > 1:
-        title_font = font(title_font.size - 1)
+        title_font = chart_font(title, title_font.size - 1)
     draw.text((plot_x + plot_w / 2, plot_y - 10), title, font=title_font, fill="black", anchor="mb")
     draw.rectangle((plot_x, plot_y, right, bottom), outline="black")
-    tick_font = font(18)
+    tick_font = chart_font("0°N", 18)
     for is_lon, pos, label in ticks:
         if is_lon:
             x = plot_x + round(pos)
@@ -584,7 +623,7 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
         draw.line((legend_right, y, legend_right + 6, y), fill="black")
         draw.text((legend_right + 10, y), f"{value:g}", font=tick_font, fill="black", anchor="lm")
     axis_title = "Brightness Temperature (K)"
-    axis_font = font(22)
+    axis_font = chart_font(axis_title, 22)
     x0, y0, x1, y1 = axis_font.getbbox(axis_title)
     mask = Image.new("L", (x1 - x0, y1 - y0))
     ImageDraw.Draw(mask).text((-x0, -y0), axis_title, font=axis_font, fill=255)
