@@ -6,13 +6,14 @@ from tempfile import TemporaryDirectory
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from itertools import groupby
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 import sys
 import json
 import re
 import shlex
 from pathlib import Path
 import struct
+import time
 
 import numpy as np
 
@@ -865,7 +866,7 @@ def structure(t, step, report):
     return rules.pattern_features(features, report)
 
 
-def measure(args, parser, interactive=False):
+def measure(args, parser, interactive=False, *, downloaded=None):
     base = Path(__file__).resolve().parent
     center = args.center
     step, radius = .5, 150
@@ -883,7 +884,10 @@ def measure(args, parser, interactive=False):
     else:
         extent = radius + (args.search if auto else 0)
         segments = hsd.required_segments(*hsd.grid(center, extent, 1))
-        time, paths = hsd.download(args.utc, args.band, segments, args.cache)
+        if downloaded and segments == downloaded[0]:
+            _, time, paths = downloaded
+        else:
+            time, paths = hsd.download(args.utc, args.band, segments, args.cache)
         if getattr(args, "live", False) and args.center_utc:
             hours = (time - rules.instant(args.center_utc)) / rules.HOUR
             if hours > 0:
@@ -1082,7 +1086,7 @@ def measure(args, parser, interactive=False):
             report["prerequisite"] = "已通过 12h 历史核验"
     report.update(diagnostics, center_source=source)
     stamp = utc.replace(":", "").replace(" ", "_").replace("-", "")
-    folder = (base / "出图" / args.storm if args.storm
+    folder = (PLOTS / args.storm if args.storm
               else base / ("出图" if interactive else "出图/测试"))
     if (interactive or args.storm) and utc != "LOCAL":
         stamp = rules.instant(utc).strftime("%Y%m%d_%H%M")
@@ -1143,8 +1147,7 @@ def interpolate_center(start, end, fraction):
     return [float(np.degrees(np.arctan2(z, np.hypot(x, y)))), float(np.degrees(np.arctan2(y, x)))]
 
 
-def missing_slots(rows, start, now):
-    margin = 1.5 * rules.HOUR
+def missing_slots(rows, start, now, margin=1.5 * rules.HOUR):
     if now - start <= rules.MAX_GAP_H * rules.HOUR:
         return
     if now - start > 48 * rules.HOUR:
@@ -1172,12 +1175,15 @@ def official_centers(storm):
 def catchup(args, parser, current):
     now = rules.instant(current["utc"])
     _, rows = rules.load_history(args.storm, args.history_file)
+    tracking = getattr(args, "track", False) or getattr(args, "watch", None) is not None
+    if tracking:
+        rows = [row for row in rows if not row.get("seeded")]
     anchor = center_fix.last_fix(rows, now)
     fills, images = [], {}
     if not anchor:
         return fills, images
     start = rules.instant(anchor["utc"])
-    slots = list(missing_slots(rows, start, now))
+    slots = list(missing_slots(rows, start, now, timedelta(0) if tracking else 1.5*rules.HOUR))
     centers = official_centers(args.storm) if slots and getattr(args, "official", False) else {}
     for slot in slots:
         nearest = min(centers, key=lambda time: abs(time-slot), default=None)
@@ -1193,8 +1199,8 @@ def catchup(args, parser, current):
         if frame is None:
             print(f"警告：{slot.isoformat()} 及临近时次缺帧，跳过回补", file=sys.stderr)
             continue
-        if getattr(args, "official", False):
-            align_slot(frame, slot)
+        if tracking or getattr(args, "official", False):
+            align_slot(frame, slot, options)
         fills.append(dict(frame_inputs(frame), ci_rule=args.ci_rule))
         if getattr(args, "no_land_rule", False):
             fills[-1]["no_land_rule"] = True
@@ -1315,9 +1321,13 @@ def replay_seed(source, wind):
     return [min((i/10 for i in range(10, 81)), key=lambda ci: abs(rules.table_value(table, ci)-wind))]
 
 
-def align_slot(report, slot):
+def align_slot(report, slot, args):
     if rules.instant(report["utc"]) != slot:
         report["image_utc"] = rules.stamp(report["utc"])
+        # A nearby scan can already have a separate dense archive image.
+        if not args.output:
+            name = f"{args.storm}_{slot:%Y%m%d_%H%M}_B{args.band:02}_BD.png"
+            report["png"] = str(PLOTS / args.storm / name)
     report["utc"] = rules.stamp(slot.isoformat())
 
 
@@ -1401,7 +1411,8 @@ def replay(args, parser, track):
             # JMA uses zero for TD fixes without a wind estimate.
             if wind is not None and wind > 0:
                 report.update(track_wind_kt=wind, track_source=track["source"])
-            finish_frame(frame, parser, report, field, directory, reset_history=frame.init)
+            finish_frame(frame, parser, report, field, directory, reset_history=frame.init,
+                         update_timeline=False)
             summary["processed_frames"] += 1
             last = {key: report[key] for key in ("FT", "CI", "pattern", "png")}
             last["center_source"] = report.get("center_source", "initial_guess")
@@ -1485,34 +1496,45 @@ def active_storm_id(fix):
     return suggested
 
 
+def needs_catchup(last, target):
+    return last is not None and rules.MAX_GAP_H*rules.HOUR < target-last <= 48*rules.HOUR
+
+
 def active_options(fix, storm):
     time = rules.instant(fix["utc"])
     slot = time.replace(hour=time.hour // 6 * 6, minute=0, second=0, microsecond=0)
     utc = rules.stamp(slot.isoformat())
     _, rows = rules.load_history(storm)
-    saved = any(not r.get("seeded") and abs(rules.instant(r["utc"])-slot) <= 1.5*rules.HOUR
-                for r in rows)
-    if saved:
-        prompt = f"最新整点 {utc} 已在档，[回车] 速览实时最新帧（不写正式档案） / 输入 r 重算该整点"
-    else:
-        prompt = f"[回车] 归档最新整点 {utc}（自动补齐漏帧） / 输入 l 仅速览实时最新帧"
-    options = shlex.split(input(prompt + "（可附加规则参数）："))
+    times = [rules.instant(r["utc"]) for r in rows if not r.get("seeded")]
+    last = max(times, default=None)
+    saved = any(abs(t-slot) <= .5*rules.HOUR for t in times)
+    status = f"最新实测 {rules.stamp(last.isoformat())}" if last else "尚未建档"
+    print(f"{status}，当前整点 {utc}（{'已在档' if saved else '未归档'}）")
+    options = shlex.split(input("[回车] 实况归档 / w [分钟] 前台盯盘（默认 30） / "
+                                "s 整点归档 / r 重算整点 / l 只读速览（可附加规则或定心参数）："))
     choice = ""
-    if options and options[0].lower() in ("l", "r"):
+    if options and options[0].lower() in ("w", "s", "r", "l"):
         choice = options.pop(0).lower()
-    if choice == "l" or (saved and not choice):
+    if choice == "l":
         return ["--live", "--center-utc", fix["utc"], *options]
-    anchor = center_fix.last_fix(rows, slot)
-    if (anchor and rules.MAX_GAP_H*rules.HOUR < slot-rules.instant(anchor["utc"]) <= 48*rules.HOUR
+    if choice == "w":
+        minutes = options.pop(0) if options and not options[0].startswith("--") else "30"
+        return ["--watch", minutes, "--center-utc", fix["utc"], *options]
+    if choice == "s" and saved:
+        print(f"{utc} 已在档，输入 r 可重算", file=sys.stderr)
+        return None
+    if (needs_catchup(last, slot if choice else time)
             and not any(f in options for f in ("--no-catchup", "--init", "--catchup"))):
         options.append("--catchup")
+    if not choice:
+        return ["--track", "--center-utc", fix["utc"], *options]
     return ["--utc", utc, *options]
 
 
 FIX_FLAGS = ("--auto-fix", "--no-auto-fix", "--ascat-fix", "--mw-fix", "--vis-fix")
 
 
-def interactive_args(entry, tracks=None):
+def interactive_args(entry, tracks=None, selected=None):
     if not entry.strip():
         return None
     if entry == "4":
@@ -1547,6 +1569,8 @@ def interactive_args(entry, tracks=None):
         if not 1 <= choice <= len(live["storms"]):
             raise ValueError("序号超出范围")
         fix = live["storms"][choice-1]
+        if selected is not None:
+            selected.update(fix)
         storm = active_storm_id(fix)
         args.extend(["--center", *map(str, fix["center"])])
     else:
@@ -1561,7 +1585,10 @@ def interactive_args(entry, tracks=None):
     if storm:
         args.extend(["--storm", storm])
     if entry == "1":
-        args.extend(active_options(fix, storm))
+        options = active_options(fix, storm)
+        if options is None:
+            return None
+        args.extend(options)
     elif storm:
         prompt = "可选规则参数（如 --manual-dt 4.5）："
         if not (rules.RECORDS / f"{storm}.json").exists():
@@ -1576,17 +1603,125 @@ def interactive_args(entry, tracks=None):
             if anchor and now - rules.instant(anchor["utc"]) > rules.MAX_GAP_H * rules.HOUR:
                 prompt = f"检测到距上次定位已超 {rules.MAX_GAP_H:g}h，可选规则参数（加 --catchup 自动补齐中间整点）："
         args.extend(shlex.split(input(prompt[:-1] + "，CCC 自动判断，可用 --ccc 或 --no-ccc 覆写，默认自动定心，可加 --no-auto-fix 或指定 --ascat-fix、--mw-fix、--vis-fix：")))
-    if (entry != "1" or "--live" in args) and not any(flag in args for flag in FIX_FLAGS):
+    default_fix = entry != "1" or any(mode in args for mode in ("--live", "--track", "--watch"))
+    if default_fix and not any(flag in args for flag in FIX_FLAGS):
         args.append("--auto-fix")
     return args
+
+
+def latest_advisory(storm, selected):
+    """Keep following the selected feed ID even if the archive has a custom name."""
+    try:
+        matches = []
+        for fix in hsd.active_storms()["storms"]:
+            if selected:
+                match = (fix["source"], fix["id"]) == (selected["source"], selected["id"])
+            else:
+                token = storm.partition("-")[0].upper()
+                number = hsd.normalize_storm_number(fix["id"], source=fix["source"], year=fix["utc"][:4])
+                match = (token == str(fix["id"]).upper() or (number and token in number.aliases)
+                         or active_storm_id(fix).casefold() == storm.casefold())
+            if match:
+                matches.append(fix)
+        return center_fix.last_fix(matches, datetime.max.replace(tzinfo=timezone.utc))
+    except Exception:
+        # A missing, malformed or unreachable feed must not interrupt tracking.
+        return None
+
+
+def tracking_anchor(args, advisory, rows):
+    limit = datetime.max.replace(tzinfo=timezone.utc)
+    local = center_fix.last_fix(center_fix.measured_rows(rows), limit)
+    explicit = dict(center=args.center, utc=args.center_utc) if args.center else None
+    anchors = [r for r in (explicit, advisory, local) if r]
+    if anchors:
+        return max(anchors, key=lambda r: rules.instant(r["utc"]))
+    # An unrefined prior guess can locate the scan but never supplies velocity.
+    return center_fix.last_fix((r for r in rows if not r.get("seeded")), limit)
+
+
+def track_frame(args, parser):
+    """Resolve one available scan before invoking any objective center fixes."""
+    advisory = latest_advisory(args.storm, args.selected)
+    anchor = tracking_anchor(args, advisory, center_fix.fix_history(args))
+    if not anchor:
+        if args.watch is not None:
+            return None
+        parser.error("没有可用定位，请指定 --center 和 --center-utc")
+
+    extent = 150 + (0 if args.no_auto_eye else args.search)
+    segments = hsd.required_segments(*hsd.grid(anchor["center"], extent, 1))
+    try:
+        when, paths = hsd.download("latest", 13, segments, args.cache)
+    except (OSError, HTTPException) as exc:
+        if args.watch is None or isinstance(exc, PermissionError):
+            raise
+        print(f"影像暂不可用，稍后重试：{exc}", file=sys.stderr)
+        return None
+    utc = rules.stamp(when.isoformat())
+    # Another invocation may have finished while the segments were downloading.
+    rows = center_fix.fix_history(args)
+    times = {rules.instant(r["utc"]) for r in rows if not r.get("seeded")}
+    last = max(times, default=None)
+    if args.watch is not None and last and (when-last).total_seconds() < args.watch*60:
+        return None
+    if when in times:
+        print(f"{args.storm} {utc} 已在档，跳过", file=sys.stderr)
+        return dict(storm=args.storm, utc=utc, skipped=True)
+
+    frame = argparse.Namespace(**vars(args))
+    frame.utc = utc
+    anchor = tracking_anchor(args, advisory, rows) or anchor
+    frame.center = anchor["center"]
+    hours = (when-rules.instant(anchor["utc"]))/rules.HOUR
+    if hours > 0:
+        motion = center_fix.estimate_motion(rows, when, frame.center)
+        frame.center = center_fix.pass_center(frame.center, motion, hours)
+    # The scan, not the menu's advisory time, determines the final gap.
+    frame.catchup = not (args.no_catchup or args.init) and needs_catchup(last, when)
+    report, field = measure(frame, parser, downloaded=(segments, when, paths))
+    finish_frame(frame, parser, report, field)
+    return report
+
+
+def watch(args, parser, *, sleep=None, max_cycles=None):
+    sleep = sleep or time.sleep
+    archived = cycles = 0
+    try:
+        while max_cycles is None or cycles < max_cycles:
+            cycles += 1
+            try:
+                report = track_frame(args, parser)
+            except (URLError, HTTPException, ConnectionError, TimeoutError, EOFError, struct.error) as exc:
+                print(f"影像暂不可用，稍后重试：{exc}", file=sys.stderr)
+                report = None
+            delay = 60
+            if report:
+                archived += 1 + len(report.get("backfilled", []))
+                args.init, args.seed = False, None
+                if args.selected or args.print_bulletin:
+                    print(report["bulletin"], file=sys.stderr)
+                print(json.dumps(report, ensure_ascii=False, allow_nan=False), flush=True)
+                # Avoid fetching every intermediate scan while the next one
+                # cannot be due yet. Poll once a minute during distribution lag.
+                age = (datetime.now(timezone.utc)-rules.instant(report["utc"])).total_seconds()
+                delay = max(60, args.watch*60 - max(0, age))
+            if max_cycles is None or cycles < max_cycles:
+                sleep(delay)
+    except KeyboardInterrupt:
+        print(f"已停止盯盘，本次已归档 {archived} 帧", file=sys.stderr)
+    return 0
 
 
 def main():
     base = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--utc", default="latest")
-    parser.add_argument("--center-utc", help="实时速览初猜位置对应的 UTC")
+    parser.add_argument("--center-utc", help="初猜位置对应的 UTC")
     parser.add_argument("--live", action="store_true", help="只读速览最新影像")
+    parser.add_argument("--track", action="store_true", help="归档最新 B13 实况")
+    parser.add_argument("--watch", nargs="?", const=30, type=int, metavar="MINUTES",
+                        help="前台持续归档，间隔为 10 分钟的正整数倍（默认 30）")
     parser.add_argument("--rename", nargs=2, metavar=("旧ID", "新ID"))
     parser.add_argument("--center", nargs=2, type=float)
     parser.add_argument("--interactive", help="1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘，"
@@ -1634,6 +1769,23 @@ def main():
 
     def parse_args(options=None):
         args = parser.parse_args(options)
+        tracking = args.track or args.watch is not None
+        if args.watch is not None and (args.watch <= 0 or args.watch % 10):
+            parser.error("--watch 间隔须为 10 分钟的正整数倍")
+        if tracking:
+            if (not args.storm or (args.track and args.watch is not None) or args.live
+                    or args.local or args.rename or args.replay is not None or args.timeline is not None
+                    or args.interactive is not None):
+                parser.error("--track、--watch 需要 --storm，且与其他任务模式互斥")
+            if args.band != 13 or args.dry_run or args.history_file or args.output:
+                parser.error("--track、--watch 仅支持 B13 正式归档，不能试算、读取外部历史或自定输出")
+            if not 0 <= args.search <= 100:
+                parser.error("搜眼范围须为 0–100 nmi")
+            if args.center and not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180):
+                parser.error("请检查初猜经纬度")
+            if bool(args.center) != bool(args.center_utc):
+                parser.error("实况初猜需同时给出 --center 和 --center-utc")
+            args.utc = "latest"
         if args.timeline is not None and (args.interactive is not None or args.replay is not None
                 or args.rename or args.live or args.catchup or args.local or args.dry_run or args.history_file):
             parser.error("--timeline 仅用于单独重画正式档案")
@@ -1645,6 +1797,7 @@ def main():
             if not args.storm or args.replay is not None or args.local or args.catchup or args.init:
                 parser.error("--live 需要 --storm，不能与 --replay、--local、--catchup 或 --init 同用")
             args.utc, args.dry_run = "latest", True
+        if tracking or args.live:
             if not (args.ascat_fix or args.mw_fix or args.vis_fix):
                 args.auto_fix = True
         if args.no_catchup:
@@ -1698,9 +1851,10 @@ def main():
     interactive = args.interactive is not None
     active = args.interactive == "1"
     preview = args.preview
+    selected = {}
     if interactive:
         with redirect_stdout(sys.stderr):
-            options = interactive_args(args.interactive, tracks)
+            options = interactive_args(args.interactive, tracks, selected)
         if options is None:
             return
         if args.no_catchup:
@@ -1722,6 +1876,18 @@ def main():
         print(json.dumps(rename_storm(*args.rename), ensure_ascii=False))
         return
     args.official = active and not args.live
+    args.selected = selected
+    if args.watch is not None:
+        return watch(args, parser)
+    if args.track:
+        report = track_frame(args, parser)
+        if not report.get("skipped"):
+            if interactive or args.print_bulletin:
+                print(report["bulletin"], file=sys.stderr)
+            if preview or args.preview:
+                open_preview(report["png"])
+        print(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False))
+        return
     if args.replay is not None:
         summary = replay(args, parser, tracks[args.replay])
         print(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False))
@@ -1757,7 +1923,7 @@ def main():
         report, t = measure_replay(args, parser, slot)
         if report is None:
             raise FileNotFoundError("整点及邻近影像均缺帧")
-        align_slot(report, slot)
+        align_slot(report, slot, args)
     else:
         report, t = measure(args, parser, interactive)
     if report is None:
@@ -1770,7 +1936,7 @@ def main():
         open_preview(report["png"])
 
 
-def finish_frame(args, parser, report, t, directory=None, *, reset_history=False):
+def finish_frame(args, parser, report, t, directory=None, *, reset_history=False, update_timeline=True):
     panel = report.pop("_panel", None)
     if args.storm:
         inputs = {k: vars(args)[k] for k in ("bf", "manual_dt",
@@ -1791,6 +1957,10 @@ def finish_frame(args, parser, report, t, directory=None, *, reset_history=False
         apply_row(report, row, args.storm)
         if args.catchup:
             report["backfilled"] = [rules.stamp(item["utc"]) for item in fills]
+        if update_timeline and not (args.dry_run or args.history_file or directory):
+            timeline = redraw_timeline(args.storm)
+            if timeline:
+                report["timeline_png"] = str(timeline)
     else:
         report["bulletin"] = rules.format_bulletin(report)
     path = Path(report["png"])

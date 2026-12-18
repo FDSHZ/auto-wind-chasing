@@ -206,6 +206,7 @@ class LandArchive(unittest.TestCase):
                     argv.append("--no-land-rule")
                 with (patch.object(sys, "argv", argv), patch.object(sys, "stdout", StringIO()),
                       patch.object(rules, "RECORDS", Path(folder)), patch.object(dt.plot, "render"),
+                      patch.object(dt, "PLOTS", Path(folder) / "出图"),
                       patch.object(dt, "measure", return_value=frame(12)),
                       patch.object(dt, "measure_replay", return_value=frame(6))):
                     dt.main()

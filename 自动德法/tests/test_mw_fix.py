@@ -60,7 +60,7 @@ class Microwave(unittest.TestCase):
         pps.fetch_overpass.side_effect = search
         with patch.dict(center_fix._PPS_CACHE, clear=True), patch.object(center_fix, "monotonic") as clock, patch.object(
                 center_fix, "search_windows", side_effect=lambda now, center, *_: [(now, center, 1)]*2):
-            for stamp, email, expected in [(0, "a", 5), (10, "b", 10), (179, "a", 10), (180, "a", 15)]:
+            for stamp, email, expected in [(0, "a", 5), (10, "b", 10), (899, "a", 10), (900, "a", 15)]:
                 clock.return_value = stamp
                 pps.pps_email.return_value = email
                 utc = (rules.instant(self.args.utc) + stamp*rules.HOUR).isoformat()

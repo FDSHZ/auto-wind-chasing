@@ -252,7 +252,7 @@ class Cascade(unittest.TestCase):
         with (patch.object(hsd, "active_storms", return_value=live), redirect_stdout(StringIO()),
               patch.object(rules, "load_history", return_value=(None, [])),
               patch("builtins.input", side_effect=["1", "", ""])):
-            self.assertNotIn("--auto-fix", dt.interactive_args("1"))
+            self.assertIn("--auto-fix", dt.interactive_args("1"))
         with patch("builtins.input", side_effect=[self.args.utc+" 15 140", ""]):
             self.cli("--interactive", "file.DAT", "--no-auto-fix")
         self.assertEqual(self.order(), [])

@@ -140,7 +140,7 @@ def _pps_listings(pps):
                     except (OSError, HTTPException, ValueError, RuntimeError):
                         # Retry failed directories through the normal search error handling.
                         continue
-            _PPS_CACHE[email] = monotonic() + 180, listings
+            _PPS_CACHE[email] = monotonic() + 900, listings
 
         def listing(path):
             return listings[path].copy() if path in listings else original(path)

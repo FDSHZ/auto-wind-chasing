@@ -29,6 +29,7 @@ CACHE = BASE / "缓存/ascat"
 API = "https://api.eumetsat.int"
 PRODUCT = "EO:EUM:DAT:METOP:OSI-104"
 _TOKEN_CACHE = {}
+_QUERY_CACHE = {}
 
 
 def credentials():
@@ -88,11 +89,26 @@ def boxes(center):
 
 
 def query(now, hours, bbox):
-    def stamp(h):
-        return (now+timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    params = dict(format="json", pi=PRODUCT, dtstart=stamp(-hours), dtend=stamp(hours),
-                  bbox=",".join(map(str, bbox)), c=100)
-    return json.loads(request(API+"/data/search-products/2.0.0/os?"+urlencode(params)))["features"]
+    # Cover the next ten-minute scan and small center shifts. retrieve() still
+    # checks the actual swath and observation time against the original window.
+    west, south, east, north = bbox
+    clock = time.monotonic()
+    for key, (expires, features) in list(_QUERY_CACHE.items()):
+        if clock >= expires:
+            del _QUERY_CACHE[key]
+            continue
+        start, span, (w, s, e, n) = key
+        if (span == hours and start <= now <= start + timedelta(seconds=900)
+                and w <= west and s <= south and e >= east and n >= north):
+            return features.copy()
+    area = (max(-180, west-.25), max(-90, south-.25), min(180, east+.25), min(90, north+.25))
+    window = timedelta(hours=hours)
+    params = dict(format="json", pi=PRODUCT, dtstart=(now-window).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  dtend=(now+window+timedelta(seconds=900)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  bbox=",".join(map(str, area)), c=100)
+    features = json.loads(request(API+"/data/search-products/2.0.0/os?"+urlencode(params)))["features"]
+    _QUERY_CACHE[now, hours, area] = time.monotonic()+900, features
+    return features.copy()
 
 
 def unpack(data):
@@ -299,10 +315,13 @@ def analyze(fields, center, search_km, fallback):
 
 def candidates(now, center, hours):
     found = {}
+    window = timedelta(hours=hours)
     for bbox in boxes(center):
         for feature in query(now, hours, bbox):
             dates = feature["properties"]["date"].split("/")
             start, end = instant(dates[0]), instant(dates[-1])
+            if start > now+window or end < now-window:
+                continue
             found[feature["id"]] = (start+(end-start)/2, start, end)
     return sorted(found.items(), key=lambda pair: abs(pair[1][0]-now))
 

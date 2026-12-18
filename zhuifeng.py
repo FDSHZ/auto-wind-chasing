@@ -22,7 +22,16 @@ def run_dvorak(options, entry):
         args.append("--auto-fix" if options.auto_fix else "--no-auto-fix")
     if not options.no_preview:
         args.append("--preview")
-    return subprocess.run([*args, "--print-bulletin", "--interactive", entry]).returncode
+    args.extend(["--print-bulletin", "--interactive", entry])
+    if entry == "1":
+        # Both processes receive Ctrl+C. Let the foreground watch print its
+        # archive count and exit instead of killing it in subprocess.run().
+        with subprocess.Popen(args) as process:
+            try:
+                return process.wait()
+            except KeyboardInterrupt:
+                return process.wait()
+    return subprocess.run(args).returncode
 
 
 def storm_args(command):

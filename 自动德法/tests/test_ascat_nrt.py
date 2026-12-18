@@ -99,6 +99,23 @@ class Retrieval(unittest.TestCase):
         self.args = SimpleNamespace(storm="test", history_file=None, center=[15, 140],
                                     search=50, ascat_hours=5.)
 
+    def test_query_cache_window_and_expiry(self):
+        box = a.boxes(self.args.center)[0]
+        shifted = a.boxes([15.1, 140.1])[0]
+        with (patch.dict(a._QUERY_CACHE, clear=True), patch.object(a.time, "monotonic", return_value=0) as clock,
+              patch.object(a, "request", return_value='{"features":[]}') as request):
+            self.assertEqual(a.query(self.now, 5, box), [])
+            clock.return_value = 899
+            self.assertEqual(a.query(self.now+rules.HOUR/6, 5, shifted), [])
+            request.assert_called_once()
+            clock.return_value = 900
+            a.query(self.now, 5, box)
+            self.assertEqual(request.call_count, 2)
+            a.query(self.now+rules.HOUR, 5, box)
+            a.query(self.now, 3, box)
+            a.query(self.now, 5, a.boxes([17, 142])[0])
+            self.assertEqual(request.call_count, 5)
+
     def test_token_lifetime(self):
         pair, other = ("key", "secret"), ("key", "other")
         with patch.dict(a._TOKEN_CACHE, clear=True), patch.object(

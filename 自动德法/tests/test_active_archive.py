@@ -8,16 +8,18 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import dvorak_dt as dt
+import center_fix
 import dvorak_plot as plot
 import hsd_inputs as hsd
 import dvorak_rules as rules
+import zhuifeng
 
 
 SLOT = rules.instant("2025-10-14T06:00Z")
@@ -35,8 +37,8 @@ class Archive(unittest.TestCase):
         self.enterContext(patch.object(dt, "PLOTS", self.plots))
         self.render = self.enterContext(patch.object(plot, "render"))
         self.fix = dict(source="JTWC", id="29W", name="CHAMPI", utc=at(3), center=[15, 140])
-        self.enterContext(patch.object(hsd, "active_storms",
-                                       return_value=dict(status="ok", storms=[self.fix])))
+        self.feed = self.enterContext(patch.object(hsd, "active_storms",
+                                                   return_value=dict(status="ok", storms=[self.fix])))
         self.path = self.root / "X.json"
         self.md = self.root / "X_报文.md"
 
@@ -93,23 +95,36 @@ class Archive(unittest.TestCase):
         self.assertIsNone(dt.interactive_args(""))
 
     def test_menu(self):
+        for choice, minutes in [("w", "30"), ("W 10", "10"), ("w 60", "60")]:
+            options = self.menu(choice+" --vis-fix")
+            self.assertEqual(options[options.index("--watch")+1], minutes)
+            self.assertEqual(options[options.index("--center-utc")+1], at(3))
+            self.assertIn("--vis-fix", options)
         for gap, enabled in [(7.5, False), (8, True), (48, True), (49, False)]:
-            self.save(dict(utc=at(-gap), center=[15, 140]), dict(utc=at(0), seeded=True))
+            self.save(dict(utc=at(3-gap), center=[15, 140]), dict(utc=at(0), seeded=True))
             options = self.menu()
-            self.assertEqual(options[options.index("--utc")+1], at(0))
+            self.assertIn("--track", options)
+            self.assertEqual(options[options.index("--center-utc")+1], at(3))
             self.assertEqual("--catchup" in options, enabled)
             self.assertNotIn("--catchup", self.menu("--no-catchup"))
+            self.assertNotIn("--catchup", self.menu("--init"))
             self.assertIn("--live", self.menu("L"))
-        self.save(dict(utc=at(-1.5), center=[15, 140]))
-        self.assertIn("--live", self.menu())
-        self.assertIn("--auto-fix", self.menu())
-        self.assertNotIn("--live", self.menu("R"))
-        self.assertNotIn("--auto-fix", self.menu("R"))
+        for offset in (-.5, 0, .5, -2/3, 2/3, 1.5):
+            self.save(dict(utc=at(offset), center=[15, 140]))
+            self.assertIn("--track", self.menu())
+            with redirect_stderr(StringIO()):
+                self.assertEqual(self.menu("s") is None, abs(offset) <= .5)
+            options = self.menu("R")
+            self.assertEqual(options[options.index("--utc")+1], at(0))
+            self.assertNotIn("--auto-fix", options)
 
     def test_archive_fix_options(self):
-        for option, outer, enabled in [("", [], False), ("--auto-fix", [], True),
-                                       ("", ["--auto-fix"], True), ("l --no-auto-fix", [], False)]:
+        for option, outer, enabled in [("", [], True), ("--auto-fix", [], True), ("s", [], False),
+                                       ("", ["--auto-fix"], True), ("l --no-auto-fix", [], False),
+                                       ("--no-auto-fix", [], False), ("--mw-fix", [], False),
+                                       ("w --vis-fix", [], False), ("w", [], True)]:
             with (patch("builtins.input", side_effect=["1", "X", option]),
+                  patch.object(hsd, "download", return_value=(SLOT, ["frame"])),
                   patch.object(dt, "measure", side_effect=RuntimeError("stop")) as measure,
                   self.assertRaisesRegex(RuntimeError, "stop")):
                 self.cli("--interactive", "1", *outer)
@@ -163,13 +178,139 @@ class Archive(unittest.TestCase):
                 raise HTTPError("", 404, "", {}, None)
             return dict(utc=args.utc, center=args.center, pattern="curved", CF=3., png="test.png"), None
 
-        with patch.object(dt, "measure", side_effect=measure), patch("builtins.input", side_effect=["1", "X", ""]):
+        with patch.object(dt, "measure", side_effect=measure), patch("builtins.input", side_effect=["1", "X", "s"]):
             report = self.cli("--interactive", "1")
         self.assertEqual(calls, [at(0), at(-1/6), at(-6), at(-6-1/6)])
         self.assertEqual(report["backfilled"], [at(-6)])
+        self.assertEqual(Path(report["png"]), self.plots / "X/X_20251014_0600_B13_BD.png")
         rows = rules.load_history("X")[1]
         self.assertEqual([r["utc"] for r in rows], [at(-12), at(-6), at(0)])
         self.assertEqual(rows[-1]["inputs"]["image_utc"], at(-1/6))
+
+    def scans(self, *hours):
+        times = iter(hours)
+
+        def download(utc, band, segments, cache):
+            self.assertEqual(band, 13)
+            when = next(times) if utc == "latest" else (rules.instant(utc)-SLOT)/rules.HOUR
+            if isinstance(when, Exception):
+                raise when
+            return SLOT+when*rules.HOUR, ["frame"]
+
+        self.enterContext(patch.object(hsd, "required_segments", return_value=[4]))
+        self.enterContext(patch.object(hsd, "read_hsd", return_value=({"band_num": 13}, None)))
+        self.enterContext(patch.object(hsd, "sample", return_value=np.zeros((5, 5))))
+        self.enterContext(patch.object(dt, "find_eye", return_value=[]))
+        self.enterContext(patch.object(dt, "eye", return_value=None))
+        self.enterContext(patch.object(dt, "classify", side_effect=lambda *a: dict(pattern="curved", CF=3.)))
+        self.enterContext(patch.object(dt, "structure", return_value=None))
+        return self.enterContext(patch.object(hsd, "download", side_effect=download))
+
+    def test_track_center_and_timeline(self):
+        self.path = self.root / "202529W.json"
+        self.scans(4, 5, 6)
+        for local, explicit, origin, hours in [
+                (2, 1, [15, 140], 1), (4, 1, [15, 135], 1), (4, 5, [15, 142], 1)]:
+            self.save(dict(utc=at(local-6), center=[15, 125], FT=3., CI=3.),
+                      dict(utc=at(local), center=[15, 135], FT=3., CI=3.))
+            result = self.cli("--track", "--storm", "202529W", "--no-auto-fix",
+                              "--center", "15", "142", "--center-utc", at(explicit))
+            x, y = hsd.local_xy(*result["input_center"], *origin)
+            self.assertGreater(x, 0)
+            self.assertAlmostEqual(np.hypot(x, y), hours*65)
+            path = self.plots / "202529W/202529W_强度曲线.png"
+            self.assertEqual(result["timeline_png"], str(path))
+            self.assertTrue(path.is_file())
+        self.assertEqual(Path(result["png"]), self.plots / "202529W/202529W_20251014_1200_B13_BD.png")
+
+    def test_track_duplicate_skips_measurement(self):
+        self.scans(1, 1)
+        flags = ["--track", "--storm", "X", "--center", "15", "140", "--center-utc", at(0)]
+        self.save(dict(utc=at(1), seeded=True, FT=3.))
+        self.assertNotIn("timeline_png", self.cli(*flags, "--no-auto-fix"))
+        before = self.path.read_bytes()
+        with (patch.object(dt, "measure") as measure, patch.object(center_fix, "ascat_fix") as ascat,
+              patch.object(center_fix, "microwave_fix") as mw, patch.object(center_fix, "vis_fix") as vis):
+            self.assertEqual(self.cli(*flags), dict(storm="X", utc=at(1), skipped=True))
+            for method in (measure, ascat, mw, vis):
+                method.assert_not_called()
+        self.assertEqual(before, self.path.read_bytes())
+
+    def test_track_catchup_uses_actual_image_time(self):
+        self.scans(7.5, 8, 8, 8, 49)
+        for flags, fills in [([], []), ([], [at(6)]), (["--no-catchup"], []), (["--init"], []), ([], [])]:
+            self.save(dict(utc=at(0), center=[15, 140], FT=3., CI=3.))
+            result = self.cli("--track", "--storm", "X", "--no-auto-fix", *flags)
+            self.assertEqual(result.get("backfilled", []), fills)
+            self.assertEqual([r["utc"] for r in rules.load_history("X")[1]][1:-1], fills)
+
+    def test_track_rechecks_history_after_download(self):
+        def download(*args):
+            self.save(dict(utc=at(0), center=[15, 140], FT=3., CI=3.))
+            return SLOT, ["frame"]
+
+        with (patch.object(hsd, "download", side_effect=download), patch.object(dt, "measure") as measure):
+            result = self.cli("--track", "--storm", "X", "--center", "15", "140", "--center-utc", at(-1))
+        self.assertTrue(result["skipped"])
+        measure.assert_not_called()
+
+    def test_watch_wait_refresh_and_interrupt(self):
+        self.save(dict(utc=at(-6), center=[15, 130], FT=3., CI=3.),
+                  dict(utc=at(0), center=[15, 140], FT=3., CI=3.))
+        download = self.scans(1/6, 1/3, FileNotFoundError(), 1/3, .5, .5, 1)
+        self.feed.side_effect = [OSError(), ValueError(), {}, dict(storms=[]), OSError(),
+                                 dict(storms=[]), dict(storms=[dict(self.fix, id="X", utc=at(1))])]
+        out, err = StringIO(), StringIO()
+        argv = ["dt", "--watch", "--storm", "X", "--preview", "--no-auto-fix"]
+        with (patch.object(sys, "argv", argv), redirect_stdout(out), redirect_stderr(err),
+              patch.object(dt.time, "sleep", side_effect=[None]*6+[KeyboardInterrupt()]) as sleep,
+              patch.object(dt, "open_preview") as preview):
+            self.assertEqual(dt.main(), 0)
+        self.assertEqual((self.feed.call_count, download.call_count, sleep.call_count), (7, 7, 7))
+        preview.assert_not_called()
+        reports = [json.loads(line) for line in out.getvalue().splitlines()]
+        self.assertEqual([r["utc"] for r in reports], [at(.5), at(1)])
+        self.assertAlmostEqual(np.hypot(*hsd.local_xy(*reports[0]["input_center"], 15, 140)), 32.5)
+        self.assertEqual(reports[1]["input_center"], self.fix["center"])
+        self.assertIn("已归档 2 帧", err.getvalue())
+        self.assertEqual(self.render.call_count, 2)
+
+    def test_launcher_waits_for_watch_on_interrupt(self):
+        with patch.object(subprocess, "Popen") as launch:
+            child = launch.return_value.__enter__.return_value
+            child.wait.side_effect = [KeyboardInterrupt(), 0]
+            self.assertEqual(zhuifeng.run_dvorak(Namespace(auto_fix=None, no_preview=False), "1"), 0)
+            self.assertEqual(child.wait.call_count, 2)
+
+    def test_watch_first_scan_and_custom_id(self):
+        self.scans(3, 3, 3+1/6)
+        self.feed.side_effect = [dict(status="ok", storms=[self.fix]), OSError(), {},
+                                 dict(storms=[dict(self.fix, utc=at(3+1/6), center=[16, 140])])]
+        pause = Mock()
+        loop = dt.watch
+        with (patch("builtins.input", side_effect=["1", "X", "w 10 --no-auto-fix --init"]),
+              patch.object(dt, "watch", side_effect=lambda *a: loop(*a, sleep=pause, max_cycles=3)),
+              patch.object(sys, "argv", ["dt", "--interactive", "1", "--preview"]),
+              patch.object(dt, "open_preview") as preview, redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+            self.assertEqual(dt.main(), 0)
+        preview.assert_not_called()
+        self.assertEqual(pause.call_count, 2)
+        rows = rules.load_history("X")[1]
+        self.assertEqual([r["center"] for r in rows], [[15, 140], [16, 140]])
+        self.assertEqual([r["inputs"]["init"] for r in rows], [True, False])
+
+    def test_track_watch_validation(self):
+        for mode in ("--track", "--watch"):
+            with self.assertRaises(SystemExit):
+                self.cli(mode)
+            for flags in (["--replay", "2630"], ["--local", "file"], ["--live"], ["--rename", "X", "Y"],
+                          ["--timeline", "X"], ["--dry-run"], ["--history-file", "file"], ["--band", "7"]):
+                with self.assertRaises(SystemExit):
+                    self.cli(mode, "--storm", "X", *flags)
+        for invalid in ("0", "-10", "15", "1.5", "--track"):
+            with self.assertRaises(SystemExit):
+                self.cli("--watch", invalid, "--storm", "X")
+        self.feed.assert_not_called()
 
     def test_live(self):
         self.save(dict(utc=at(-6), center=[15, 130], FT=3., CI=3.),

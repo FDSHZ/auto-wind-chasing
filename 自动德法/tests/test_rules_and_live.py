@@ -395,6 +395,7 @@ class Catchup(unittest.TestCase):
         self.raw = json.dumps([dict(utc=at(0), FT=4, center=[12, 120])])
         self.path.write_text(self.raw, encoding="utf-8")
         self.mock(r, "RECORDS", directory)
+        self.mock(dt, "PLOTS", directory / "出图")
         self.download = self.mock(h, "download")
         self.download.side_effect = lambda utc, *args: (r.instant(utc), ["fixture"])
         self.mock(h, "read_hsd").return_value = (dict(band_num=13), None)
