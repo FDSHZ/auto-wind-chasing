@@ -252,6 +252,7 @@ class Replay(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(rules, "RECORDS", self.folder))
+        self.enterContext(patch.object(dt, "PLOTS", self.folder / "出图"))
         self.fetch = self.enterContext(patch.object(hsd, "replay_track"))
         self.measure = self.enterContext(patch.object(dt, "measure", side_effect=self.frame))
         self.render = self.enterContext(patch.object(plot, "render"))
@@ -272,6 +273,30 @@ class Replay(unittest.TestCase):
             dt.main()
         self.logs = err.getvalue()
         return json.loads(out.getvalue(), parse_constant=self.fail)
+
+    def test_archived_timeline_and_offline_redraw(self):
+        data = track(point(0, 55), point(6, 50))
+        path = dt.PLOTS / "ReplayTest/ReplayTest_强度曲线.png"
+        first = self.execute(track(point(0, 55)), "--replay", "2630")
+        self.assertNotIn("timeline_png", first)
+        self.assertFalse(path.exists())
+        summary = self.execute(data, "--replay", "2630", "--preview")
+        self.assertEqual(summary["skipped_frames"], 1)
+        self.assertEqual(summary["timeline_png"], str(path))
+        self.preview.assert_called_once_with(summary["last_frame"]["png"])
+        original = path.read_bytes()
+        self.assertTrue(original.startswith(b"\x89PNG"))
+        records = [self.folder / name for name in ("ReplayTest.json", "ReplayTest_报文.md")]
+        before = [p.read_bytes() for p in records]
+        path.unlink()
+        self.assertEqual(self.execute(data, "--replay", "2630")["timeline_png"], str(path))
+        self.assertEqual(path.read_bytes(), original)
+        path.unlink()
+        self.fetch.reset_mock()
+        self.assertEqual(self.execute(None, "--timeline", "ReplayTest"), dict(timeline_png=str(path)))
+        self.fetch.assert_not_called()
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual([p.read_bytes() for p in records], before)
 
     def test_seeding(self):
         for i, (source, wind, eye, expected) in enumerate([
@@ -430,7 +455,8 @@ class Replay(unittest.TestCase):
     def test_dry_run(self):
         data = track(point(0, 55), point(6, 55))
         with patch.object(rules, "analyze", wraps=rules.analyze) as analyze:
-            self.execute(data, "--replay", "2630", "--dry-run")
+            result = self.execute(data, "--replay", "2630", "--dry-run")
+        self.assertNotIn("timeline_png", result)
         self.assertEqual(len(analyze.call_args.args[0]), 5)
         self.assertEqual(list(self.folder.iterdir()), [])
 
@@ -439,6 +465,8 @@ class Replay(unittest.TestCase):
         path = self.folder / "old.json"
         path.write_text(json.dumps(records), encoding="utf-8")
         result = self.execute(track(point(0), point(6), point(12)), "--replay", "2630", "--history-file", str(path))
+        self.assertNotIn("timeline_png", result)
+        self.assertFalse(dt.PLOTS.exists())
         self.assertEqual(result["skipped_frames"], 1)
         self.assertIn("[1/3] 跳过已完成", self.logs)
         self.assertEqual(result["processed_frames"], 2)

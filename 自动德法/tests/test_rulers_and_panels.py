@@ -2,6 +2,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -21,27 +22,55 @@ import hsd_inputs as hsd
 
 
 class Rulers(unittest.TestCase):
+    def test_independent_import(self):
+        # A stub plot module cannot add the project root on dvorak_dt's behalf.
+        script = """import sys, types
+sys.path.insert(0, sys.argv[1])
+sys.modules["dvorak_plot"] = types.ModuleType("dvorak_plot")
+import dvorak_dt, zhuifeng_common
+print(zhuifeng_common.__file__)
+"""
+        base = Path(dt.__file__).resolve().parent
+        with TemporaryDirectory() as folder:
+            result = subprocess.run([sys.executable, "-I", "-X", "utf8", "-c", script, str(base)],
+                                    cwd=folder, capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(Path(result.stdout.strip()), base.parent / "zhuifeng_common.py")
+
     def test_eye_tracking_footer(self):
         draw_text = ImageDraw.ImageDraw.text
         labels = []
 
         def capture(draw, xy, text, *args, **kwargs):
-            if xy == (60, 1061):
+            if 1054 < xy[1] < 1198:
                 bounds = draw.textbbox(xy, text, font=kwargs["font"], anchor=kwargs["anchor"])
                 labels.append((text, bounds))
             return draw_text(draw, xy, text, *args, **kwargs)
 
         with TemporaryDirectory() as folder, patch.object(ImageDraw.ImageDraw, "text", capture):
             for ea in (.5, 0., -.5, None):
+                labels.clear()
                 data = dict(utc=UTC, center=[15, 130], pattern="eye", CF=5.5+(ea or 0), E=5.5, EA=ea)
                 report = dict(band=13, center_source="ir_eye")
                 dt.apply_row(report, rules.analyze([], data), "S1")
                 plot.render(Path(folder)/"eye.png", R, data["center"], .5, report)
-                text, bounds = labels.pop()
-                kind = "眼型" if ea is None else f"眼型 (E 5.5 / EA {ea:+.1f})"
-                self.assertEqual(" ".join(text.split()), kind + f" DT {report['DT']:.1f} "
-                                 f"连续 FT {report['FT_cont']:.2f} FT {report['FT']:.1f} CI {report['CI']:.1f}")
-                self.assertLessEqual(bounds[2], 1245)
+                texts = [" ".join(text.split()) for text, _ in labels]
+                self.assertEqual(texts[:2], ["眼型", "" if ea is None else f"E 5.5 / EA {ea:+.1f}"])
+                self.assertEqual(texts[3:7], [f"DT {report['DT']:.1f}", f"连续 FT {report['FT_cont']:.2f}",
+                                             f"FT {report['FT']:.1f}", f"CI {report['CI']:.1f}"])
+                self.assertEqual(texts[7:], [f"1-min {report['wind_1min_kt']} kt",
+                                             f"JMA 10-min {report['wind_jma_10min_kt']} kt",
+                                             f"Koba MSLP {report['mslp_koba_hpa']} hPa", "CI 规则 beven"])
+                for (_, bounds), edge in zip(labels, [208, 912, 1208] + [320, 616, 912, 1208]*2):
+                    self.assertLess(bounds[2], edge)
+
+    def test_single_measurement_table(self):
+        draw = ImageDraw.Draw(Image.new("RGB", (1232, 1230), "white"))
+        with patch.object(plot, "label", wraps=plot.label) as labels:
+            plot.draw_table(draw, dict(pattern="shear", CF=2.5, distance_nmi=40.))
+        texts = [" ".join(call.args[3].split()) for call in labels.call_args_list]
+        self.assertIn("RAW-DT / CF 2.5", texts)
+        self.assertIn("中心在对流边缘外 40.0 nmi", texts)
 
     def assert_ruler_draws(self, result):
         tile = Image.new("RGB", (900, 900))
@@ -111,6 +140,62 @@ class Rulers(unittest.TestCase):
         self.assertEqual(result["ruler"], fallback["ruler"])
 
 
+class Timeline(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(TemporaryDirectory())) / "S1/强度曲线.png"
+
+    def test_jma_pairs_axis_and_intervals(self):
+        rows = [dict(utc="2026-06-01T18:00Z", CI=8, FT=8, seeded=True),
+                dict(utc=UTC, CI=2, FT=2, center=[15, 140],
+                     inputs=dict(track_source="jma", track_wind_kt=40)),
+                dict(utc="2026-06-02T06:00Z", CI=2.5, FT=2.5, pattern="eye", center=[31, 116],
+                     inputs=dict(track_source="jma", track_wind_kt=35)),
+                dict(utc="2026-06-02T12:00Z", CI=2.5, FT=1.5, ccc=True,
+                     inputs=dict(track_source="jma", track_wind_kt=0)),
+                dict(utc="2026-06-02T18:00Z", FT=3)]
+        with patch.object(plot, "label", wraps=plot.label) as labels:
+            plot.render_timeline(self.path, "S1", rows[::-1])
+        seen = {c.args[3]: c.args[1:3] for c in labels.call_args_list}
+        self.assertIn("风速  /  JMA 10-min kt", seen)
+        self.assertIn(rules._wind_summary("10m", [(36, 40), (43, 35)]), seen)
+        self.assertIn(plot.DISCLAIMER, seen)
+        self.assertAlmostEqual(seen["2.5"][1], 768-592*43/60)
+        self.assertEqual(seen["06-02 00Z"][0], 104)
+        with Image.open(self.path) as chart:
+            self.assertEqual(chart.size, (1560, 880))
+            self.assertEqual(chart.getpixel((0, 0)), (255, 255, 255))
+            self.assertEqual(chart.getpixel((94, 176)), (48, 61, 71))
+            self.assertEqual(chart.getpixel((104, int(768-592*40/60))), (213, 75, 19))
+            self.assertEqual(chart.getpixel((350, 760)), (181, 137, 73))
+            self.assertEqual(chart.getpixel((766, 748)), (9, 148, 126))
+            self.assertEqual(chart.getpixel((1190, 748)), (147, 102, 191))
+            colors = chart.crop((800, 340, 1428, 520)).getcolors()
+            self.assertIn((133, 62, 134), {rgb for _, rgb in colors})
+
+    def test_one_minute_scale_and_mixed_archive(self):
+        rows = [dict(utc=UTC, CI=1.5, FT=1), dict(utc="2026-06-02T00:10Z", CI=3, FT=2)]
+        with patch.object(plot, "label", wraps=plot.label) as labels:
+            plot.render_timeline(self.path, "S1", rows)
+        seen = [c.args[3] for c in labels.call_args_list]
+        self.assertIn("风速  /  1-min kt", seen)
+        self.assertIn("1.0 / 1.5", seen)
+        self.assertIn("06-02 00:10Z", seen)
+        self.assertNotIn("路径", seen)
+        for source in ("jtwc", "local"):
+            rows[0]["inputs"] = dict(track_source=source, track_wind_kt=30)
+            rows[1]["inputs"] = dict(track_source="jma", track_wind_kt=55)
+            self.assertEqual(plot._track_points(rows), (False, [(0, 30)], 1))
+
+    def test_adaptive_ticks(self):
+        start = rules.instant(UTC)
+        for hours in (1/6, 2, 6, 12, 36, 120, 720, 2400):
+            ticks = list(plot._utc_ticks(start, start+hours*rules.HOUR))
+            self.assertTrue(2 <= len(ticks) <= 10)
+            self.assertEqual(len({text for _, text in ticks}), len(ticks))
+            for (a, text), (b, _) in zip(ticks, ticks[1:]):
+                self.assertGreater(1324*((b-a)/(hours*rules.HOUR)), plot.font(17).getlength(text))
+
+
 class Panels(unittest.TestCase):
     def setUp(self):
         self.folder = Path(self.enterContext(TemporaryDirectory()))
@@ -145,9 +230,17 @@ class Panels(unittest.TestCase):
         self.assertIn("ruler", report)
         with Image.open(path) as image:
             image.load()
-            self.assertEqual(image.size, (1280 if single or missing or not flag else 2140, 1150))
-            if image.width == 2140:
-                self.assertGreater(len(image.crop((1280, 85, 2080, 885)).getcolors(1000000)), 5)
+            self.assertEqual(image.size, (1232 if single or missing or not flag else 2180, 1230))
+            self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))
+            for xy in [(24, 20), (82, 118), (982, 1018), (1054, 118), (1100, 1018),
+                       (24, 1054), (616, 1122), (1208, 1198)]:
+                self.assertEqual(image.getpixel(xy), (48, 61, 71))
+            if image.width == 2180:
+                for xy in [(1256, 20), (1256, 118), (2156, 1018), (1256, 1198)]:
+                    self.assertEqual(image.getpixel(xy), (48, 61, 71))
+                self.assertGreater(len(image.crop((1256, 118, 2156, 1018)).getcolors(1000000)), 5)
+                if source == "ascat_llcc":
+                    self.assertEqual(image.getpixel((1260, 122)), (10, 26, 41))
 
     def test_single_and_ascat(self):
         self.run_frame("initial_guess")

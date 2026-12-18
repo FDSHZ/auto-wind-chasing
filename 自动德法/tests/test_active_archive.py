@@ -204,15 +204,18 @@ class Archive(unittest.TestCase):
         src = self.plots / "X"
         src.mkdir(parents=True)
         (src / "X_image.png").write_bytes(b"pixels")
+        (src / "X_强度曲线.png").write_bytes(b"curve")
         (src / "notes").touch()
         with patch.object(rules, "_atomic_write", side_effect=OSError), self.assertRaises(OSError):
             dt.rename_storm("X", "Y")
         self.assertTrue((src / "X_image.png").exists())
+        self.assertEqual((src / "X_强度曲线.png").read_bytes(), b"curve")
         with patch("builtins.input", side_effect=["X", "Y"]):
             summary = self.cli("--interactive", "4")
-        self.assertEqual(summary, dict(old_storm="X", new_storm="Y", records_updated=1, renamed_files=1))
+        self.assertEqual(summary, dict(old_storm="X", new_storm="Y", records_updated=1, renamed_files=2))
         self.assertFalse(any(p.exists() for p in (src, self.md, self.path)))
         self.assertEqual((self.plots / "Y/Y_image.png").read_bytes(), b"pixels")
+        self.assertEqual((self.plots / "Y/Y_强度曲线.png").read_bytes(), b"curve")
         self.assertTrue((self.plots / "Y/notes").exists())
         rows = rules.load_history("Y")[1]
         self.assertEqual(rows[0], dict(seeded=True, FT=2.))

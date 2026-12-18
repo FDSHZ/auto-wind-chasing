@@ -25,6 +25,19 @@ class CliSmokeTests(unittest.TestCase):
             with Image.open(output) as image:
                 self.assertEqual(image.format, "PNG")
                 image.verify()
+            with Image.open(output) as image:
+                self.assertEqual(image.getpixel((0, 0)), (255, 255, 255))
+                bottom = image.crop((0, image.height-30, image.width, image.height))
+                self.assertGreater(len(bottom.getcolors(1000)), 1)
+                if "comparison" in args:
+                    for x in (65, 609):
+                        for y in (190, 794):
+                            self.assertEqual(image.getpixel((x, y)), (48, 61, 71))
+                            self.assertEqual(image.getpixel((x+510, y+510)), (48, 61, 71))
+                            self.assertEqual(image.getpixel((x-1, y)), (255, 255, 255))
+                    self.assertEqual(image.getpixel((65, 1392)), (48, 61, 71))
+                    colors = image.crop((66, 795, 574, 1303)).getcolors(510**2)
+                    self.assertIn((12, 20, 32), {rgb for _, rgb in colors})
         return json.loads(result.stdout)
 
     def test_bundled_amsr2_hdf(self):

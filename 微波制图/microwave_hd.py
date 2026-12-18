@@ -272,6 +272,8 @@ def simulate():
 PALETTE = [(131, 41, 73), (220, 72, 68), (251, 167, 86), (249, 224, 138),
            (120, 210, 186), (52, 125, 160), (27, 59, 94), (19, 34, 57)]
 MISSING = (12, 20, 32)
+INK, SECONDARY, FRAME = "#17212a", "#425365", "#303d47"
+DISCLAIMER = "Unofficial objective diagnostic · For research & enthusiast use only"
 
 
 def palette_grid(values, low, high):
@@ -286,15 +288,18 @@ def render(panels, axis, path, title, subtitle, unit_label, scale, chinese):
     left, top, gap = 65, 190, 34
     step_x, step_y = size + gap, size + 94
     width, height = 2 * left + 2 * size + gap, top + 2 * step_y + 116
-    canvas = Image.new("RGB", (width, height), "#142337")
+    canvas = Image.new("RGB", (width, height), "#ffffff")
     draw = ImageDraw.Draw(canvas)
-    draw.rectangle((0, 0, width, 6), fill="#65d0ba")
-    draw.text((left, 36), title, font=font(48, True), fill="#ffffff")
-    draw.text((left, 105), subtitle, font=font(23), fill="#a9c7d5")
+    draw.text((left, 51), title, font=font(42, True), fill=INK, anchor="lm")
+    subfont = font(23)
+    while subfont.getlength(subtitle) > width - 2*left and subfont.size > 12:
+        subfont = font(subfont.size - 1)
+    draw.text((left, 103), subtitle, font=subfont, fill=SECONDARY, anchor="lm")
+    draw.line((left, 133, width-left, 133), FRAME)
     low, high = scale
     for index, (label, detail, values) in enumerate(panels):
         x, y = left + (index % 2) * step_x, top + (index // 2) * step_y
-        draw.text((x, y-36), label, fill="#e3f5f0", font=font(28, True))
+        draw.text((x, y-26), label, fill=INK, font=font(26, True), anchor="lm")
         if values.dtype.kind in "iu":
             colors = np.array([MISSING, (250, 184, 103), (81, 190, 169)])
             rgb = colors[values].astype(np.uint8)
@@ -302,26 +307,28 @@ def render(panels, axis, path, title, subtitle, unit_label, scale, chinese):
             rgb = palette_grid(values, low, high)
         image = Image.fromarray(rgb[::-1]).resize((size, size), Image.Resampling.NEAREST)
         canvas.paste(image, (x, y))
-        draw.rectangle((x, y, x+size, y+size), outline="#436275", width=1)
+        draw.rectangle((x, y, x+size, y+size), outline=FRAME, width=1)
         bar_km = 50 if axis[-1] * 2 >= 125 else 20
         bar_pixels = bar_km * size / ((axis[-1] - axis[0]) * len(axis) / (len(axis)-1))
         draw.line((x+18, y+size-23, x+18+bar_pixels, y+size-23), fill="white", width=3)
         draw.text((x+18, y+size-48), f"{bar_km} km", font=font(17), fill="white",
-                  stroke_width=2, stroke_fill="#142337")
-        draw.text((x, y+size+15), detail, font=font(20), fill="#a9c7d5")
+                  stroke_width=2, stroke_fill=INK)
+        draw.text((x, y+size+21), detail, font=font(19), fill=SECONDARY, anchor="lm")
 
     legend_y = top + 2 * step_y - 6
-    legend = palette_grid(np.repeat(np.linspace(low, high, 520)[None, :], 16, axis=0), low, high)
+    legend = palette_grid(np.repeat(np.linspace(low, high, 760)[None, :], 16, axis=0), low, high)
     canvas.paste(Image.fromarray(legend), (left, legend_y))
+    draw.rectangle((left, legend_y, left+759, legend_y+16), outline=FRAME)
     for value in np.linspace(low, high, 6):
-        x = left + (value - low) / (high - low) * 519
-        draw.line((x, legend_y+16, x, legend_y+22), fill="#a9c7d5", width=1)
-        draw.text((x, legend_y+27), f"{value:.0f}", font=font(17), fill="#d9ebf0", anchor="mt")
-    draw.text((left+540, legend_y-2), unit_label, font=font(20), fill="#d9ebf0")
-    draw.text((left, legend_y+62),
+        x = left + (value - low) / (high - low) * 759
+        draw.line((x, legend_y+16, x, legend_y+22), fill=FRAME, width=1)
+        draw.text((x, legend_y+27), f"{value:.0f}", font=font(17), fill=INK, anchor="mt")
+    draw.text((left+785, legend_y+8), unit_label, font=font(19), fill=INK, anchor="lm")
+    draw.text((left, legend_y+58),
               "暗色空区表示该面板未赋值。显示网格比足迹细，不能视作仪器分辨率。" if chinese
               else "Dark gaps are unassigned. Grid spacing is finer than the instrument footprint.",
-              font=font(18), fill="#a9c7d5")
+              font=font(17), fill=SECONDARY)
+    draw.text((width/2, height-17), DISCLAIMER, font=font(13), fill=SECONDARY, anchor="mm")
     canvas.save(path)
 
 
@@ -500,38 +507,37 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
     cutoff = None if args.no_labels else args.label_max
     count = add_native_labels(plot, owner, samples, width, colors, cutoff)
 
-    page = Image.new("RGB", (1160, plot_y + size + 60), "white")
+    page = Image.new("RGB", (1160, plot_y + size + 72), "white")
     page.paste(plot, (plot_x, plot_y))
     draw = ImageDraw.Draw(page)
-    ink = "#17212a"
     horn_pair = "".join(s.horn for s in swaths)
     profile = instrument or INSTRUMENTS["amsr2"]
     band = profile.band(args.channel)
     title = "  ".join(filter(None, (profile.title, horn_pair, f"{band} (K)")))
     if args.demo:
         title = "模拟眼墙  /  原始扫描色块 (K)"
-    draw.text((plot_x + size / 2, 40), title, font=font(40, True), fill=ink, anchor="mm")
+    draw.text((plot_x + size / 2, 40), title, font=font(40, True), fill=INK, anchor="mm")
     if annotation:
         subtitle_font = font(23)
         while draw.textlength(annotation, font=subtitle_font) > size and subtitle_font.size > 12:
             subtitle_font = font(subtitle_font.size - 1)
-        draw.text((plot_x + size / 2, 76), annotation, font=subtitle_font, fill="#425365", anchor="mm")
-    draw.rectangle((plot_x, plot_y, plot_x + size, plot_y + size), outline="#303d47", width=2)
+        draw.text((plot_x + size / 2, 76), annotation, font=subtitle_font, fill=SECONDARY, anchor="mm")
+    draw.rectangle((plot_x, plot_y, plot_x + size, plot_y + size), outline=FRAME, width=2)
     for is_lon, pos, label in ticks:
         if is_lon:
             x, y = plot_x + pos, plot_y + size
-            draw.line((x, y-8, x, y+2), fill=ink)
-            draw.text((x, y+11), label, font=font(19), fill=ink, anchor="mt")
+            draw.line((x, y-8, x, y+2), fill=FRAME)
+            draw.text((x, y+11), label, font=font(19), fill=INK, anchor="mt")
         else:
             x, y = plot_x, plot_y + pos
-            draw.line((x-2, y, x+8, y), fill=ink)
-            draw.text((x-10, y), label, font=font(19), fill=ink, anchor="rm")
+            draw.line((x-2, y, x+8, y), fill=FRAME)
+            draw.text((x-10, y), label, font=font(19), fill=INK, anchor="rm")
 
     low, high = args.range
     legend_x = plot_x + size + 24
     legend = native_colors(np.linspace(high, low, size), args.range, palette)
     page.paste(Image.fromarray(np.repeat(legend[:, None, :], 33, axis=1)), (legend_x, plot_y))
-    draw.rectangle((legend_x, plot_y, legend_x + 33, plot_y + size), outline="#303d47", width=1)
+    draw.rectangle((legend_x, plot_y, legend_x + 33, plot_y + size), outline=FRAME, width=1)
     if args.exposed:
         color_ticks = [value for value, _ in palette]
     elif (low, high) == NATIVE_RANGE:
@@ -542,8 +548,9 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
         color_ticks = np.linspace(low, high, 5)
     for value in color_ticks:
         y = plot_y + size * (high - value) / (high - low)
-        draw.line((legend_x+27, y, legend_x+34, y), fill=ink)
-        draw.text((legend_x+42, y), f"{value:g}", font=font(22), fill=ink, anchor="lm")
+        draw.line((legend_x+27, y, legend_x+34, y), fill=FRAME)
+        draw.text((legend_x+42, y), f"{value:g}", font=font(22), fill=INK, anchor="lm")
+    draw.text((page.width/2, page.height-17), DISCLAIMER, font=font(13), fill=SECONDARY, anchor="mm")
     page.save(path, dpi=(160, 160))
     return {"native_samples": int(np.unique(owner[covered]).size), "value_labels": count}
 

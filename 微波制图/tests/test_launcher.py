@@ -80,6 +80,15 @@ class Menu(unittest.TestCase):
             self.assertEqual(launcher.main(list(flags)), status, self.errors.getvalue())
         return self.run.call_args.args[0] if self.run.called else []
 
+    def test_missing_dependency_before_interaction(self):
+        for module, package in (("numpy", "numpy"), ("PIL.Image", "Pillow"), ("h5py", "h5py")):
+            with self.subTest(package=package), patch.dict(sys.modules, {module: None}):
+                self.invoke([], status=1)
+                self.assertIn(package, self.errors.getvalue())
+                self.assertIn("pip install -r requirements.txt", self.errors.getvalue())
+                self.assertNotIn("Traceback", self.errors.getvalue())
+        self.run.assert_not_called()
+
     def test_empty_and_dvorak(self):
         self.invoke([""])
         self.invoke([""], "--dvorak")

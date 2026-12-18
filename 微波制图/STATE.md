@@ -7,7 +7,7 @@
 
 ## 1. 锁定基线与生效口径
 
-- **运行环境与测试**：独立仓库 `/Users/wuyun/Desktop/shenhanzhe/追风/自动追风`（`main` 分支，Python 统一用仓库根 `./.venv/bin/python` `3.13.3`）；离线单测 `微波制图/tests` 57 项（含跨平台启动器、Windows 反斜杠拖入路径解析、三平台看图预览与中文字体回退），macOS 全绿 0 失败。
+- **运行环境与测试**：独立仓库 `/Users/wuyun/Desktop/shenhanzhe/追风/自动追风`（`main` 分支，Python 统一用仓库根 `./.venv/bin/python` `3.13.3`）；离线单测 `微波制图/tests` 58 项（含跨平台启动器、缺包中文指引、白底四联诊断图与中文字体回退），macOS 全绿 0 失败。
 - **多传感器支持口径**：GCOM-W `AMSR2`（`.h5`）、GOSAT-GW `AMSR3`（`.h5`）、GPM `GMI`（`.h5`）、DMSP `SSMIS`（`F16/F17/F18`，含 NOAA CLASS `.NS` 二进制 SDR 与 `.nc`）、WSF-M1 `MWI`（`.nc`）；支持 `PCT / H / V` 通道单幅原生色块图（`native`）与四联足迹重采样诊断图（`comparison`）。
 - **客观微波定心核心规则**：① 强切变微波定心采用 `V-H` 极化差 + 冰核钝化 + 同文件 `36.5 / 37 GHz` 低频穿透联合定心，抗深对流冰散射假中心偏移；② `--nrt` 裸露低层环流自动切换 `H` 通道并扩幅裁图；③ 与 `自动德法/center_fix.py` 协同提供无环中置信微波 ↔ `Δt = 0` 高置信 `vis_fix` 仲裁。
 - **跨平台字体与预览底座**：统一复用仓库根目录 `zhuifeng_common.py`（支持 `ZHUIFENG_FONT` 覆盖，依次回退 macOS `STHeiti/PingFang`、Windows `%WINDIR%\Fonts` `msyhbd/msyh/simhei`、Linux `NotoSansCJK/WenQuanYi`；看图按 `darwin / win32 / linux` 自动分发，失败仅提示保存路径不崩进程）。
@@ -19,7 +19,7 @@
 
 ## 3. 当前焦点与灵感暂存
 
-- **当前焦点（开源化阶段 1 完成）**：原 `微波制图.command` 内 180 行 `zsh` 交互逻辑已完整迁移至跨平台纯 Python `../zhuifeng.py`，`微波制图.command` 精简为跨平台转发壳，依赖已提级至仓库根 `../requirements.txt` 与 `../.venv`。
+- **当前焦点（开源化阶段 2 完成）**：`--layout comparison` 四联诊断图已与 `render_native` 统一为白底 `#ffffff` + `#303d47` 细黑框业务风，底边补齐非官方诊断/分辨率声明，样图多模态核验 PASS；`zhuifeng.py` 已补缺包友好中文指引。
 - **灵感暂存**：① 眼壁置换（ERC）期提取微波双/单眼墙结构分，为 `自动德法` 脚本外多源综合定强上层协同提供结构依据；② 视需求扩展更多极轨微波源的统一足迹核与色标微调。
 
 ## 4. 关键入口路径

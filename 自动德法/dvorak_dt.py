@@ -16,11 +16,13 @@ import struct
 
 import numpy as np
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from zhuifeng_common import open_preview, split_dragged_paths
+
 import center_fix
 import dvorak_plot as plot
 import dvorak_rules as rules
 import hsd_inputs as hsd
-from zhuifeng_common import open_preview, split_dragged_paths
 
 PLOTS = Path(__file__).resolve().parent / "出图"
 
@@ -1330,6 +1332,16 @@ def measure_replay(args, parser, target):
     return None, None
 
 
+def redraw_timeline(storm):
+    """Read the committed archive without replaying measurements or rewriting history."""
+    _, rows = rules.load_history(storm)
+    if sum(not row.get("seeded") and row.get("CI") is not None for row in rows) < 2:
+        return None
+    path = PLOTS / storm / f"{storm}_强度曲线.png"
+    plot.render_timeline(path, storm, rows)
+    return path
+
+
 def replay(args, parser, track):
     points = replay_points(track, args.step, args.start, args.end)
     total = len(points)
@@ -1397,6 +1409,10 @@ def replay(args, parser, track):
             summary["last_frame"] = last
             print(f"{progress} {last['utc']} -> {last['FT']}/{last['CI']} "
                   f"({last['pattern']}, {last['center_source']})", file=sys.stderr)
+    if not args.dry_run and not args.history_file:
+        timeline = redraw_timeline(args.storm)
+        if timeline:
+            summary["timeline_png"] = str(timeline)
     return summary
 
 
@@ -1576,6 +1592,7 @@ def main():
     parser.add_argument("--interactive", help="1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘，"
                         "4 风暴档案改名，或传入同一时次的 .DAT / .DAT.bz2 文件")
     parser.add_argument("--replay", help="历史风暴编号或路径文件")
+    parser.add_argument("--timeline", metavar="ID", help="从正式档案离线重画强度曲线")
     parser.add_argument("--step", type=float, default=6.)
     parser.add_argument("--start")
     parser.add_argument("--end")
@@ -1617,6 +1634,9 @@ def main():
 
     def parse_args(options=None):
         args = parser.parse_args(options)
+        if args.timeline is not None and (args.interactive is not None or args.replay is not None
+                or args.rename or args.live or args.catchup or args.local or args.dry_run or args.history_file):
+            parser.error("--timeline 仅用于单独重画正式档案")
         if args.interactive is not None and (args.live or args.rename):
             parser.error("请在交互菜单中选择速览或改名，或单独使用 --live 或 --rename")
         if args.rename and (args.replay is not None or args.live or args.local or args.catchup):
@@ -1667,6 +1687,14 @@ def main():
         return args
 
     args = parse_args()
+    if args.timeline is not None:
+        path = redraw_timeline(args.timeline)
+        if not path:
+            parser.error("档案至少需要两帧含 CI 的实测记录")
+        print(json.dumps(dict(timeline_png=str(path)), ensure_ascii=False))
+        if args.preview:
+            open_preview(str(path))
+        return
     interactive = args.interactive is not None
     active = args.interactive == "1"
     preview = args.preview

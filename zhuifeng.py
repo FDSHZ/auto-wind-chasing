@@ -1,6 +1,7 @@
 """追风交互入口。使用当前 Python 启动两个独立的诊断程序。"""
 import argparse
 from datetime import datetime
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -138,6 +139,13 @@ def main(argv=None):
     mw.add_argument("--sensor", default="auto", help="仪器类型")
     mw.add_argument("--center", nargs=2, metavar=("LAT", "LON"), help="本地文件裁图中心")
     options = parser.parse_args(argv)
+    for module, package in (("numpy", "numpy"), ("PIL.Image", "Pillow"), ("h5py", "h5py")):
+        try:
+            import_module(module)
+        except (ImportError, OSError):
+            print(f"无法加载 {package}，请在项目根目录运行 pip install -r requirements.txt 后重试。",
+                  file=sys.stderr)
+            return 1
     try:
         mode = options.mode or input("1 自动德法 / 2 微波制图（直接回车退出）：").strip()
         if not mode:
