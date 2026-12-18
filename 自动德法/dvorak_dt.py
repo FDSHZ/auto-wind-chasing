@@ -304,19 +304,19 @@ def _layer_number(widths, scale):
     for level, (minimum, number) in scale.items():
         if widths.get(level, 0) < minimum:
             continue
-        # Equal grades share the shallowest threshold. At the top, extend
-        # the last ramp by half its span so entry doesn't jump to the cap.
         grades = sorted({grade for _, grade in scale.values()})
-        index = min(grades.index(number), len(grades)-2)
-        lower, upper = grades[index:index+2]
-        base = min(width for width, grade in scale.values() if grade == lower)
+        if number == grades[-1]:
+            return level, float(number)
+        upper = grades[grades.index(number) + 1]
+        # Equal grades share the shallowest threshold.
         limit = min(width for width, grade in scale.values() if grade == upper)
         coverage = max(widths.get(key, 0.) for key, anchor in scale.items()
                        if anchor == (limit, upper))
-        start = base if base < limit else 0.
-        fraction = max(0., coverage - start) / (limit - start)
-        score = lower + (fraction - .5) * (upper - lower)
-        return level, round(float(min(grades[-1], max(grades[0], score))), 1)
+        # One extra qualifying width restores the current grade at most.
+        floor = .5 * min(1., (widths[level] - minimum) / minimum)
+        fraction = max(floor, coverage / limit)
+        score = number + (fraction - .5) * (upper - number)
+        return level, round(float(max(grades[0], score)), 1)
     return None, None
 
 
@@ -325,9 +325,15 @@ def eye_number(widths):
 
 
 def _eye_adjustment(ring, peak):
-    # EA columns start at WMG (+9 C) and run toward colder CUTS.
-    values = EA[ring]
-    return round(float(np.interp(peak, plot.CUTS[-len(values):], values[::-1])), 1)
+    wmg, ow, *colder = EA[ring]
+    cuts = plot.CUTS[1:]  # Finite EA columns W through OW.
+    centers = (cuts[:-2] + cuts[1:-1]) / 2
+    # Use the narrowest finite EA band for symmetric ramps at both OW edges.
+    half = np.diff(cuts).min() / 2
+    lo, hi = cuts[-2:]
+    anchors = [*centers, lo - half, lo + half, hi - half, hi + half]
+    values = [*reversed(colder), colder[0] if colder else ow, ow, ow, wmg]
+    return round(float(np.interp(peak, anchors[-len(values):], values)), 1)
 
 
 _WallRun = namedtuple("_WallRun", "start width chord lower_bound major")
@@ -547,7 +553,7 @@ def shear(t, step):
     core = min(_shear_clouds(t, step, t <= -53.5), key=lambda cloud: cloud[0], default=None)
     if core and core[0] <= 45:
         d, _, _, ruler = core
-        cf = round(float(np.interp(d, (-20, 5, 37.5), (3.5, 3., 2.5))), 1)
+        cf = round(float(np.interp(d, (-30, -10, 20, 40), (3.5, 3., 3., 2.5))), 1)
         return dict(pattern="shear", distance_nmi=d, CF=cf, ruler=ruler)
 
     clouds = list(_shear_clouds(t, step, t < -30.5))

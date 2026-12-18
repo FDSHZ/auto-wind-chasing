@@ -92,7 +92,7 @@ class CachedBenchmark(unittest.TestCase):
     def test_surigae(self):
         report = self.measure(rules.instant("2021-04-17T18:00Z"), (12.7, 128.3))
         self.assertEqual((report["center_source"], report["pattern"], report["CF"]),
-                         ("ir_eye", "eye", 7.4))
+                         ("ir_eye", "eye", 7.5))
 
     def test_early_shear_and_curved_band(self):
         for utc, center in [("2024-09-03T06:00Z", (18.6, 119.0)),

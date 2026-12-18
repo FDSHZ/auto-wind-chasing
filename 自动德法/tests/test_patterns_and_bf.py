@@ -49,7 +49,7 @@ class Patterns(unittest.TestCase):
     def test_shear_distance_anchors(self):
         # Half-pixel edge distances are exact multiples of 1 nmi at step 2.
         field = np.full((201, 201), 15.)
-        for d, expected in [(-21, 3.5), (-11, 3.3), (5, 3.), (9, 2.9), (29, 2.6), (31, 2.6),
+        for d, expected in [(-31, 3.5), (-21, 3.3), (-11, 3.), (5, 3.), (9, 3.), (29, 2.8), (31, 2.7),
                             (39, 2.5), (45, 2.5), (57, 2.1), (75, 1.), (81, 1.), (91, None)]:
             field.fill(15.)
             field[:, 100+(d+1)//2:] = -65.
@@ -58,6 +58,21 @@ class Patterns(unittest.TestCase):
         field[80:120, 80:120] = -42.
         field[92:109, 99:104] = -75.  # 340 nmi², below the LG minimum
         self.assertEqual(dt.shear(field, 2)["CF"], 2.5)
+
+    def test_shear_symmetric_ramps_and_plateau(self):
+        field = np.full((101, 101), -60.)
+        for center, midpoint in [(-20, 3.25), (30, 2.75)]:
+            for offset in (0, 2, 6, 10):
+                pair = []
+                for d in (center-offset, center+offset):
+                    with patch.object(dt, "_shear_clouds", return_value=[(d, 350, -60., {})]):
+                        pair.append(dt.shear(field, 1)["CF"])
+                self.assertEqual(pair, [round(midpoint+offset/40, 1), round(midpoint-offset/40, 1)])
+                if offset:
+                    self.assertEqual(sum(pair), 2*midpoint)
+        for d in (-10, -5, 0, 5, 10, 15, 20):
+            with patch.object(dt, "_shear_clouds", return_value=[(d, 350, -60., {})]):
+                self.assertEqual(dt.shear(field, 1)["CF"], 3.)
 
     def test_shear_weak_anvil_and_midpoint(self):
         field = np.full((201, 201), 15.)
@@ -214,7 +229,7 @@ class Patterns(unittest.TestCase):
         self.assertEqual((result["pattern"], result["auto_bf"]), ("eye", 1.))
 
     def test_signed_shear_and_solid_mass(self):
-        for d, cf in ((55, 2.), (36, 2.5), (10, 2.9), (-25, 3.5)):
+        for d, cf in ((55, 2.), (36, 2.6), (10, 3.), (-25, 3.4)):
             field = np.where(np.hypot(X-45-d, Y) <= 45, -57., 20.)
             result = dt.classify(field, .5, 12, allow_embc=False)
             self.assertEqual((result["pattern"], result["CF"]), ("shear", cf))
