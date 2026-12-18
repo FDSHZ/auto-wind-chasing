@@ -24,11 +24,11 @@
 
 ## 3. 当前焦点与灵感暂存
 
-- **当前焦点（开源化阶段 2 完成）**：全仓出图已统一为 CIMSS/JMA 白底细黑框高密度业务风（单帧 BD、物理定心双联与单区双纵轴 `<storm>_强度曲线.png`），支持 `--replay` 自动输出与 `--timeline <ID>` 离线重画，9 台风强度曲线与 4 类样图多模态核验全部 PASS；算法与档案格式零改动。
+- **当前焦点（开源化阶段 3 全部完成，公开仓库 `auto-wind-chasing` 待推送就绪）**：三份开源文档（`README.md`、`教程/快速上手与账号配置.md`、`教程/白盒原理与实测评估.md`）校验落位、`zhuifeng.py` 缺包回车等待已修补、`.git` 历史版权 PDF 与旧出图 PNG 已物理剥离；全仓单测全绿待推送。
 - **灵感暂存**：① 脚本外多源综合定强上层协同（含眼壁置换 ERC 期引入微波眼墙结构分延长 `CI` 保持，以及结合已测环流尺度/纬度的 Courtney–Knaff 风压关系微调）。
 
 ## 4. 关键入口路径
 
-- **跨平台总入口**：`../zhuifeng.py`、`../zhuifeng_common.py`、`../自动追风.command`、`../自动追风.bat`、`./自动德法.command`
+- **跨平台总入口与教程**：`../zhuifeng.py`、`../zhuifeng_common.py`、`../自动追风.command`、`../自动追风.bat`、`./自动德法.command`、`../教程/`
 - **核心源码与单测**：`./dvorak_dt.py`、`./dvorak_rules.py`、`./landmask.py`、`./landmask.zlib`、`./center_fix.py`、`./dvorak_plot.py`、`./hsd_inputs.py`、`./ascat_nrt.py`、`./自动德法说明.md`、`./tests/`
 - **本地不入库数据**：`./缓存/`（9 台风 347 帧 HSD 分段）、`./记录/`（含 `step0_baseline_summary.json`、`step1_ablation_summary.json`、`step2_final_summary.json`、`step2b_lockbox_check.json`）、`./出图/`

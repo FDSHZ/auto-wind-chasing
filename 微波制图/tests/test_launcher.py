@@ -87,6 +87,11 @@ class Menu(unittest.TestCase):
                 self.assertIn(package, self.errors.getvalue())
                 self.assertIn("pip install -r requirements.txt", self.errors.getvalue())
                 self.assertNotIn("Traceback", self.errors.getvalue())
+        with (patch.dict(sys.modules, {"numpy": None}),
+              patch.object(sys.stdin, "isatty", return_value=True),
+              patch("builtins.input", return_value="") as wait):
+            self.assertEqual(launcher.main([]), 1)
+            wait.assert_called_once_with("\n按回车结束…")
         self.run.assert_not_called()
 
     def test_empty_and_dvorak(self):

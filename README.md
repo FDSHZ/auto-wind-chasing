@@ -1,37 +1,45 @@
-# 追风
+# 自动追风 (auto-wind-chasing)
 
-> **非官方气象诊断工具，仅供科研与气象爱好者学习交流，防台减灾请以官方预警为准。**
+> 非官方气象诊断程序，防台避险请以官方气象部门预警为准。
 
-追风用葵花卫星红外影像和极轨卫星微波观测分析热带气旋。首次使用可选择微波制图，直接按回车，用随附的 AMSR2 实测数据离线出图。
+读取葵花 8/9 号全圆盘红外分段与极轨卫星微波扫描文件，执行热带气旋客观定心、连续时间德沃夏克红外定强与 89/91 GHz 微波亮温制图。全仓仅依赖 Python 标准库与 `numpy`、`Pillow`、`h5py`。
 
-| 入口 | 功能 | 输出 |
-| --- | --- | --- |
-| 1 [自动德法](自动德法/自动德法说明.md) | 查询活跃风暴、分析历史单帧、复盘完整路径、管理风暴档案，或拖入本地 HSD 分段 | `自动德法/出图/`、`自动德法/记录/` |
-| 2 [微波制图](微波制图/微波制图说明.md) | 绘制 89/91 GHz 单幅色块图或四联诊断图，支持 AMSR2、AMSR3、GMI、SSMIS 和 MWI | `微波制图/出图/` |
+| 模块 | 用途 | 默认输出目录 | 参数手册 |
+| --- | --- | --- | --- |
+| 1 自动德法 | 活跃风暴实况诊断、历史单帧分析、全周期路径复盘与强度曲线绘制、本地 HSD 分段直读 | `自动德法/出图/`、`自动德法/记录/` | [自动德法说明.md](自动德法/自动德法说明.md) |
+| 2 微波制图 | 89/91 GHz 原始足迹色块图、白底四联重采样诊断图与双频螺旋客观定心，支持 AMSR2、AMSR3、GMI、SSMIS、MWI | `微波制图/出图/` | [微波制图说明.md](微波制图/微波制图说明.md) |
 
-## 安装
+新手配置、已有虚拟环境接入、极轨账号申请与国内网络排障见 [快速上手与账号配置](教程/快速上手与账号配置.md)。几何量尺、连续时间规则与 11 个台风 421 帧双标尺误差对账见 [白盒原理与实测评估](教程/白盒原理与实测评估.md)。
 
-建议使用 Python 3.11 或更新版本。在仓库根目录打开终端，按系统选择一组命令。两套工具共用根目录的 `.venv`。
+## 安装依赖
 
-**Windows PowerShell**
+需 Python 3.11 或更新版本。可以在仓库根目录新建 `.venv`，也可以直接装进你电脑上已有的 Conda 或虚拟环境。
+
+**新建仓库虚拟环境 — Windows PowerShell**
 
 ```powershell
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-**macOS / Linux**
+**新建仓库虚拟环境 — macOS / Linux**
 
 ```sh
 python3 -m venv .venv
 ./.venv/bin/python -m pip install -r requirements.txt
 ```
 
-## 启动
+**复用已有 Conda 或自建虚拟环境**
 
-Windows 双击 **`自动追风.bat`**，macOS 双击 **`自动追风.command`**。启动器依次查找 `ZHUIFENG_PYTHON` 指定的解释器、已激活的虚拟环境或 Conda 环境、根目录 `.venv`、系统 Python。macOS 也可双击各子目录内的同名 `.command` 直达对应菜单。
+激活你的环境后，在仓库根目录执行 `pip install -r requirements.txt` 即可，无需再建 `.venv`。
 
-在已激活的环境中，从仓库根目录运行以下任一命令。未激活时，将 `python` 换成安装步骤中的解释器路径。
+## 启动方式
+
+Windows 双击 `自动追风.bat`，macOS 双击 `自动追风.command`。启动脚本按以下顺序查找 Python 解释器：`ZHUIFENG_PYTHON` 环境变量、当前已激活的虚拟环境或 Conda 环境、仓库根目录 `.venv`、系统默认 Python。
+
+首次验证安装是否成功，可在启动后选 `2` 进入微波制图并直接按回车，程序会用随附的 AMSR2 实测样本离线生成一张单幅 `89PCT` 亮温图。
+
+命令行也可直接从仓库根目录调用：
 
 ```sh
 python zhuifeng.py
@@ -40,21 +48,26 @@ python zhuifeng.py --microwave
 python zhuifeng.py --microwave --demo --comparison --no-preview
 ```
 
-总菜单和德法菜单直接回车退出。微波菜单直接回车绘制单幅示例，输入 `2` 绘制四联示例，也可拖入本地文件。加 `--no-preview` 只保存图片。若中文显示为方框，可将环境变量 `ZHUIFENG_FONT` 设为支持中文的字体文件路径。
+菜单留空回车即退出。默认生成图片后自动调用系统看图软件预览，批量跑图可加 `--no-preview`。精简系统若缺少中文字体导致图面汉字显示为方框，将环境变量 `ZHUIFENG_FONT` 指向任意支持中文的 `.ttf` 或 `.ttc` 字体文件即可。
 
-## 数据与可选账号
+## 数据源与可选账号
 
-**葵花红外实况、历史复盘、低云导风和本地微波制图均无需账号。** 在线查询和下载需要网络。
+葵花 8/9 号红外实况、历史台风全周期复盘、可见光与夜间低云导风定心、本地微波轨道制图均无需注册任何账号，联网即可拉取公开数据。
 
-仅在使用极轨近实时数据时配置对应服务。NASA PPS 微波过境使用 `PPS_EMAIL`，EUMETSAT ASCAT 海面风使用 `EUMETSAT_KEY` 和 `EUMETSAT_SECRET`。可设置环境变量，或复制 [配置模板](.env.example) 为根目录的 `.env` 后填写。请勿提交个人凭据。
+只有需要程序自动检索并下载最近几小时的极轨卫星过境数据时，才需配置对应免费凭据：
 
-## 回归测试
+- NASA PPS 近实时微波过境：配置 `PPS_EMAIL`，供微波自动抓轨与德法 `--mw-fix` 调用。
+- EUMETSAT 近实时 ASCAT 海面散射计风场：配置 `EUMETSAT_KEY` 与 `EUMETSAT_SECRET`，供德法弱系统 `--ascat-fix` 调用。
 
-在仓库根目录使用安装好依赖的 Python 分别运行两组测试。
+复制根目录 `.env.example` 为 `.env` 后填入即可，`.gitignore` 已默认屏蔽 `.env`，切勿将个人凭据上传至公开仓库。
+
+## 离线回归测试
+
+在安装好依赖的环境中，于仓库根目录运行：
 
 ```sh
 python -m unittest discover -s 微波制图/tests
 python -m unittest discover -s 自动德法/tests
 ```
 
-代码采用 [MIT 许可证](LICENSE)。
+代码采用 [MIT 许可证](LICENSE) 发布。

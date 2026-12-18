@@ -139,33 +139,36 @@ def main(argv=None):
     mw.add_argument("--sensor", default="auto", help="仪器类型")
     mw.add_argument("--center", nargs=2, metavar=("LAT", "LON"), help="本地文件裁图中心")
     options = parser.parse_args(argv)
+    status = None
     for module, package in (("numpy", "numpy"), ("PIL.Image", "Pillow"), ("h5py", "h5py")):
         try:
             import_module(module)
         except (ImportError, OSError):
             print(f"无法加载 {package}，请在项目根目录运行 pip install -r requirements.txt 后重试。",
                   file=sys.stderr)
-            return 1
-    try:
-        mode = options.mode or input("1 自动德法 / 2 微波制图（直接回车退出）：").strip()
-        if not mode:
-            return 0
-        if mode == "1":
-            print("1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘，4 风暴档案改名，直接回车退出\n"
-                  "也可直接拖入同一时次的 .DAT 或 .DAT.bz2 文件", file=sys.stderr)
-            entry = input().strip()
-            if not entry:
+            status = 1
+            break
+    if status is None:
+        try:
+            mode = options.mode or input("1 自动德法 / 2 微波制图（直接回车退出）：").strip()
+            if not mode:
                 return 0
-            status = run_dvorak(options, entry)
-        elif mode == "2":
-            status = run_microwave(options)
-        else:
-            raise ValueError("请选择 1 或 2。")
-    except EOFError:
-        return 0
-    except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        print(exc, file=sys.stderr)
-        status = 1
+            if mode == "1":
+                print("1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘，4 风暴档案改名，直接回车退出\n"
+                      "也可直接拖入同一时次的 .DAT 或 .DAT.bz2 文件", file=sys.stderr)
+                entry = input().strip()
+                if not entry:
+                    return 0
+                status = run_dvorak(options, entry)
+            elif mode == "2":
+                status = run_microwave(options)
+            else:
+                raise ValueError("请选择 1 或 2。")
+        except EOFError:
+            return 0
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            print(exc, file=sys.stderr)
+            status = 1
     if sys.stdin.isatty():
         try:
             input("\n按回车结束…")
