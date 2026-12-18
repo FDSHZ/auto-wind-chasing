@@ -1,11 +1,15 @@
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
+from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from microwave_hd import Swath, draw_native_blocks, native_samples, tangent
+from microwave_hd import (NATIVE_RANGE, Swath, add_native_labels, degree_label,
+                          draw_geo_grid, draw_native_blocks, native_colors, native_extent,
+                          native_samples, tangent, tick_degrees)
 
 
 class GeometryTests(unittest.TestCase):
@@ -29,3 +33,77 @@ class GeometryTests(unittest.TestCase):
         x_centers = np.arange(20) - 9.5
 
         np.testing.assert_array_equal(x_centers[owner[10] == 1], [-2.5, -1.5, -0.5, 0.5])
+
+    def test_rectangular_footprints_keep_equal_pixel_scale(self):
+        size = (990, 860)
+        extent = native_extent(99, size)
+        np.testing.assert_allclose(extent, (99, 86))
+        # Identical 5 km sides, at the center and 20 km east and north.
+        samples = np.array([[x, y, 1, 0, 210, 2.5, 2.5]
+                            for x, y in ((0, 0), (20, 0), (0, 20))])
+        owner = draw_native_blocks(samples, extent, size)
+        self.assertEqual(owner.shape, (860, 990))
+        for idx, (cx, cy) in enumerate(((495, 430), (695, 430), (495, 230))):
+            rows, cols = np.where(owner == idx)
+            self.assertEqual((np.ptp(cols) + 1, np.ptp(rows) + 1), (50, 50))
+            self.assertEqual((cols.mean() + 0.5, rows.mean() + 0.5), (cx, cy))
+        np.testing.assert_array_equal(owner, draw_native_blocks(samples, 99, size))
+        with self.assertRaises(ValueError):
+            draw_native_blocks(samples, (99, 99), size)
+
+    def test_rectangular_crop_keeps_margin_and_square_compatibility(self):
+        x, y = np.meshgrid([0., 4.], [0., 88., 98.])
+        swath = Swath(x, y, np.full_like(x, 210), "A")
+        square = native_samples(swath, 198, True, size=990)
+        rectangle = native_samples(swath, 198, True, size=(990, 860))
+        self.assertEqual(len(square), 6)
+        np.testing.assert_array_equal(rectangle[:, 1], [0, 0, 88, 88])
+        np.testing.assert_array_equal(rectangle, native_samples(swath, (198, 172), True))
+
+    def test_decimal_degrees_and_wrapped_longitudes(self):
+        for value, longitude, label in ((16.2, False, "16.2°N"), (17, False, "17°N"),
+                                        (-7.25, False, "7.25°S"), (150.4, True, "150.4°E"),
+                                        (181.2, True, "178.8°W"), (-1e-8, True, "0°")):
+            self.assertEqual(degree_label(value, longitude), label)
+        for step in (0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 5):
+            np.testing.assert_allclose(tick_degrees(20, step * 3), 20 + np.arange(-3, 4) * step)
+
+    def test_rectangular_grid_dashes_and_edges(self):
+        plot = Image.new("RGB", (990, 860), "white")
+        ticks = draw_geo_grid(plot, 198, (0, 0))
+        self.assertIn((True, 495, "0°"), ticks)
+        self.assertIn((False, 430, "0°"), ticks)
+        self.assertTrue(all(0 < pos < (990 if lon else 860) for lon, pos, _ in ticks))
+        # Away from intersections, each 10 px period has six grey pixels.
+        for line in (np.asarray(plot)[430, :100], np.asarray(plot)[:100, 495]):
+            self.assertTrue(np.all(line[:, 0] == line[:, 1]))
+            self.assertTrue(100 < line.min() < 255)
+            np.testing.assert_array_equal((line[:, 0] < 255).reshape(10, 10).sum(axis=1), 6)
+
+    def test_integer_labels_and_luma_boundary(self):
+        samples = np.array([[-5, 0, 1, 0, 164.6, 2, 2], [0, 0, 1, 0, 225, 2, 2],
+                            [5, 0, 1, 0, 225.1, 2, 2]])
+        colors = np.array([[64] * 3, [65] * 3, [250] * 3])
+        plot = Image.new("RGB", (200, 120))
+        owner = draw_native_blocks(samples, 20, plot.size)
+        with patch.object(ImageDraw.ImageDraw, "text", autospec=True) as draw:
+            count = add_native_labels(plot, owner, samples, (20, 12), colors, 225)
+        self.assertEqual(count, 2)
+        self.assertEqual([(call.args[1], call.args[2], call.kwargs["fill"]) for call in draw.call_args_list],
+                         [((50, 60), "165", "#ffffff"), ((100, 60), "225", "#101014")])
+
+    def test_dense_scan_arcs_keep_every_label(self):
+        x = np.arange(-12, 13)[None, :] * 4.4
+        swath = Swath(x, 0.002 * x**2 + 0.15 * x, np.full_like(x, 210.4), "A")
+        for width in (150, 200):
+            with self.subTest(width=width):
+                plot = Image.new("RGB", (990, 860))
+                samples = native_samples(swath, width, True, size=plot.size)
+                owner = draw_native_blocks(samples, width, plot.size)
+                colors = native_colors(samples[:, 4], NATIVE_RANGE)
+                self.assertEqual(add_native_labels(plot, owner, samples, width, colors, 225), x.size)
+
+    def test_warm_end_gradient(self):
+        colors = native_colors([280, 300, 320], NATIVE_RANGE)
+        np.testing.assert_array_equal(colors[[0, 2]], [[15, 16, 184], [8, 10, 118]])
+        self.assertTrue(np.all(colors[:-1] > colors[1:]))

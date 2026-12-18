@@ -348,7 +348,7 @@ NATIVE_PALETTE = (
     (212, (232, 194, 0)), (227.99, (245, 241, 0)),
     (228, (138, 226, 0)), (252.99, (20, 178, 0)),
     (253, (1, 209, 236)), (270, (3, 98, 205)), (280, (15, 16, 184)),
-    (320, (15, 16, 184)),
+    (320, (8, 10, 118)),
 )
 
 
@@ -359,8 +359,20 @@ def native_colors(values, scale, palette=NATIVE_PALETTE):
                     axis=-1).round().astype(np.uint8)
 
 
-def native_samples(swath, width, spacing_matched, instrument=None):
+def native_extent(width, size=None):
+    """Return map spans in km. A scalar width always specifies the horizontal span."""
+    aspect = 1.0 if size is None or np.isscalar(size) else size[1] / size[0]
+    if np.isscalar(width):
+        return width, width * aspect
+    width_x, width_y = width
+    if size is not None and not math.isclose(width_y, width_x * aspect):
+        raise ValueError("Native map spans must give equal km per pixel on both axes.")
+    return width_x, width_y
+
+
+def native_samples(swath, width, spacing_matched, instrument=None, size=None):
     """Use each native scan's tangent and keep its own brightness and geometry."""
+    width_x, width_y = native_extent(width, size)
     gap = instrument.sample_gap if instrument else 7.5
     along_km, across_km = instrument.footprint if instrument else (TANGENT_FWHM_KM, NORMAL_FWHM_KM)
     tx, ty = tangent(swath.x, swath.y, max(12, gap))
@@ -375,7 +387,7 @@ def native_samples(swath, width, spacing_matched, instrument=None):
         left[:, 1:] = np.where(adjacent, distance / 2, half_width)
         right[:, :-1] = np.where(adjacent, distance / 2, half_width)
     margin = max(5, math.hypot(max(half_width, gap / 2) if spacing_matched else half_width, across_km / 2))
-    visible = ((abs(swath.x) <= width / 2 + margin) & (abs(swath.y) <= width / 2 + margin)
+    visible = ((abs(swath.x) <= width_x / 2 + margin) & (abs(swath.y) <= width_y / 2 + margin)
                & np.isfinite(swath.tb) & np.isfinite(tx) & np.isfinite(ty))
     return np.column_stack([field[visible] for field in
                             (swath.x, swath.y, tx, ty, swath.tb, left, right)])
@@ -383,18 +395,21 @@ def native_samples(swath, width, spacing_matched, instrument=None):
 
 def draw_native_blocks(samples, width, size, instrument=None):
     """Assign an overlapping pixel to the nearest footprint in beam coordinates."""
-    owner = np.full((size, size), -1, dtype=np.int32)
-    distance = np.full((size, size), np.inf, dtype=np.float32)
-    step = width / size
-    coords = -width / 2 + (np.arange(size) + 0.5) * step
+    plot_w, plot_h = (size, size) if np.isscalar(size) else size
+    width_x, width_y = native_extent(width, size)
+    owner = np.full((plot_h, plot_w), -1, dtype=np.int32)
+    distance = np.full(owner.shape, np.inf, dtype=np.float32)
+    step = width_x / plot_w
+    cols = -width_x / 2 + (np.arange(plot_w) + 0.5) * step
+    rows = -width_y / 2 + (np.arange(plot_h) + 0.5) * step
     along_km, across_km = instrument.footprint if instrument else (TANGENT_FWHM_KM, NORMAL_FWHM_KM)
     half_length = across_km / 2
 
     for idx, (x, y, tx, ty, _tb, left, right) in enumerate(samples):
         radius = math.hypot(max(left, right), half_length)
-        a, b = np.searchsorted(coords, (x - radius, x + radius))
-        c, d = np.searchsorted(coords, (-y - radius, -y + radius))
-        dx, dy = coords[None, a:b] - x, -coords[c:d, None] - y
+        a, b = np.searchsorted(cols, (x - radius, x + radius))
+        c, d = np.searchsorted(rows, (-y - radius, -y + radius))
+        dx, dy = cols[None, a:b] - x, -rows[c:d, None] - y
         along = dx * tx + dy * ty
         across = -dx * ty + dy * tx
         q = (along / (along_km / 2)) ** 2 + (across / half_length) ** 2
@@ -408,54 +423,55 @@ def draw_native_blocks(samples, width, size, instrument=None):
 def degree_label(value, longitude):
     if longitude:
         value = (value + 180) % 360 - 180
-    minutes = int(round(abs(value) * 60))
-    degrees, remainder = divmod(minutes, 60)
-    hemisphere = ("W" if value < 0 else "E") if longitude else ("S" if value < 0 else "N")
-    if not minutes:
+    degrees = round(abs(value), 4)
+    if not degrees:
         return "0°"
-    return f"{degrees}°{remainder:02d}′{hemisphere}" if remainder else f"{degrees}°{hemisphere}"
+    hemisphere = ("W" if value < 0 else "E") if longitude else ("S" if value < 0 else "N")
+    return f"{degrees:g}°{hemisphere}"
 
 
 def tick_degrees(center, span):
-    intervals = np.array([1, 2, 3, 5, 6, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600, 1200, 2400])
-    ideal = span * 120 / 6
+    intervals = np.array([0.05, 0.1, 0.2, 0.25, 0.5, 1, 2, 5, 10, 20, 40, 60])
+    ideal = 2 * span / 6
     step = intervals[np.argmin(abs(np.log(intervals / ideal)))]
-    start = math.ceil((center - span) * 60 / step)
-    stop = math.floor((center + span) * 60 / step)
-    return np.arange(start, stop + 1) * step / 60
+    start = math.ceil((center - span) / step - 1e-9)
+    stop = math.floor((center + span) / step + 1e-9)
+    return np.arange(start, stop + 1) * step
 
 
 def draw_geo_grid(plot, width, center):
     """Draw graticules in the same projection used for the samples."""
-    size = plot.width
+    plot_w, plot_h = plot.size
+    width_x, width_y = native_extent(width, plot.size)
     latitude, longitude = center
-    pad = width / (2 * EARTH_KM) * 180 / math.pi * 1.25
-    lon_pad = min(179, pad / max(0.15, math.cos(math.radians(latitude))))
-    bounds_lat = np.clip([latitude - pad, latitude + pad], -90, 90)
+    lat_pad = math.degrees(width_y / (2 * EARTH_KM)) * 1.25
+    lon_pad = min(179, math.degrees(width_x / (2 * EARTH_KM)) * 1.25
+                  / max(0.15, math.cos(math.radians(latitude))))
+    bounds_lat = np.clip([latitude - lat_pad, latitude + lat_pad], -90, 90)
     lats, lons = np.linspace(*bounds_lat, 97), np.linspace(longitude - lon_pad, longitude + lon_pad, 97)
     overlay = Image.new("RGBA", plot.size)
     grid = ImageDraw.Draw(overlay)
     labels = []
-    for is_lon, values in [(True, tick_degrees(longitude, lon_pad)), (False, tick_degrees(latitude, pad))]:
+    for is_lon, values in [(True, tick_degrees(longitude, lon_pad)), (False, tick_degrees(latitude, lat_pad))]:
         for value in values:
             if not is_lon and not -90 < value < 90:
                 continue
             x, y = (local_xy(lats, np.full_like(lats, value), *center) if is_lon else
                     local_xy(np.full_like(lons, value), lons, *center))
-            px, py = size * (0.5 + x / width), size * (0.5 - y / width)
-            edge, along, at = (py, px, size - 1) if is_lon else (px, py, 0)
+            px, py = plot_w * (0.5 + x / width_x), plot_h * (0.5 - y / width_y)
+            edge, along, at, limit = (py, px, plot_h - 1, plot_w) if is_lon else (px, py, 0, plot_h)
             matches = np.flatnonzero((edge[:-1] - at) * (edge[1:] - at) <= 0)
             if matches.size:
                 idx = matches[0]
                 if edge[idx] != edge[idx + 1]:
                     pos = along[idx] + (along[idx + 1] - along[idx]) * (at - edge[idx]) / (edge[idx + 1] - edge[idx])
-                    if 7 <= pos <= size - 7:
+                    if 7 <= pos <= limit - 7:
                         labels.append((is_lon, float(pos), degree_label(value, is_lon)))
             distance = np.r_[0, np.cumsum(np.hypot(np.diff(px), np.diff(py)))]
-            dots = np.arange(0, distance[-1], 5)
-            for xx, yy in zip(np.interp(dots, distance, px), np.interp(dots, distance, py)):
-                if 0 <= xx < size and 0 <= yy < size:
-                    grid.point((xx, yy), fill=(19, 35, 49, 125))
+            # Pillow includes both endpoints and clips each dash to the overlay.
+            dashes = np.arange(0, distance[-1], 10)[:, None] + [0, 5]
+            for xs, ys in zip(np.interp(dashes, distance, px), np.interp(dashes, distance, py)):
+                grid.line((xs[0], ys[0], xs[1], ys[1]), fill=(100, 100, 100, 135))
     plot.paste(overlay, mask=overlay.getchannel("A"))
     return labels
 
@@ -463,81 +479,98 @@ def draw_geo_grid(plot, width, center):
 def add_native_labels(plot, owner, samples, width, colors, cutoff):
     if cutoff is None:
         return 0
-    size = plot.width
+    plot_w, plot_h = plot.size
+    width_x, width_y = native_extent(width, plot.size)
     draw = ImageDraw.Draw(plot)
-    pixels_per_km = size / width
-    point_font = font(max(12, min(20, round(1.5 * pixels_per_km))))
-    accepted = []
+    # A box diagonal smaller than the sample spacing fits at any scan angle.
+    fonts = []
+    for size in range(20, 6, -1):
+        face = font(size)
+        x0, y0, x1, y1 = face.getbbox("888")
+        fonts.append((math.hypot(x1 - x0, y1 - y0), face))
+    occupied = np.zeros(owner.shape, dtype=bool)
+    count = 0
     for idx in np.argsort(samples[:, 4], kind="stable"):
-        x, y, _tx, _ty, value, *_ = samples[idx]
+        x, y, _tx, _ty, value, left, right = samples[idx]
         if value > cutoff:
             break
-        px, py = (0.5 + x / width) * size, (0.5 - y / width) * size
-        label = f"{value:.1f}"
-        box = draw.textbbox((px, py), label, font=point_font, anchor="mm")
-        if box[0] < 2 or box[1] < 2 or box[2] >= size - 2 or box[3] >= size - 2:
+        px, py = int((0.5 + x / width_x) * plot_w), int((0.5 - y / width_y) * plot_h)
+        if not (0 <= px < plot_w and 0 <= py < plot_h) or owner[py, px] != idx:
             continue
-        if owner[int(py), int(px)] != idx:
-            continue
-        if any(box[0] < b[2] + 4 and b[0] - 4 < box[2]
-               and box[1] < b[3] + 3 and b[1] - 3 < box[3] for b in accepted):
-            continue
-        luma = float(np.dot(colors[idx], (0.2126, 0.7152, 0.0722)))
-        draw.text((px, py), label, font=point_font, anchor="mm",
-                  fill="#101014" if luma >= 104 else "#ffffff")
-        accepted.append(box)
-    return len(accepted)
+        spacing = 2 * max(left, right) * plot_w / width_x
+        label = f"{round(value):.0f}"
+        for diagonal, face in fonts:
+            if diagonal > spacing and face.size > 7:
+                continue
+            x0, y0, x1, y1 = draw.textbbox((px, py), label, font=face, anchor="mm")
+            if x0 < 1 or y0 < 1 or x1 >= plot_w or y1 >= plot_h:
+                continue
+            area = occupied[y0:y1, x0:x1]
+            if area.any():
+                continue
+            luma = float(np.dot(colors[idx], (0.2126, 0.7152, 0.0722)))
+            draw.text((px, py), label, font=face, anchor="mm",
+                      fill="#ffffff" if luma < 65 else "#101014")
+            area[:] = True
+            count += 1
+            break
+    return count
 
 
 def render_native(swaths, width, center, path, annotation, args, instrument=None):
-    samples = np.concatenate([native_samples(s, width, args.tile_width == "sample", instrument)
+    size = (990, 860)
+    plot_w, plot_h = size
+    plot_x, plot_y = 88, 52
+    right, bottom = plot_x + plot_w - 1, plot_y + plot_h - 1
+    extent = native_extent(width, size)
+    samples = np.concatenate([native_samples(s, extent, args.tile_width == "sample", instrument)
                               for s in swaths])
-    size, plot_x = 920, 105
-    plot_y = 99 if annotation else 72
-    owner = draw_native_blocks(samples, width, size, instrument)
+    owner = draw_native_blocks(samples, extent, size, instrument)
     covered = owner >= 0
     if not np.any(covered):
         raise ValueError("No usable native sample intersects this map. Check the center and swath.")
     palette = EXPOSED_PALETTE if args.exposed else NATIVE_PALETTE
     colors = native_colors(samples[:, 4], args.range, palette)
-    rgb = np.full((size, size, 3), 255, dtype=np.uint8)
+    rgb = np.full((*owner.shape, 3), 255, dtype=np.uint8)
     rgb[covered] = colors[owner[covered]]
     plot = Image.fromarray(rgb)
-    ticks = draw_geo_grid(plot, width, center)
+    ticks = draw_geo_grid(plot, extent, center)
     cutoff = None if args.no_labels else args.label_max
-    count = add_native_labels(plot, owner, samples, width, colors, cutoff)
+    count = add_native_labels(plot, owner, samples, extent, colors, cutoff)
 
-    page = Image.new("RGB", (1160, plot_y + size + 72), "white")
+    page = Image.new("RGB", (1200, 960), "white")
     page.paste(plot, (plot_x, plot_y))
     draw = ImageDraw.Draw(page)
-    horn_pair = "".join(s.horn for s in swaths)
     profile = instrument or INSTRUMENTS["amsr2"]
+    horn_pair = "".join(s.horn for s in swaths) if profile.key in ("amsr2", "amsr3") else ""
     band = profile.band(args.channel)
-    title = "  ".join(filter(None, (profile.title, horn_pair, f"{band} (K)")))
+    title = " ".join(filter(None, (profile.title, horn_pair, band)))
     if args.demo:
-        title = "模拟眼墙  /  原始扫描色块 (K)"
-    draw.text((plot_x + size / 2, 40), title, font=font(40, True), fill=INK, anchor="mm")
+        title = "模拟眼墙  /  原始扫描色块"
     if annotation:
-        subtitle_font = font(23)
-        while draw.textlength(annotation, font=subtitle_font) > size and subtitle_font.size > 12:
-            subtitle_font = font(subtitle_font.size - 1)
-        draw.text((plot_x + size / 2, 76), annotation, font=subtitle_font, fill=SECONDARY, anchor="mm")
-    draw.rectangle((plot_x, plot_y, plot_x + size, plot_y + size), outline=FRAME, width=2)
+        title += "  " + " ".join(annotation.splitlines())
+    title_font = font(28)
+    while title_font.getlength(title) > plot_w and title_font.size > 1:
+        title_font = font(title_font.size - 1)
+    draw.text((plot_x + plot_w / 2, plot_y - 10), title, font=title_font, fill="black", anchor="mb")
+    draw.rectangle((plot_x, plot_y, right, bottom), outline="black")
+    tick_font = font(18)
     for is_lon, pos, label in ticks:
         if is_lon:
-            x, y = plot_x + pos, plot_y + size
-            draw.line((x, y-8, x, y+2), fill=FRAME)
-            draw.text((x, y+11), label, font=font(19), fill=INK, anchor="mt")
+            x = plot_x + round(pos)
+            draw.line((x, bottom, x, bottom + 6), fill="black")
+            draw.text((x, bottom + 11), label, font=tick_font, fill="black", anchor="mt")
         else:
-            x, y = plot_x, plot_y + pos
-            draw.line((x-2, y, x+8, y), fill=FRAME)
-            draw.text((x-10, y), label, font=font(19), fill=INK, anchor="rm")
+            y = plot_y + round(pos)
+            draw.line((plot_x - 6, y, plot_x, y), fill="black")
+            draw.text((plot_x - 10, y), label, font=tick_font, fill="black", anchor="rm")
 
     low, high = args.range
-    legend_x = plot_x + size + 24
-    legend = native_colors(np.linspace(high, low, size), args.range, palette)
-    page.paste(Image.fromarray(np.repeat(legend[:, None, :], 33, axis=1)), (legend_x, plot_y))
-    draw.rectangle((legend_x, plot_y, legend_x + 33, plot_y + size), outline=FRAME, width=1)
+    legend_x, legend_w = right + 17, 26
+    legend_right = legend_x + legend_w - 1
+    legend = native_colors(np.linspace(high, low, plot_h), args.range, palette)
+    page.paste(Image.fromarray(np.repeat(legend[:, None, :], legend_w, axis=1)), (legend_x, plot_y))
+    draw.rectangle((legend_x, plot_y, legend_right, bottom), outline="black")
     if args.exposed:
         color_ticks = [value for value, _ in palette]
     elif (low, high) == NATIVE_RANGE:
@@ -547,10 +580,16 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
     else:
         color_ticks = np.linspace(low, high, 5)
     for value in color_ticks:
-        y = plot_y + size * (high - value) / (high - low)
-        draw.line((legend_x+27, y, legend_x+34, y), fill=FRAME)
-        draw.text((legend_x+42, y), f"{value:g}", font=font(22), fill=INK, anchor="lm")
-    draw.text((page.width/2, page.height-17), DISCLAIMER, font=font(13), fill=SECONDARY, anchor="mm")
+        y = plot_y + round((plot_h - 1) * (high - value) / (high - low))
+        draw.line((legend_right, y, legend_right + 6, y), fill="black")
+        draw.text((legend_right + 10, y), f"{value:g}", font=tick_font, fill="black", anchor="lm")
+    axis_title = "Brightness Temperature (K)"
+    axis_font = font(22)
+    x0, y0, x1, y1 = axis_font.getbbox(axis_title)
+    mask = Image.new("L", (x1 - x0, y1 - y0))
+    ImageDraw.Draw(mask).text((-x0, -y0), axis_title, font=axis_font, fill=255)
+    mask = mask.transpose(Image.Transpose.ROTATE_90)
+    page.paste("black", (1181 - mask.width // 2, plot_y + (plot_h - mask.height) // 2), mask)
     page.save(path, dpi=(160, 160))
     return {"native_samples": int(np.unique(owner[covered]).size), "value_labels": count}
 
@@ -604,7 +643,7 @@ def main():
                         help="single native-sample chart or four-panel gridding comparison")
     parser.add_argument("--tile-width", choices=["sample", "nominal"], default="sample",
                         help="scan-matched width or nominal instrument footprint in native layout")
-    parser.add_argument("--label-max", type=float, default=220, help="maximum K to label in native layout")
+    parser.add_argument("--label-max", type=float, default=225, help="maximum K to label in native layout")
     parser.add_argument("--no-labels", action="store_true", help="hide values in native layout")
     parser.add_argument("--label", default="", help="storm and observation time to show on the image")
     parser.add_argument("--out", type=Path)
