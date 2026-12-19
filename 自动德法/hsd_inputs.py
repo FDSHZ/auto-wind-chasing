@@ -285,7 +285,7 @@ def sample(frames, lat, lon):
 
 JMA_BASE = "https://www.jma.go.jp/bosai/typhoon/data/"
 JTWC_BASE = "https://www.metoc.navy.mil/jtwc/"
-SSD = "https://www.ssd.noaa.gov/PS/TROP/DATA/ATCF/JTWC/"
+RAMMB = "https://rammb-data.cira.colostate.edu/tc_realtime/"
 NHC = "https://ftp.nhc.noaa.gov/atcf/"
 
 
@@ -392,8 +392,42 @@ def active_deck(body, basin, number, now, numbered_positions):
     if not invest:
         # A newly numbered deck may carry over the disturbance's exact fixes
         # even while the original DB file is still listed and recently updated.
-        numbered_positions.update((basin.lower(), p["utc"][:16]+"Z", p["lat"], p["lon"])
+        numbered_positions.update((basin.lower(), p["utc"][:16]+"Z", round(p["lat"], 1), round(p["lon"], 1))
                                   for p in deck["points"])
+    lon = point["lon"]
+    if basin == "SH":
+        suffix = "S" if 0 <= lon < 135 else "P"
+    elif basin == "IO":
+        suffix = "A" if lon < 77 else "B"
+    else:
+        suffix = SUFFIX[basin]
+    return number+suffix, "INVEST" if invest else name.upper(), dt, [point["lat"], lon]
+
+
+def rammb_ids(body):
+    pattern = r"storm\.asp\?storm_identifier=([a-z]{2})((?:[0-4]|9)\d)(\d{4})"
+    seen = {}
+    for basin, number, year in re.findall(pattern, body, re.I):
+        b = basin.lower()
+        seen.setdefault(b + number + year, (b, number, year))
+    return sorted(seen.values())
+
+
+def active_rammb(body, basin, number, year, now, numbered_positions):
+    storm_id = f"{basin}{number}{year}"
+    track = parse_rammb(body, "B", storm_id)
+    point = track["points"][-1]
+    dt = datetime.fromisoformat(point["utc"].replace("Z", "+00:00"))
+    invest = number.startswith("9")
+    if not -timedelta(hours=3) <= now-dt <= timedelta(hours=18 if invest else 24):
+        return None
+    name = track["storm"].partition("-")[2]
+    if invest and name:
+        return None
+    if not invest:
+        numbered_positions.update(
+            (basin.lower(), p["utc"][:16]+"Z", round(p["lat"], 1), round(p["lon"], 1))
+            for p in track["points"])
     lon = point["lon"]
     if basin == "SH":
         suffix = "S" if 0 <= lon < 135 else "P"
@@ -468,24 +502,43 @@ def active_storms(read=read_feed, now=None, *, disk_only=True):
                 add("JTWC", *item)
         except errors:
             failures.append("JTWC " + product)
-    for source, base, basins in (("JTWC", SSD, {"wp", "sh", "io"}),
-                                 ("NHC", NHC+"btk/", {"al", "ep", "cp"})):
-        numbered_positions = set()
-        try:
-            for filename, basin, number in recent_decks(read(base), basins, now):
-                try:
-                    item = active_deck(read(base+filename), basin, number, now, numbered_positions)
-                    if item:
-                        add(source, *item)
-                except errors:
-                    failures.append(filename)
-        except errors:
-            failures.append(source+" ATCF")
+    def drop_renumbered(source, numbered_positions):
         for key, fix in list(fixes.items()):
             agency, identity = key
             if agency == source and isinstance(identity, tuple) and identity[1].startswith("9"):
-                if (identity[2], fix["utc"], *fix["center"]) in numbered_positions:
+                coord = (identity[2], fix["utc"], round(fix["center"][0], 1), round(fix["center"][1], 1))
+                if coord in numbered_positions:
                     del fixes[key]
+
+    jtwc_numbered = set()
+    try:
+        for basin, number, year in rammb_ids(read(RAMMB + "index.asp")):
+            if basin not in {"wp", "sh", "io"}:
+                continue
+            storm_id = f"{basin}{number}{year}"
+            try:
+                body = read(f"{RAMMB}storm.asp?storm_identifier={storm_id}")
+                item = active_rammb(body, basin.upper(), number, year, now, jtwc_numbered)
+                if item:
+                    add("JTWC", *item)
+            except errors:
+                failures.append(storm_id)
+    except errors:
+        failures.append("CIRA RAMMB")
+    drop_renumbered("JTWC", jtwc_numbered)
+
+    nhc_numbered = set()
+    try:
+        for filename, basin, number in recent_decks(read(NHC+"btk/"), {"al", "ep", "cp"}, now):
+            try:
+                item = active_deck(read(NHC+"btk/"+filename), basin, number, now, nhc_numbered)
+                if item:
+                    add("NHC", *item)
+            except errors:
+                failures.append(filename)
+    except errors:
+        failures.append("NHC ATCF")
+    drop_renumbered("NHC", nhc_numbered)
     if disk_only:
         fixes = {k: v for k, v in fixes.items() if on_disk(*v["center"])}
     status = f"葵花可视范围内 {len(fixes)} 个初猜" if fixes else "暂未获取可视范围内的活跃系统"
@@ -653,6 +706,89 @@ def table_number(row, index):
     return float(value[0]) * (-1 if cell.endswith(("S", "W")) else 1)
 
 
+RAMMB_LABELS = {"TROPICAL", "SUBTROPICAL", "EXTRATROPICAL", "POST-TROPICAL",
+                "CYCLONE", "DEPRESSION", "STORM", "TYPHOON", "HURRICANE",
+                "DISTURBANCE", "REMNANTS", "LOW", "SYSTEM"}
+
+
+def rammb_name(title, storm_id):
+    match = re.search(rf"\b{re.escape(storm_id)}\s*-\s*(.+)", title, re.I)
+    if not match:
+        return ""
+    cleaned = re.sub(r"\([^)]*\)", " ", match[1])
+    cleaned = re.split(r"\s+-\s+", cleaned)[0]
+    tokens = cleaned.split()
+    if not tokens:
+        return ""
+    last = tokens[-1].upper()
+    if last in RAMMB_LABELS or re.fullmatch(r"\d{2}[A-Z]{1,2}", last):
+        return ""
+    return storm_name(last)
+
+
+def parse_rammb(body, code=None, storm_id=None):
+    marker = re.search(r"track\s+history", body, re.I)
+    if not marker:
+        raise ValueError("RAMMB 页面缺少 Track History")
+    table_match = re.search(r"<table\b[^>]*>.*?</table>", body[marker.end():], re.I | re.S)
+    if not table_match:
+        raise ValueError("RAMMB 页面缺少 Track History 表格")
+    name = ""
+    if storm_id:
+        for tag in re.finditer(r"<(?:title|h2)\b[^>]*>.*?</(?:title|h2)>", body[:marker.start()], re.I | re.S):
+            heading = TrackTable()
+            heading.feed(tag[0])
+            name = rammb_name(" ".join(heading.heading), storm_id)
+            if name:
+                break
+    table = TrackTable()
+    table.feed(table_match[0])
+    invest = bool(storm_id and re.match(r"^[a-z]{2}9\d\d{4}$", storm_id, re.I))
+    points, columns = [], {}
+    for row in table.rows:
+        headers = [c.lower() for c in row]
+        if any("synoptic" in c or c == "time" for c in headers) and any(c.startswith("lat") for c in headers):
+            columns = {}
+            for i, cell in enumerate(headers):
+                if "synoptic" in cell or cell == "time":
+                    columns.setdefault("time", i)
+                elif cell.startswith("lat"):
+                    columns.setdefault("lat", i)
+                elif cell.startswith("lon"):
+                    columns.setdefault("lon", i)
+                elif "intensity" in cell or "wind" in cell:
+                    columns.setdefault("wind", i)
+            continue
+        if len(row) < 4:
+            continue
+        t_idx = columns.get("time", 0)
+        lat_idx = columns.get("lat", 1)
+        lon_idx = columns.get("lon", 2)
+        wind_idx = columns.get("wind", 3)
+        if max(t_idx, lat_idx, lon_idx) >= len(row):
+            continue
+        match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[T\s]+(\d{2}:\d{2})(?::\d{2})?Z?", row[t_idx].strip())
+        if not match:
+            continue
+        lat = table_number(row, lat_idx)
+        lon = table_number(row, lon_idx)
+        if lat is None or lon is None:
+            continue
+        wind_raw = table_number(row, wind_idx)
+        wind = int(round(wind_raw)) if wind_raw is not None and wind_raw >= 0 else None
+        if invest or wind is None or wind < 25:
+            status = "DB"
+        elif wind < 34:
+            status = "TD"
+        elif wind < 64:
+            status = "TS"
+        else:
+            status = "TY"
+        when = datetime.strptime(f"{match[1]} {match[2]}", "%Y-%m-%d %H:%M").replace(tzinfo=UTC)
+        points.append(track_point(when, lat, lon, wind, status))
+    return make_track("jtwc", code or (storm_id.upper() if storm_id else "RAMMB"), name, points)
+
+
 def parse_digital_typhoon(body, code):
     table = TrackTable()
     table.feed(body)
@@ -796,8 +932,10 @@ def normalize_storm_number(value, *, source=None, year=None):
 
 def jtwc_track(year, number, basin, code):
     filename = f"b{basin}{number}{year}.dat"
+    storm_id = f"{basin}{number}{year}"
+    rammb_url = f"{RAMMB}storm.asp?storm_identifier={storm_id}"
     urls = [f"https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{year}/{filename}",
-            SSD + filename,
+            rammb_url,
             f"{JTWC_BASE}products/best-tracks/{year}/{year}s-b{basin}/b{basin}{year}.zip"]
     if basin in ("al", "ep", "cp"):
         nhc = [NHC+"btk/"+filename, urls[0], f"{NHC}archive/{year}/{filename}.gz",
@@ -808,6 +946,8 @@ def jtwc_track(year, number, basin, code):
         try:
             with urlopen(url, timeout=30) as response:
                 data = response.read()
+            if url == rammb_url:
+                return parse_rammb(data.decode("utf-8-sig"), code, storm_id)
             if url.endswith(".zip"):
                 with zipfile.ZipFile(BytesIO(data)) as archive:
                     member = next((s for s in archive.namelist()

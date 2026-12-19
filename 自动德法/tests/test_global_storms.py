@@ -37,6 +37,27 @@ def listing(*names):
     return "\n".join(f'<a href="{n}.dat">{n}.dat</a>  2026-12-19 05:34  2K' for n in names)
 
 
+def rammb_index(*ids):
+    return "\n".join(f'<a href="storm.asp?storm_identifier={sid}">{sid.upper()}</a>' for sid in ids)
+
+
+def rammb_page(heading, rows, *, forecast=None):
+    def render(items):
+        body = "\n".join(
+            f"<tr><td>{t}</td><td>{lat}</td><td>{lon}</td><td>{wind}</td></tr>"
+            for t, lat, lon, wind in items)
+        return (
+            "<table><tr><td>Synoptic Time</td><td>Latitude</td><td>Longitude</td>"
+            f"<td>Intensity</td></tr>{body}</table>")
+
+    fcst = ""
+    if forecast is not None:
+        fcst = f"<h3>Forecast Track</h3>{render(forecast)}"
+    return (
+        f"<html><head><title>RAMMB: TC Real-Time: {heading}</title></head>"
+        f"<body><h2>{heading}</h2>{fcst}<h3>Track History</h3>{render(rows)}</body></html>")
+
+
 class GlobalStorms(unittest.TestCase):
     def test_text_position_and_issue(self):
         items = list(hsd.jtwc_fixes(WEST, NOW))
@@ -47,6 +68,7 @@ class GlobalStorms(unittest.TestCase):
 
     def test_sources_and_aliases(self):
         nhc = hsd.NHC+"btk/"
+        rammb = hsd.RAMMB+"storm.asp?storm_identifier="
         feeds = {
             hsd.JMA_BASE+"targetTc.json": "[]",
             hsd.JTWC_BASE+"rss/jtwc.rss": "<rss>wp0326web.txt</rss>",
@@ -54,13 +76,25 @@ class GlobalStorms(unittest.TestCase):
                 "WP032026 (NAME) WARNING POSITION: 190000Z --- NEAR 10N 128E",
             hsd.JTWC_BASE+"products/abpwweb.txt": WEST,
             hsd.JTWC_BASE+"products/abioweb.txt": SOUTH,
-            hsd.SSD: listing("bwp912026", "bsh942027", "bio962026", "bwp032026", "bwp992026")
-                     + "\n bwp982026.dat 2026-12-05 06:00",
-            hsd.SSD+"bwp912026.dat": best("WP", "91", "1290E"),
-            hsd.SSD+"bwp032026.dat": best("WP", "03", "1285E", "TS", name="BETA"),
-            hsd.SSD+"bsh942027.dat": best("SH", "94", "1710W", time="2026121900"),
-            hsd.SSD+"bio962026.dat": best("IO", "96", "0610E"),
-            hsd.SSD+"bwp992026.dat": best("WP", "99", "1270E", time="2026121700"),
+            hsd.RAMMB+"index.asp": rammb_index(
+                "wp912026", "wp912026", "wp922026", "sh942027", "io962026",
+                "wp032026", "wp992026", "al022026", "ep012026"),
+            rammb+"wp912026": rammb_page(
+                "WP912026 - INVEST", [("2026-12-19 06:00", 10.0, 129.0, 25)],
+                forecast=[("2026-12-20 06:00", 99.0, 99.0, 99)]),
+            rammb+"wp922026": rammb_page(
+                "WP922026 - INVEST", [("2026-12-19 00:00", 10.0, 128.0, 20)]),
+            rammb+"wp032026": rammb_page(
+                "WP032026 - Tropical Storm BETA",
+                [("2026-12-19 06:00", 10.0, 128.5, 35),
+                 ("2026-12-19 00:00", 10.0, 128.0, 20)],
+                forecast=[("2026-12-20 00:00", 12.0, 127.0, 55)]),
+            rammb+"sh942027": rammb_page(
+                "SH942027 - INVEST", [("2026-12-19 00:00", -10.0, -171.0, 20)]),
+            rammb+"io962026": rammb_page(
+                "IO962026 - INVEST", [("2026-12-19 06:00", 10.0, 61.0, 25)]),
+            rammb+"wp992026": rammb_page(
+                "WP992026 - INVEST", [("2026-12-17 00:00", 10.0, 127.0, 20)]),
             nhc: listing("bal972026", "bal982026", "bal992026", "bep012026", "bcp902026",
                          "bal022026", "bal502026", "bal962026"),
             nhc+"bal972026.dat": best("AL", "97", "600W")+"\n"+
@@ -84,7 +118,8 @@ class GlobalStorms(unittest.TestCase):
         self.assertEqual(len(rows), len(result["storms"]))
         self.assertEqual(set(rows), {"91W", "93W", "94P", "95B", "96A", "03W",
                                      "97L", "02L", "01E", "90C"})
-        self.assertNotIn(hsd.SSD+"bwp982026.dat", seen)
+        self.assertNotIn(rammb+"al022026", seen)
+        self.assertNotIn(rammb+"ep012026", seen)
         self.assertNotIn(nhc+"bal502026.dat", seen)
         self.assertEqual(rows["91W"]["center"], [10, 129])
         self.assertEqual(rows["94P"]["center"], [-11, -170])
@@ -92,6 +127,7 @@ class GlobalStorms(unittest.TestCase):
         self.assertEqual(rows["97L"]["center"], [10, -60])
         self.assertEqual(rows["97L"]["source"], "NHC")
         self.assertEqual(rows["03W"]["name"], "BETA")
+        self.assertEqual(rows["03W"]["center"], [10.0, 128.5])
         disk = {s["id"] for s in hsd.active_storms(read, NOW)["storms"]}
         self.assertTrue({"91W", "94P", "95B", "90C"} <= disk)
         self.assertTrue({"01E", "97L", "02L"}.isdisjoint(disk))
@@ -131,15 +167,42 @@ class GlobalStorms(unittest.TestCase):
         self.assertEqual(track["source"], "nhc")
         self.assertEqual([call.args[0] for call in get.call_args_list], [hsd.NHC+"btk/bcp902026.dat"])
 
-        with patch.object(hsd, "urlopen", side_effect=[OSError()]*4 + [BytesIO(cp_dat)]) as get:
+        cp_html = rammb_page("CP902026 - INVEST", [("2026-12-19 06:00", 10.0, -168.0, 20)]).encode()
+        with patch.object(hsd, "urlopen", side_effect=[OSError()]*4 + [BytesIO(cp_html)]) as get:
             fallback = hsd.online_track(cp)
         self.assertEqual(fallback["source"], "jtwc")
+        self.assertEqual(fallback["points"][0]["status"], "DB")
         self.assertEqual([call.args[0] for call in get.call_args_list], [
             hsd.NHC+"btk/bcp902026.dat",
             "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/2026/bcp902026.dat",
             hsd.NHC+"archive/2026/bcp902026.dat.gz",
             hsd.NHC+"archive/2026/bcp902026.dat",
-            hsd.SSD+"bcp902026.dat"])
+            f"{hsd.RAMMB}storm.asp?storm_identifier=cp902026"])
+
+    def test_rammb_track_history_status_and_names(self):
+        self.assertEqual(hsd.rammb_name("SH072027 - Tropical Cyclone (<34 kt) YANI", "sh072027"), "Yani")
+        self.assertEqual(hsd.rammb_name("SH072027 - Tropical Cyclone (<34 kt) 07P", "sh072027"), "")
+        self.assertEqual(hsd.rammb_name("SH072027 - Tropical Cyclone (<34 kt)", "sh072027"), "")
+        self.assertEqual(hsd.rammb_name("WP012026 - 01W", "wp012026"), "")
+        self.assertEqual(hsd.rammb_name("IO952026 - INVEST", "io952026"), "")
+
+        html = rammb_page(
+            "SH072027 - Tropical Cyclone (&lt;34 kt) YANI",
+            [("2026-12-19 06:00", -9.0, 197.7, 70),
+             ("2026-12-19 00:00", -9.4, -162.3, 40),
+             ("2026-12-18 18:00", -9.8, -162.0, 28),
+             ("2026-12-18 12:00", -10.0, -161.5, 15)],
+            forecast=[("2026-12-20 00:00", -8.0, -164.0, 90)]).encode()
+        storm = hsd.normalize_storm_number("SH072027")
+        with patch.object(hsd, "urlopen", side_effect=[OSError(), BytesIO(html)]):
+            track = hsd.online_track(storm)
+        self.assertEqual(track["storm"], "202707SH-Yani")
+        self.assertEqual(track["source"], "jtwc")
+        self.assertEqual([p["status"] for p in track["points"]], ["DB", "TD", "TS", "TY"])
+        self.assertEqual([p["wind_kt"] for p in track["points"]], [15, 28, 40, 70])
+        self.assertAlmostEqual(track["points"][-1]["lon"], -162.3)
+        self.assertEqual([dt.tropical_point(p, "jtwc") for p in track["points"]],
+                         [False, True, True, True])
 
     def test_manual_even_when_offline(self):
         for answer, mode in (("", "--track"), ("w 20", "--watch"), ("l", "--live")):

@@ -125,7 +125,7 @@ class Sources(unittest.TestCase):
             self.assertEqual(hsd.replay_track("2629W")["storm"], "202629W-Champi")
         self.assertEqual([call.args[0] for call in fetch.call_args_list], [
             "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/2026/bwp292026.dat",
-            "https://www.ssd.noaa.gov/PS/TROP/DATA/ATCF/JTWC/bwp292026.dat",
+            f"{hsd.RAMMB}storm.asp?storm_identifier=wp292026",
             "https://www.metoc.navy.mil/jtwc/products/best-tracks/2026/2026s-bwp/bwp2026.zip"])
 
     def test_files(self):
