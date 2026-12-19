@@ -23,6 +23,7 @@ from zhuifeng_common import open_preview, split_dragged_paths
 import center_fix
 import dvorak_plot as plot
 import dvorak_rules as rules
+import grid_ir
 import hsd_inputs as hsd
 
 PLOTS = Path(__file__).resolve().parent / "出图"
@@ -867,6 +868,22 @@ def structure(t, step, report):
 
 
 def measure(args, parser, interactive=False, *, downloaded=None):
+    if args.local and any(grid_ir.is_grid(p) for p in args.local):
+        if len(args.local) != 1:
+            raise ValueError("网格红外请一次只传一个文件")
+        target = None if args.utc == "latest" else rules.instant(args.utc)
+        with grid_ir.open_grid(args.local[0], target) as scene:
+            if not (scene.time or target):
+                raise ValueError("无法识别网格时间，请指定 --utc")
+            observed = scene.time or target
+            if target and not scene.multitime and getattr(args, "replay", None) is None:
+                observed = target
+            args.utc = rules.stamp(observed.isoformat())
+            return _measure(args, parser, interactive, scene=scene)
+    return _measure(args, parser, interactive, downloaded=downloaded)
+
+
+def _measure(args, parser, interactive, *, downloaded=None, scene=None):
     base = Path(__file__).resolve().parent
     center = args.center
     step, radius = .5, 150
@@ -898,21 +915,25 @@ def measure(args, parser, interactive=False, *, downloaded=None):
                     segments = required
                     time, paths = hsd.download(time.isoformat(), args.band, segments, args.cache)
         utc = time.strftime("%Y-%m-%d %H:%M")
-    frames = []
-    for i, path in enumerate(paths):
-        try:
-            frames.append(hsd.read_hsd(path))
-        except (OSError, EOFError, ValueError, struct.error):
-            if args.local:
-                raise
-            # A pre-existing cache entry may have been truncated externally.
-            hsd.fetch(hsd.segment_url(time, args.band, segments[i]), args.cache, refresh=True)
-            frames.append(hsd.read_hsd(path))
-    bands = {m["band_num"] for m, _ in frames}
-    if len(bands) != 1:
-        parser.error("不能混合通道")
-    band = bands.pop()
-    if cascade:
+    if scene is not None:
+        band = "IR"
+        ascat = mw = vis = False
+    else:
+        frames = []
+        for i, path in enumerate(paths):
+            try:
+                frames.append(hsd.read_hsd(path))
+            except (OSError, EOFError, ValueError, struct.error):
+                if args.local:
+                    raise
+                # A pre-existing cache entry may have been truncated externally.
+                hsd.fetch(hsd.segment_url(time, args.band, segments[i]), args.cache, refresh=True)
+                frames.append(hsd.read_hsd(path))
+        bands = {m["band_num"] for m, _ in frames}
+        if len(bands) != 1:
+            parser.error("不能混合通道")
+        band = bands.pop()
+    if cascade and scene is None:
         if band != 13 and args.pattern == "embc":
             auto = check_eye = False
         ascat = mw = vis = band == 13 and time is not None
@@ -923,10 +944,17 @@ def measure(args, parser, interactive=False, *, downloaded=None):
         parser.error("--ascat-fix 仅支持 B13")
     if args.local and (vis or ascat):
         segments = [m["segment_num"] for m, _ in frames]
-    if band < 7 or (vis and band != 13):
+    if scene is None and (band < 7 or (vis and band != 13)):
         parser.error("德法仅支持红外通道，--vis-fix 仅支持 B13")
-    t = hsd.sample(frames, *hsd.grid(center, radius, step))
+
+    def sample_at(origin):
+        coords = hsd.grid(origin, radius, step)
+        return scene.sample(*coords) if scene is not None else hsd.sample(frames, *coords)
+
+    t = sample_at(center)
     if not np.isfinite(t).any():
+        if scene is not None:
+            raise ValueError("网格窗口没有有效亮温")
         parser.error("窗口没有有效亮温")
     if mw and band != 13:
         parser.error("--mw-fix 仅支持 B13")
@@ -946,7 +974,7 @@ def measure(args, parser, interactive=False, *, downloaded=None):
             dy, dx = (point-np.array(field.shape)//2)*step*hsd.NMI_KM
             if not circular or np.hypot(dx, dy) <= search*hsd.NMI_KM:
                 candidate = hsd.xy_to_latlon(dx, -dy, *origin)
-                check = hsd.sample(frames, *hsd.grid(candidate, radius, step))
+                check = sample_at(candidate)
                 result = _valid_eye(check, step, stage)
                 if result is not None:
                     return result, candidate, check
@@ -961,7 +989,7 @@ def measure(args, parser, interactive=False, *, downloaded=None):
                     frames.append(hsd.read_hsd(path))
                     paths.append(path)
                     segments.append(seg)
-        field = hsd.sample(frames, *hsd.grid(target, radius, step))
+        field = sample_at(target)
         if not np.isfinite(field[tuple(np.array(field.shape)//2)]):
             raise ValueError("缺少中心亮温")
         return field
@@ -1078,8 +1106,11 @@ def measure(args, parser, interactive=False, *, downloaded=None):
         parser.error("未找到合格闭合眼")
     report = classify(t, step, center[0], args.pattern, allowed, getattr(args, "no_bf", False),
                       report, allow_eye)
-    if band == 13:
+    if band == 13 or scene is not None:
         report["structure"] = structure(t, step, report)
+    if scene is not None:
+        report["vis_fix"] = dict(used=False, reason="gridded_ir")
+        report["ir_channel"] = scene.channel
     if not args.storm:
         report.pop("auto_patterns", None)
         if allowed and report["pattern"] == "embc":
@@ -1091,7 +1122,8 @@ def measure(args, parser, interactive=False, *, downloaded=None):
     if (interactive or args.storm) and utc != "LOCAL":
         stamp = rules.instant(utc).strftime("%Y%m%d_%H%M")
     prefix = f"{args.storm}_" if args.storm else ""
-    path = args.output or folder / f"{prefix}{stamp}_B{band:02}_BD.png"
+    label = "IR" if scene is not None else f"B{band:02}"
+    path = args.output or folder / f"{prefix}{stamp}_{label}_BD.png"
     report.update(utc=utc, band=band, input_center=args.center, center=center,
                   min_c=float(np.nanmin(t)), png=str(path),
                   segments=[str(p) for p in paths])
@@ -1114,7 +1146,7 @@ def frame_inputs(report):
         inputs["auto_patterns"] = {
             name: {k: v for k, v in candidate.items() if k != "ruler"}
             for name, candidate in report["auto_patterns"].items()}
-    for key in ("ascat_fix", "mw_fix", "vis_fix", "input_center", "image_utc",
+    for key in ("ascat_fix", "mw_fix", "vis_fix", "input_center", "image_utc", "ir_channel",
                 "track_wind_kt", "track_source", *rules.GEOMETRY):
         if key in report:
             inputs[key] = report[key]
@@ -1226,7 +1258,12 @@ def _dense_interval(step):
     return timedelta(minutes=10 * ticks)
 
 
-def _dense_replay_points(eligible, step):
+def _dense_replay_points(eligible, step, *, gridded=False):
+    def visible(time, lat, lon):
+        if gridded:
+            return abs(lat) <= 70 and not hsd.uses_hsd(time, lat, lon)
+        return hsd.on_disk(lat, lon)
+
     interval = _dense_interval(step)
     tick = timedelta(minutes=10)
     first = eligible[0][0]
@@ -1239,7 +1276,7 @@ def _dense_replay_points(eligible, step):
         # Start each segment at the next grid slot, keeping the same phase across gaps.
         slot = t0 + (origin - t0) % interval
         if slot == t0:
-            if hsd.on_disk(p0["lat"], p0["lon"]):
+            if visible(t0, p0["lat"], p0["lon"]):
                 selected.append(p0)
             slot += interval
         if i + 1 == len(eligible):
@@ -1250,7 +1287,7 @@ def _dense_replay_points(eligible, step):
         while slot < t1:
             fraction = (slot - t0) / (t1 - t0)
             lat, lon = interpolate_center([p0["lat"], p0["lon"]], [p1["lat"], p1["lon"]], fraction)
-            if hsd.on_disk(lat, lon):
+            if visible(slot, lat, lon):
                 point = hsd.track_point(slot, lat, lon, wind=None)
                 a, b = p0.get("wind_kt"), p1.get("wind_kt")
                 if a and b:
@@ -1267,7 +1304,25 @@ def replay_points(track, step=6., start=None, end=None):
     upper = rules.instant(end) if end else None
     if lower and upper and lower > upper:
         raise ValueError("--start 不能晚于 --end")
-    operational = rules.instant("2015-07-07T00:00Z")
+    # Keep the original HSD grid phase, bracketing fixes and start/end rules
+    # independent of any additional historical or off-disk observations.
+    selected = _select_points(track, step, lower, upper)
+    candidates = [p for p in track["points"] if
+                  hsd.GRID_START <= (t := rules.instant(p["utc"])) and abs(p["lat"]) <= 70
+                  and not hsd.uses_hsd(t, p["lat"], p["lon"])]
+    if not candidates:
+        return selected
+    if step % 3:
+        if not selected and any((not lower or rules.instant(p["utc"]) >= lower)
+                                and (not upper or rules.instant(p["utc"]) <= upper) for p in candidates):
+            raise ValueError("古早或圆盘外复盘的 --step 须为 3 小时的正整数倍")
+        return selected
+    extra = _select_points(track, step, lower, upper, gridded=True)
+    return sorted(selected + extra, key=lambda p: rules.instant(p["utc"]))
+
+
+def _select_points(track, step, lower, upper, *, gridded=False):
+    operational = hsd.GRID_START if gridded else hsd.HSD_START
     points = track["points"]
     if step < 6:
         # Keep the original grid phase and both bracketing fixes, even off disk.
@@ -1278,7 +1333,7 @@ def replay_points(track, step=6., start=None, end=None):
             anchors = [(rules.instant(p["utc"]), p) for p in segment]
             anchors = [(time, p) for time, p in anchors if time >= operational]
             if anchors:
-                selected.extend(_dense_replay_points(anchors, step))
+                selected.extend(_dense_replay_points(anchors, step, gridded=gridded))
         return [p for p in selected if (not lower or rules.instant(p["utc"]) >= lower)
                 and (not upper or rules.instant(p["utc"]) <= upper)]
     if upper is None:
@@ -1292,7 +1347,12 @@ def replay_points(track, step=6., start=None, end=None):
         time = rules.instant(point["utc"])
         if time > upper:
             break
-        if time < operational or (lower and time < lower) or not hsd.on_disk(point["lat"], point["lon"]):
+        if time < operational or (lower and time < lower):
+            continue
+        if gridded:
+            if abs(point["lat"]) > 70 or hsd.uses_hsd(time, point["lat"], point["lon"]):
+                continue
+        elif not hsd.on_disk(point["lat"], point["lon"]):
             continue
         if not started:
             if not tropical_point(point, track["source"]):
@@ -1332,6 +1392,10 @@ def align_slot(report, slot, args):
 
 
 def measure_replay(args, parser, target):
+    if getattr(args, "replay", None) is not None and not hsd.uses_hsd(target, *args.center):
+        args.local = [hsd.grid_path(target, args.center, args.cache)]
+        args.utc = rules.stamp(target.isoformat())
+        return measure(args, parser)
     for time in hsd.nearby_times(target):
         args.utc = rules.stamp(time.isoformat())
         try:
@@ -1473,7 +1537,7 @@ def rename_storm(old_id, new_id, records_dir=None, plots_dir=None):
 
 
 def active_storm_id(fix):
-    year = fix["utc"][:4]
+    year = fix.get("season", fix["utc"][:4])
     code = str(fix["id"]).upper()
     source = fix["source"].upper()
     name = hsd.storm_name(fix.get("name") or "")
@@ -1540,7 +1604,7 @@ def interactive_args(entry, tracks=None, selected=None):
     if entry == "4":
         return ["--rename", input("旧风暴 ID：").strip(), input("新风暴 ID：").strip()]
     if entry == "3":
-        value = input("JMA 编号、JTWC 编号或本地路径文件：").strip()
+        value = input("JMA / JTWC / NHC 编号或本地路径文件：").strip()
         if not Path(value).is_file():
             value = " ".join(split_dragged_paths(value))
         track = hsd.replay_track(value)
@@ -1561,27 +1625,41 @@ def interactive_args(entry, tracks=None, selected=None):
     if entry == "1":
         live = hsd.active_storms()
         print(live["status"])
+        print("0 手填无编号扰动初猜")
         for i, fix in enumerate(live["storms"], 1):
             print(i, fix["source"], fix["id"], fix["name"], fix["utc"], fix["center"])
-        if not live["storms"]:
-            return None
         choice = int(input("选择序号："))
-        if not 1 <= choice <= len(live["storms"]):
+        if choice == 0:
+            fields = input("初猜纬度 经度 [UTC]（默认当前 UTC）：").split()
+            if len(fields) not in (2, 3):
+                raise ValueError("请填写纬度、经度和可选的 UTC")
+            center = list(map(float, fields[:2]))
+            if not (-90 <= center[0] <= 90 and -180 <= center[1] <= 180 and hsd.on_disk(*center)):
+                raise ValueError("请检查经纬度，初猜须在葵花圆盘内")
+            when = rules.instant(fields[2]) if len(fields) == 3 else datetime.now(timezone.utc)
+            fix = dict(source="manual", id="", utc=rules.stamp(when.isoformat()), center=center)
+        elif 1 <= choice <= len(live["storms"]):
+            fix = live["storms"][choice-1]
+            storm = active_storm_id(fix)
+        else:
             raise ValueError("序号超出范围")
-        fix = live["storms"][choice-1]
         if selected is not None:
             selected.update(fix)
-        storm = active_storm_id(fix)
         args.extend(["--center", *map(str, fix["center"])])
     else:
         if entry != "2":
             args.extend(["--local", *split_dragged_paths(entry)])
-        fields = input("UTC 纬度 经度（如 2024-10-27T12:00Z 16.6 131.5）：").split()
+        fields = input("UTC 纬度 经度（网格红外可只填纬度 经度）：").split()
         if entry != "2" and len(fields) == 2:
             fields.insert(0, "latest")
         utc, lat, lon = fields
         args.extend(["--utc", utc, "--center", lat, lon])
-    storm = input(f"风暴 ID（回车使用 {storm or '单帧模式'}）：").strip() or storm
+    if entry == "1" and not storm:
+        storm = input("自定义风暴 ID（必填）：").strip()
+        if not storm:
+            raise ValueError("无编号扰动需自定义风暴 ID")
+    else:
+        storm = input(f"风暴 ID（回车使用 {storm or '单帧模式'}）：").strip() or storm
     if storm:
         args.extend(["--storm", storm])
     if entry == "1":
@@ -1611,14 +1689,21 @@ def interactive_args(entry, tracks=None, selected=None):
 
 def latest_advisory(storm, selected):
     """Keep following the selected feed ID even if the archive has a custom name."""
+    if selected and selected["source"] == "manual":
+        return None
+
+    def identity(fix):
+        parsed = hsd.active_number(fix["source"], fix["id"], rules.instant(fix["utc"]))
+        return fix["source"], parsed[:3] if parsed else fix["id"]
+
     try:
         matches = []
         for fix in hsd.active_storms()["storms"]:
             if selected:
-                match = (fix["source"], fix["id"]) == (selected["source"], selected["id"])
+                match = identity(fix) == identity(selected)
             else:
                 token = storm.partition("-")[0].upper()
-                number = hsd.normalize_storm_number(fix["id"], source=fix["source"], year=fix["utc"][:4])
+                number = hsd.active_number(fix["source"], fix["id"], rules.instant(fix["utc"]))
                 match = (token == str(fix["id"]).upper() or (number and token in number.aliases)
                          or active_storm_id(fix).casefold() == storm.casefold())
             if match:
@@ -1725,7 +1810,7 @@ def main():
     parser.add_argument("--rename", nargs=2, metavar=("旧ID", "新ID"))
     parser.add_argument("--center", nargs=2, type=float)
     parser.add_argument("--interactive", help="1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘，"
-                        "4 风暴档案改名，或传入同一时次的 .DAT / .DAT.bz2 文件")
+                        "4 风暴档案改名，或传入葵花分段或网格红外文件")
     parser.add_argument("--replay", help="历史风暴编号或路径文件")
     parser.add_argument("--timeline", metavar="ID", help="从正式档案离线重画强度曲线")
     parser.add_argument("--step", type=float, default=6.)
@@ -1824,7 +1909,7 @@ def main():
             parser.error("--mw-fix 需 B13 和正数 --mw-hours")
         if args.vis_fix and args.band != 13:
             parser.error("--vis-fix 仅支持 B13")
-        if args.local:
+        if args.local and not any(grid_ir.is_grid(p) for p in args.local):
             dt = local_time(args.utc)
             if args.vis_fix and (dt is None or dt.minute % 10 or dt.second or dt.microsecond):
                 parser.error("--local 与 --vis-fix 同用须指定整十分钟 ISO --utc 日期和时间")
@@ -1911,10 +1996,11 @@ def main():
             parser.error("--live 输出不能覆盖历史档案")
     if not args.center:
         parser.error("请指定 --center 纬度 经度")
-    if args.auto_fix and args.storm and args.local and local_time(args.utc) is None:
+    local_hsd = args.local and not any(grid_ir.is_grid(p) for p in args.local)
+    if args.auto_fix and args.storm and local_hsd and local_time(args.utc) is None:
         print("本地帧缺少完整 UTC，仅生成单帧图，不写入历史", file=sys.stderr)
         args.storm = None
-    if args.storm and args.local and args.utc == "latest":
+    if args.storm and local_hsd and args.utc == "latest":
         parser.error("本地文件写入历史须指定 --utc")
     if not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180 and 0 <= args.search <= 100):
         parser.error("请检查经纬度及搜眼范围 (0–100 nmi)")

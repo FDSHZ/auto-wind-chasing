@@ -1,5 +1,6 @@
 """Himawari FLDK HSD segments. Public pixel coordinates are one-based."""
 import bz2
+import gzip
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from html.parser import HTMLParser
 from io import BytesIO
@@ -18,7 +19,11 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
+import grid_ir
+
 UTC = timezone.utc
+HSD_START = datetime(2015, 7, 7, tzinfo=UTC)
+GRID_START = datetime(1980, 1, 1, tzinfo=UTC)
 SWITCH = datetime(2022, 12, 13, 5, tzinfo=UTC)
 NOMINAL = dict(sub_lon=140.7, CFAC=20466275, LFAC=20466275,
                COFF=2750.5, LOFF=2750.5, rs=42164., req=6378.137, rpol=6356.7523)
@@ -280,6 +285,8 @@ def sample(frames, lat, lon):
 
 JMA_BASE = "https://www.jma.go.jp/bosai/typhoon/data/"
 JTWC_BASE = "https://www.metoc.navy.mil/jtwc/"
+SSD = "https://www.ssd.noaa.gov/PS/TROP/DATA/ATCF/JTWC/"
+NHC = "https://ftp.nhc.noaa.gov/atcf/"
 
 
 def read_feed(url):
@@ -327,6 +334,82 @@ def jtwc_fixes(body, now):
         dt = datetime.strptime(found[1], fmt).replace(tzinfo=UTC)
         yield fix(found[2], found[3], dt, *found.groups()[3:])
 
+    issued = re.search(r"\bAB(?:PW|IO)\d{2}\s+\w+\s+(\d{6})", body)
+    if not issued:
+        issued = re.search(r"\b(\d{6})Z", body)
+    if issued:
+        dt = warning_time(issued[1], now)
+        blocks = re.split(r"\(INVEST\s+(9\d[WPSABEC])\)", body)
+        for number, paragraph in zip(blocks[1::2], blocks[2::2]):
+            paragraph = re.split(r"\(\d+\)\s+|//", paragraph)[0]
+            current = re.search(r"(?:NOW (?:LOCATED )?|HAS PERSISTED |IS LOCATED )NEAR\s+" +
+                                position, paragraph)
+            if current:
+                yield fix(number, "INVEST", dt, *current.groups())
+
+
+def recent_decks(index, basins, now):
+    # Apache directory listings may be formatted as <pre> or as a table.
+    plain = re.sub(r"<[^>]+>", " ", index).replace("&nbsp;", " ")
+    pattern = (r"\b(b([a-z]{2})((?:[0-4]|9)\d)(\d{4})\.dat)\s+"
+               r"(\d{4}-\d\d-\d\d|\d\d-[a-z]{3}-\d{4})\s+(\d\d:\d\d)")
+    for filename, basin, number, season, day, hour in re.findall(pattern, plain, re.I):
+        if basin.lower() not in basins or abs(int(season)-now.year) > 1:
+            continue
+        fmt = "%Y-%m-%d" if day[4] == "-" else "%d-%b-%Y"
+        try:
+            modified = datetime.strptime(day+" "+hour, fmt+" %H:%M").replace(tzinfo=UTC)
+        except ValueError:
+            continue
+        if -timedelta(hours=6) <= now-modified <= timedelta(days=2):
+            yield filename, basin.upper(), number
+
+
+def active_deck(body, basin, number, now, numbered_positions):
+    rows = []
+    for line in body.splitlines():
+        parts = [s.strip().upper() for s in line.split(",")]
+        if len(parts) < 11 or parts[4] != "BEST":
+            continue
+        if parts[:2] != [basin, number]:
+            # Some retired invest files also contain the renumbered storm.
+            return None
+        rows.append(line)
+    if not rows:
+        return None
+    deck = parse_bdeck("\n".join(rows), "B")
+    point = deck["points"][-1]
+    dt = datetime.fromisoformat(point["utc"].replace("Z", "+00:00"))
+    invest = number.startswith("9")
+    if not -timedelta(hours=3) <= now-dt <= timedelta(hours=18 if invest else 24):
+        return None
+    name = deck["storm"].partition("-")[2]
+    status = point["status"]
+    if invest and (name or status not in ("", "DB", "LO", "WV", "IN", "XX")):
+        return None
+    if not invest and status in ("EX", "ET", "LO", "WV", "DS", "MD"):
+        return None
+    if not invest:
+        # A newly numbered deck may carry over the disturbance's exact fixes
+        # even while the original DB file is still listed and recently updated.
+        numbered_positions.update((basin.lower(), p["utc"][:16]+"Z", p["lat"], p["lon"])
+                                  for p in deck["points"])
+    lon = point["lon"]
+    if basin == "SH":
+        suffix = "S" if 0 <= lon < 135 else "P"
+    elif basin == "IO":
+        suffix = "A" if lon < 77 else "B"
+    else:
+        suffix = SUFFIX[basin]
+    return number+suffix, "INVEST" if invest else name.upper(), dt, [point["lat"], lon]
+
+
+def active_number(source, number, dt):
+    parsed = normalize_storm_number(number, source=source, year=dt.year)
+    if parsed and parsed.basin == "sh" and dt.month >= 7 and len(str(number)) == 3:
+        parsed = normalize_storm_number(number, source=source, year=dt.year+1)
+    return parsed
+
 
 def active_storms(read=read_feed, now=None, *, disk_only=True):
     now = now or datetime.now(UTC)
@@ -341,12 +424,13 @@ def active_storms(read=read_feed, now=None, *, disk_only=True):
             return
         if lon > 180:
             lon -= 360
-        if disk_only and not np.isfinite(project(lat, lon)).all():
-            return
         utc = dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%MZ")
-        key = source, number
+        parsed = active_number(source, number, dt)
+        key = source, parsed[:3] if parsed else number
         if key not in fixes or fixes[key]["utc"] < utc:
             fixes[key] = dict(source=source, id=number, name=name, utc=utc, center=[lat, lon])
+            if parsed and parsed.basin == "sh" and parsed.year != utc[:4]:
+                fixes[key]["season"] = parsed.year
 
     try:
         targets = json.loads(read(JMA_BASE + "targetTc.json"))
@@ -377,13 +461,33 @@ def active_storms(read=read_feed, now=None, *, disk_only=True):
         products = sorted(set(re.findall(r"\b(?:wp|sh|io|ep|cp)\d{4,6}web\.txt", links.lower())))
     except errors:
         failures.append("JTWC RSS")
-    for product in products + ["abpwweb.txt"]:
+    for product in products + ["abpwweb.txt", "abioweb.txt"]:
         try:
             body = read(JTWC_BASE + "products/" + product)
             for item in jtwc_fixes(body, now):
                 add("JTWC", *item)
         except errors:
             failures.append("JTWC " + product)
+    for source, base, basins in (("JTWC", SSD, {"wp", "sh", "io"}),
+                                 ("NHC", NHC+"btk/", {"al", "ep", "cp"})):
+        numbered_positions = set()
+        try:
+            for filename, basin, number in recent_decks(read(base), basins, now):
+                try:
+                    item = active_deck(read(base+filename), basin, number, now, numbered_positions)
+                    if item:
+                        add(source, *item)
+                except errors:
+                    failures.append(filename)
+        except errors:
+            failures.append(source+" ATCF")
+        for key, fix in list(fixes.items()):
+            agency, identity = key
+            if agency == source and isinstance(identity, tuple) and identity[1].startswith("9"):
+                if (identity[2], fix["utc"], *fix["center"]) in numbered_positions:
+                    del fixes[key]
+    if disk_only:
+        fixes = {k: v for k, v in fixes.items() if on_disk(*v["center"])}
     status = f"葵花可视范围内 {len(fixes)} 个初猜" if fixes else "暂未获取可视范围内的活跃系统"
     if not disk_only:
         status = f"全球共 {len(fixes)} 条活跃系统定位" if fixes else "暂未获取全球活跃系统"
@@ -394,6 +498,53 @@ def active_storms(read=read_feed, now=None, *, disk_only=True):
 
 def on_disk(lat, lon):
     return bool(np.isfinite(project(lat, lon)[0]))
+
+
+def uses_hsd(time, lat, lon):
+    return time >= HSD_START and on_disk(lat, lon)
+
+
+def grid_path(target, center, cache):
+    """Match a local IR scene before fetching a three-hourly GridSat scan."""
+    tolerance = timedelta(minutes=90)
+    invalid = (OSError, ValueError, EOFError, KeyError, IndexError, OverflowError, struct.error,
+               zipfile.BadZipFile, HTTPException)
+    matches = []
+    for path in Path(cache).glob("*"):
+        if not grid_ir.is_grid(path) or not path.is_file():
+            continue
+        if path.name.startswith("GRIDSAT-B1."):
+            stamp = grid_ir.timestamp(path.name)
+            if stamp and abs(stamp-target) > tolerance:
+                continue
+        try:
+            with grid_ir.open_grid(path, target) as scene:
+                if scene.time is None or abs(scene.time-target) > tolerance:
+                    continue
+                if not np.isfinite(scene.sample(*grid(center, 2, 1))).any():
+                    continue
+                matches.append((abs(scene.time-target), path))
+        except invalid:
+            continue
+    if matches:
+        return min(matches)[1]
+    slot = target + tolerance
+    slot = slot.replace(hour=slot.hour//3*3, minute=0, second=0, microsecond=0)
+    name = f"{slot:%Y}/GRIDSAT-B1.{slot:%Y.%m.%d.%H}.v02r01.nc"
+    path = Path(cache)/Path(name).name
+    errors = []
+    for base in ("https://noaa-cdr-gridsat-b1-pds.s3.amazonaws.com/data/",
+                 "https://www.ncei.noaa.gov/data/geostationary-ir-channel-brightness-temperature-gridsat-b1/access/"):
+        try:
+            downloaded = fetch(base+name, cache, refresh=True) if path.exists() else fetch(base+name, cache)
+            # Some mirrors serve an HTML error page with HTTP 200.
+            with grid_ir.open_grid(downloaded, target) as scene:
+                if scene.time is None or abs(scene.time-target) > tolerance:
+                    raise ValueError("GridSat-B1 时间不匹配")
+            return downloaded
+        except invalid as exc:
+            errors.append(str(exc))
+    raise OSError("GridSat-B1 下载失败 " + " / ".join(errors))
 
 
 def nearby_times(utc):
@@ -583,8 +734,8 @@ def local_track(path):
     return make_track("local", code, "", points)
 
 
-BASINS = {"W": "wp", "S": "sh", "P": "sh", "A": "io", "B": "io", "C": "cp", "E": "ep"}
-SUFFIX = {"WP": "W", "SH": "SH", "IO": "IO", "CP": "C", "EP": "E"}
+BASINS = {"W": "wp", "S": "sh", "P": "sh", "A": "io", "B": "io", "C": "cp", "E": "ep", "L": "al"}
+SUFFIX = {"WP": "W", "SH": "SH", "IO": "IO", "CP": "C", "EP": "E", "AL": "L"}
 
 
 class StormNumber(NamedTuple):
@@ -608,7 +759,7 @@ def normalize_storm_number(value, *, source=None, year=None):
     token = str(value).upper()
     source = source.upper() if source else None
     year = str(year or datetime.now(UTC).year)
-    if source != "JTWC":
+    if source not in ("JTWC", "NHC"):
         digits = token.removeprefix("T")
         if source == "JMA" and re.fullmatch(r"\d{1,2}", digits):
             digits = year + digits.zfill(2)
@@ -618,13 +769,13 @@ def normalize_storm_number(value, *, source=None, year=None):
         if source == "JMA":
             return None
 
-    prefix = re.fullmatch(r"(WP|SH|IO|CP|EP)(\d{2})(\d{4}|\d{2})?", token)
+    prefix = re.fullmatch(r"(WP|SH|IO|CP|EP|AL)(\d{2})(\d{4}|\d{2})?", token)
     if prefix:
         region, number, season = prefix.groups()
         if source is None and len(season or "") != 4:
             return None
     else:
-        suffix = re.fullmatch(r"(\d{4}|\d{2})?(\d{2})([WSPABCE]|WP|SH|IO|CP|EP)", token)
+        suffix = re.fullmatch(r"(\d{4}|\d{2})?(\d{2})([WSPABCEL]|WP|SH|IO|CP|EP|AL)", token)
         if not suffix:
             return None
         season, number, region = suffix.groups()
@@ -644,8 +795,11 @@ def normalize_storm_number(value, *, source=None, year=None):
 def jtwc_track(year, number, basin, code):
     filename = f"b{basin}{number}{year}.dat"
     urls = [f"https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{year}/{filename}",
-            f"https://www.ssd.noaa.gov/PS/TROP/DATA/ATCF/JTWC/{filename}",
+            SSD + filename,
             f"{JTWC_BASE}products/best-tracks/{year}/{year}s-b{basin}/b{basin}{year}.zip"]
+    if basin == "al":
+        urls = [NHC+"btk/"+filename, urls[0], f"{NHC}archive/{year}/{filename}.gz",
+                f"{NHC}archive/{year}/{filename}"]
     errors = []
     for url in urls:
         try:
@@ -658,10 +812,15 @@ def jtwc_track(year, number, basin, code):
                     if not member:
                         raise ValueError(f"归档缺少 {filename}")
                     data = archive.read(member)
-            return parse_bdeck(data.decode("utf-8-sig"), code)
-        except (OSError, HTTPException, ValueError, zipfile.BadZipFile) as exc:
+            if data.startswith(b"\x1f\x8b"):
+                data = gzip.decompress(data)
+            result = parse_bdeck(data.decode("utf-8-sig"), code)
+            if basin == "al":
+                result["source"] = "nhc"
+            return result
+        except (OSError, HTTPException, ValueError, EOFError, zipfile.BadZipFile) as exc:
             errors.append(f"{url} {exc}")
-    raise ValueError("JTWC 路径读取失败 " + " / ".join(errors))
+    raise ValueError("ATCF 路径读取失败 " + " / ".join(errors))
 
 
 def online_track(storm):
@@ -678,5 +837,5 @@ def replay_track(value):
         return local_track(path)
     storm = normalize_storm_number(value)
     if storm is None:
-        raise ValueError("请输入 JMA 编号、JTWC 编号或已有路径文件")
+        raise ValueError("请输入 JMA、JTWC、NHC 编号或已有路径文件")
     return online_track(storm)

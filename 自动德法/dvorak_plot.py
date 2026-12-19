@@ -393,7 +393,8 @@ def render(path, t, center, step, report):
     draw = ImageDraw.Draw(image)
     draw.rectangle((24, 20, 1208, 82), outline=FRAME)
     draw.line((300, 20, 300, 82), FRAME)
-    label(draw, 40, 51, f"红外增强  /  BD  B{report['band']:02}", 25, bold=True, width=245)
+    channel = "IR" if report["band"] == "IR" else f"B{report['band']:02}"
+    label(draw, 40, 51, f"红外增强  /  BD  {channel}", 25, bold=True, width=245)
     label(draw, 318, 51, report.get("storm") or "单帧测量", 23, bold=True, width=204)
     ns, ew = ("N" if center[0] >= 0 else "S"), ("E" if center[1] >= 0 else "W")
     label(draw, 1192, 51, f"{display_time(report.get('image_utc', report['utc']))}     "

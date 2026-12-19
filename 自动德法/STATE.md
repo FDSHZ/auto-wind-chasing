@@ -7,8 +7,8 @@
 
 ## 1. 锁定基线与生效口径
 
-- **运行环境与测试**：独立仓库 `/Users/wuyun/Desktop/shenhanzhe/追风/自动追风`（`main` 分支，Python 统一用仓库根 `./.venv/bin/python` `3.13.3`）；离线单测 `自动德法/tests` 309 项 0 失败（含跨平台预览/路径解析、`--track / --watch` 实况加密盯盘、白底 BD/双联与强度折线图单测）。
-- **架构与文档红线**：纯 `B13` + `(lat, lon, utc)` 定强独立，极轨微波/ASCAT 与低云导风仅作 `center_fix.py` 可选定心插件；`自动德法/自动德法说明.md` 体积硬上限 **`≤ 15,360 B`**（当前 `15,186 B`）；仅提交源码/单测/文档/轻量掩膜，禁将 `.env`、`缓存/`、`记录/`、`出图/` 入库。
+- **运行环境与测试**：仓库根目录用 `./.venv/bin/python -m unittest discover -s 自动德法/tests`，另跑 `微波制图/tests`。离线合成数据覆盖风暴源、压缩 CDF-1/2、HDF5、NPZ、经度接缝、历史路由、出图与归档。实测回归需对应本地缓存。
+- **架构与文档红线**：葵花 B13 2 km 为实况和圆盘内业务期复盘基准。网格红外仅扩展输入，共用搜眼、量尺、结构统计与时间规则。微波、ASCAT、低云导风仅辅助葵花定心。手册 ≤15,360 B。凭据、缓存、记录、出图不入库。
 - **核心生效规则**：① 三档移心搜眼 `_valid_eye(lg/mg/filled)` 与四类云型/外带/风压表 `0.1 T` 零自由度边界对称连续化（Step 2b：顶档 `CMG≥30→6.5` / `EMBC B/W≥36→5.0` 直锁、非顶档冷环覆盖从 0 起算 + 2 倍厚壁保底；`EA` 有限色阶中点 + `OW` 两端 `±3.0 °C` 对称过渡；`shear` 严守 `LG ≥ 350 nmi²` 测距并以 `(-30,-10,20,40)` 对称零偏过渡）；② ADT 连续时间规则层（无 `MET/PT/trend/rate`，`BF/CCC` 解耦；非眼 6h 梯形核含 `7.5 h` 偏移断档容差 + 清晰眼/人工 `DT` 直通；连续态 `FT_cont` 积分输出 `0.1 T` `FT/CI`；普通增强 `h/12`、清晰眼 `min(h/4, 1+h/8)`、海面减弱 `min(h/8, 0.5+h/12)`、缺测遮蔽保持 6h 后 `1.0 T/12h` 慢衰减）；③ 运行峰谷累计 `0.3 T` 迟滞死区驱动 Koba 陆衰（`LAND_ALPHA = 1.5`）与 1984 `CI` 平台翻转；④ 无环中置信微波 ↔ `Δt=0` 高置信 `vis_fix` 仲裁。
 - **9+2 台风 `6h --init` 定稿账本（421 帧，0 假眼；`1215be7` 锁码实测）**：
   - **调参 5 台风（213 帧，0 假眼）**：JMA `10m` (170) `+1.58 / 8.49 kt`；JTWC `1m` (197) `-0.88 / 11.69 kt`（`2420-Trami`、`2102-Surigae` 峰 `T7.5`、`2214-Nanmadol`、`2630-Champi`、`2019-Goni` 峰 `T7.5`）
@@ -24,11 +24,13 @@
 
 ## 3. 当前焦点与灵感暂存
 
-- **当前焦点（实况加密归档 `--track` 与持续盯盘 `--watch` 升级完成，公开仓库 `auto-wind-chasing` 待推送就绪）**：菜单 `1` 升级为 `[回车]` 最新整十分钟四级定心入档、`w [分钟]` 前台无弹窗持续盯盘、`s/r` 整点（`±0.5 h` 判重）与 `l` 只读速览；正式落盘自动刷新 `<ID>_强度曲线.png`，PPS/ASCAT 目录查询节流 `900 s`；全仓单测全绿待推送。
+- **实况定位**：JMA、JTWC 西太与印度洋报文、NOAA SSD 和 NHC/CPHC ATCF 汇合，按机构和编号保留最新定位。微波列全球在编与 9x，自动德法只列圆盘内目标。菜单 `1 → 0` 可填初猜和 ID，再回车归档、`w` 盯盘或 `l` 速览。
+- **网格红外**：拖入单个 NetCDF、HDF5 或 NPZ，自动识别 UTC，规则网格局部双线性采样，曲线网格局地近邻。图标 `IR`，跳过 `vis_fix`。
+- **历史复盘**：新增北大西洋 `AL/L`。2015-07-07 UTC 起圆盘内仅走 HSD。更早或圆盘外限 1980 年起、±70°、3 h 整数倍，优先缓存 ±90 分钟，再试 GridSat-B1 AWS、NCEI。8 km 资料不计入上方葵花实测账本。
 - **灵感暂存**：① 脚本外多源综合定强上层协同（含眼壁置换 ERC 期引入微波眼墙结构分延长 `CI` 保持，以及结合已测环流尺度/纬度的 Courtney–Knaff 风压关系微调）。
 
 ## 4. 关键入口路径
 
 - **跨平台总入口与教程**：`../zhuifeng.py`、`../zhuifeng_common.py`、`../自动追风.command`、`../自动追风.bat`、`./自动德法.command`、`../教程/`
-- **核心源码与单测**：`./dvorak_dt.py`、`./dvorak_rules.py`、`./landmask.py`、`./landmask.zlib`、`./center_fix.py`、`./dvorak_plot.py`、`./hsd_inputs.py`、`./ascat_nrt.py`、`./自动德法说明.md`、`./tests/`
-- **本地不入库数据**：`./缓存/`（9 台风 347 帧 HSD 分段）、`./记录/`（含 `step0_baseline_summary.json`、`step1_ablation_summary.json`、`step2_final_summary.json`、`step2b_lockbox_check.json`）、`./出图/`
+- **核心源码与单测**：`dvorak_dt.py`、`dvorak_rules.py`、`landmask.py`、`landmask.zlib`、`center_fix.py`、`dvorak_plot.py`、`hsd_inputs.py`、`grid_ir.py`、`ascat_nrt.py`、`自动德法说明.md`、`tests/`
+- **本地不入库数据**：`缓存/`、`记录/`、`出图/`。

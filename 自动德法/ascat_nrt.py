@@ -146,9 +146,12 @@ def download(identifier, token):
 FIELDS = {"lat", "lon", "wind_speed", "wind_dir", "wvc_quality_flag", "time"}
 
 
-def classic(data):
+def classic(data, fields=FIELDS, global_attrs=None, *, stream=None):
     """CDF-1/2 header and interleaved records. Keep packed numeric views."""
-    stream = io.BytesIO(data)
+    if stream is None:
+        stream = io.BytesIO(data)
+    else:
+        stream.seek(0)
     magic = stream.read(4)
     if magic not in (b"CDF\x01", b"CDF\x02"):
         raise ValueError
@@ -186,7 +189,9 @@ def classic(data):
     for _ in entries(10):
         name()
         dims.append(uint())
-    attributes()
+    metadata = attributes()
+    if global_attrs is not None:
+        global_attrs.update(metadata)
     variables = {}
     strides = []
     for _ in entries(11):
@@ -198,7 +203,7 @@ def classic(data):
         if record:
             strides.append(size)
             shape = (records, *shape[1:])
-        if key in FIELDS:
+        if fields is None or key in fields:
             variables[key] = shape, attrs, dtype, begin, record
     for key, (shape, attrs, dtype, begin, record) in variables.items():
         if record and not records:

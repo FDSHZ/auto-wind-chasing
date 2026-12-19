@@ -35,7 +35,7 @@ def run_dvorak(options, entry):
 
 
 def storm_args(command):
-    print("正在查询 JMA / JTWC…", flush=True)
+    print("正在查询 JMA / JTWC / NHC…", flush=True)
     # Windows pipes can otherwise encode JSON using the local code page.
     result = subprocess.run([*command, "--list-storms"], check=True, stdout=subprocess.PIPE,
                             encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
@@ -164,7 +164,7 @@ def main(argv=None):
                 return 0
             if mode == "1":
                 print("1 查询活跃风暴，2 指定历史单帧，3 历史台风全自动复盘，4 风暴档案改名，直接回车退出\n"
-                      "也可直接拖入同一时次的 .DAT 或 .DAT.bz2 文件", file=sys.stderr)
+                      "也可拖入葵花 .DAT / .DAT.bz2 分段或单个网格红外 .nc / .h5 / .npz 文件", file=sys.stderr)
                 entry = input().strip()
                 if not entry:
                     return 0
