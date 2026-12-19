@@ -102,10 +102,11 @@ class Sources(unittest.TestCase):
                 ("2707E", "bep072027", "202707E")]:
             with patch.object(hsd, "urlopen", return_value=BytesIO(deck("XAVIER").encode())) as fetch:
                 result = hsd.replay_track(token)
-            self.assertEqual(fetch.call_args.args[0],
-                             f"https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{filename[-4:]}/{filename}.dat")
+            expected = (hsd.NHC+f"btk/{filename}.dat" if filename.startswith(("bcp", "bep"))
+                        else f"https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{filename[-4:]}/{filename}.dat")
+            self.assertEqual(fetch.call_args.args[0], expected)
             self.assertEqual(result["storm"], code+"-Xavier")
-            self.assertEqual(result["source"], "jtwc")
+            self.assertEqual(result["source"], "nhc" if filename.startswith(("bcp", "bep")) else "jtwc")
 
     def test_bdeck_wind_radii_and_name(self):
         for name in ("INVEST", "NONAME", "UNNAMED", "29"):

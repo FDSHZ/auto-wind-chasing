@@ -871,8 +871,10 @@ def measure(args, parser, interactive=False, *, downloaded=None):
     if args.local and any(grid_ir.is_grid(p) for p in args.local):
         if len(args.local) != 1:
             raise ValueError("网格红外请一次只传一个文件")
-        target = None if args.utc == "latest" else rules.instant(args.utc)
+        target = None if args.utc in ("latest", "LOCAL") else rules.instant(args.utc)
         with grid_ir.open_grid(args.local[0], target) as scene:
+            if args.utc == "LOCAL":
+                return _measure(args, parser, interactive, scene=scene)
             if not (scene.time or target):
                 raise ValueError("无法识别网格时间，请指定 --utc")
             observed = scene.time or target
@@ -1997,10 +1999,11 @@ def main():
     if not args.center:
         parser.error("请指定 --center 纬度 经度")
     local_hsd = args.local and not any(grid_ir.is_grid(p) for p in args.local)
-    if args.auto_fix and args.storm and local_hsd and local_time(args.utc) is None:
+    local_unarchived = args.local and (args.utc == "LOCAL" or local_hsd)
+    if args.auto_fix and args.storm and local_unarchived and local_time(args.utc) is None:
         print("本地帧缺少完整 UTC，仅生成单帧图，不写入历史", file=sys.stderr)
         args.storm = None
-    if args.storm and local_hsd and args.utc == "latest":
+    if args.storm and ((local_hsd and args.utc == "latest") or (args.local and args.utc == "LOCAL")):
         parser.error("本地文件写入历史须指定 --utc")
     if not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180 and 0 <= args.search <= 100):
         parser.error("请检查经纬度及搜眼范围 (0–100 nmi)")

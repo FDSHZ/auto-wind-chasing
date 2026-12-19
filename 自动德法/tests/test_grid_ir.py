@@ -232,3 +232,68 @@ class Grids(unittest.TestCase):
                                          hsd.required_segments(*hsd.grid(center, 150, 1)), self.root)
         self.assertEqual(report["band"], 13)
         np.testing.assert_array_equal(field, expected)
+
+    def test_local_utc_grid_mode(self):
+        path = self.root/"plain.npz"
+        np.savez(path, lat=[10, 20], lon=[-65, -55], bt=np.full((2, 2), 245.))
+        with self.assertRaisesRegex(ValueError, "无法识别网格时间"):
+            self.cli("--local", path, "--center", 15, -60)
+
+        report = self.cli("--local", path, "--utc", "LOCAL", "--center", 15, -60)
+        self.assertEqual(report["utc"], "LOCAL")
+        self.assertTrue(report["png"].endswith("LOCAL_IR_BD.png"))
+        self.assertTrue(Path(report["png"]).read_bytes().startswith(b"\x89PNG"))
+
+        err = StringIO()
+        with (patch.object(sys, "argv", ["dt", "--local", str(path), "--utc", "LOCAL",
+                                        "--center", "15", "-60", "--storm", "Test"]),
+              redirect_stdout(StringIO()), redirect_stderr(err)):
+            with self.assertRaises(SystemExit):
+                dt.main()
+        self.assertIn("本地文件写入历史须指定 --utc", err.getvalue())
+
+        out, err = StringIO(), StringIO()
+        with (patch.object(sys, "argv", ["dt", "--local", str(path), "--utc", "LOCAL",
+                                        "--center", "15", "-60", "--storm", "Test", "--auto-fix"]),
+              redirect_stdout(out), redirect_stderr(err)):
+            dt.main()
+        self.assertIn("本地帧缺少完整 UTC，仅生成单帧图，不写入历史", err.getvalue())
+        auto_report = json.loads(out.getvalue())
+        self.assertEqual(auto_report["utc"], "LOCAL")
+        self.assertTrue(auto_report["png"].endswith("LOCAL_IR_BD.png"))
+        self.assertEqual(rules.load_history("Test")[1], [])
+
+    def test_gridsat_cache_skips_refetch_on_local_nan(self):
+        cached = self.root/"GRIDSAT-B1.1990.08.03.06.v02r01.nc"
+        with h5py.File(cached, "w") as h:
+            h.attrs["time_coverage_start"] = TIME.isoformat()
+            h["lat"] = [10., 20.]
+            h["lon"] = [-65., -55.]
+            data = h.create_dataset("irwin_cdr", (2, 2), dtype="i2", data=np.full((2, 2), -31999, dtype="i2"))
+            data.attrs["_FillValue"] = np.int16(-31999)
+        with patch.object(hsd, "fetch", side_effect=AssertionError("should not refetch")):
+            self.assertEqual(hsd.grid_path(TIME, [15, -60], self.root), cached)
+
+        # Non-GridSat local crop with a narrow scan gap across center (all NaN within 2 nmi)
+        # still matches via the 60 nmi coverage check.
+        gap_crop = self.root/"gap_crop.npz"
+        bt = np.array([[240., 240.], [240., 240.], [np.nan, np.nan],
+                       [np.nan, np.nan], [240., 240.], [240., 240.]])
+        np.savez(gap_crop, lat=[14.5, 14.7, 14.9, 15.1, 15.3, 15.5], lon=[-60.5, -59.5], bt=bt, time=TIME.isoformat())
+        with patch.object(hsd, "fetch", side_effect=AssertionError("should use local crop")):
+            self.assertEqual(hsd.grid_path(TIME, [15, -60], self.root), gap_crop)
+
+        # Corrupt GridSat cache still triggers refresh=True refetch.
+        gap_crop.unlink()
+        cached.write_bytes(b"corrupt")
+        mirror = self.root/"mirror"
+        mirror.mkdir()
+        fresh = mirror/cached.name
+        with h5py.File(fresh, "w") as h:
+            h.attrs["time_coverage_start"] = TIME.isoformat()
+            h["lat"] = [10., 20.]
+            h["lon"] = [-65., -55.]
+            h["irwin_cdr"] = np.full((2, 2), 255.)
+        with patch.object(hsd, "fetch", return_value=fresh) as fetch:
+            self.assertEqual(hsd.grid_path(TIME, [15, -60], self.root), fresh)
+        self.assertTrue(fetch.call_args.kwargs.get("refresh"))

@@ -513,21 +513,23 @@ def grid_path(target, center, cache):
     for path in Path(cache).glob("*"):
         if not grid_ir.is_grid(path) or not path.is_file():
             continue
-        if path.name.startswith("GRIDSAT-B1."):
-            stamp = grid_ir.timestamp(path.name)
-            if stamp and abs(stamp-target) > tolerance:
-                continue
+        is_gridsat = path.name.startswith("GRIDSAT-B1.")
+        global_gridsat = is_gridsat and path.suffix.lower() == ".nc"
+        stamp = grid_ir.timestamp(path.name) if is_gridsat else None
+        if is_gridsat and stamp and abs(stamp-target) > tolerance:
+            continue
         try:
             with grid_ir.open_grid(path, target) as scene:
                 if scene.time is None or abs(scene.time-target) > tolerance:
                     continue
-                if not np.isfinite(scene.sample(*grid(center, 2, 1))).any():
-                    continue
-                matches.append((abs(scene.time-target), path))
+                if not (global_gridsat and stamp is not None):
+                    if not np.isfinite(scene.sample(*grid(center, 60, 2))).any():
+                        continue
+                matches.append((abs(scene.time-target), global_gridsat, path))
         except invalid:
             continue
     if matches:
-        return min(matches)[1]
+        return min(matches)[2]
     slot = target + tolerance
     slot = slot.replace(hour=slot.hour//3*3, minute=0, second=0, microsecond=0)
     name = f"{slot:%Y}/GRIDSAT-B1.{slot:%Y.%m.%d.%H}.v02r01.nc"
@@ -797,9 +799,10 @@ def jtwc_track(year, number, basin, code):
     urls = [f"https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{year}/{filename}",
             SSD + filename,
             f"{JTWC_BASE}products/best-tracks/{year}/{year}s-b{basin}/b{basin}{year}.zip"]
-    if basin == "al":
-        urls = [NHC+"btk/"+filename, urls[0], f"{NHC}archive/{year}/{filename}.gz",
-                f"{NHC}archive/{year}/{filename}"]
+    if basin in ("al", "ep", "cp"):
+        nhc = [NHC+"btk/"+filename, urls[0], f"{NHC}archive/{year}/{filename}.gz",
+               f"{NHC}archive/{year}/{filename}"]
+        urls = nhc if basin == "al" else nhc + urls[1:]
     errors = []
     for url in urls:
         try:
@@ -815,7 +818,7 @@ def jtwc_track(year, number, basin, code):
             if data.startswith(b"\x1f\x8b"):
                 data = gzip.decompress(data)
             result = parse_bdeck(data.decode("utf-8-sig"), code)
-            if basin == "al":
+            if url.startswith(NHC):
                 result["source"] = "nhc"
             return result
         except (OSError, HTTPException, ValueError, EOFError, zipfile.BadZipFile) as exc:

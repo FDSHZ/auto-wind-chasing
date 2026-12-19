@@ -110,6 +110,37 @@ class GlobalStorms(unittest.TestCase):
             "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/2026/bal092026.dat",
             hsd.NHC+"archive/2026/bal092026.dat.gz"])
 
+    def test_ep_and_cp_nhc_archive(self):
+        ep = hsd.normalize_storm_number("EP202015")
+        self.assertEqual(ep.code, "201520E")
+        ep_gz = gzip.compress(best("EP", "20", "1050W", "HU", time="2015102306", name="PATRICIA").encode())
+        with patch.object(hsd, "urlopen", side_effect=[OSError(), OSError(), BytesIO(ep_gz)]) as get:
+            track = hsd.online_track(ep)
+        self.assertEqual(track["storm"], "201520E-Patricia")
+        self.assertEqual(track["source"], "nhc")
+        self.assertEqual([call.args[0] for call in get.call_args_list], [
+            hsd.NHC+"btk/bep202015.dat",
+            "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/2015/bep202015.dat",
+            hsd.NHC+"archive/2015/bep202015.dat.gz"])
+
+        cp = hsd.normalize_storm_number("202690C")
+        self.assertEqual(cp.basin, "cp")
+        cp_dat = best("CP", "90", "1680W").encode()
+        with patch.object(hsd, "urlopen", side_effect=[BytesIO(cp_dat)]) as get:
+            track = hsd.online_track(cp)
+        self.assertEqual(track["source"], "nhc")
+        self.assertEqual([call.args[0] for call in get.call_args_list], [hsd.NHC+"btk/bcp902026.dat"])
+
+        with patch.object(hsd, "urlopen", side_effect=[OSError()]*4 + [BytesIO(cp_dat)]) as get:
+            fallback = hsd.online_track(cp)
+        self.assertEqual(fallback["source"], "jtwc")
+        self.assertEqual([call.args[0] for call in get.call_args_list], [
+            hsd.NHC+"btk/bcp902026.dat",
+            "https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/2026/bcp902026.dat",
+            hsd.NHC+"archive/2026/bcp902026.dat.gz",
+            hsd.NHC+"archive/2026/bcp902026.dat",
+            hsd.SSD+"bcp902026.dat"])
+
     def test_manual_even_when_offline(self):
         for answer, mode in (("", "--track"), ("w 20", "--watch"), ("l", "--live")):
             selected = {}
