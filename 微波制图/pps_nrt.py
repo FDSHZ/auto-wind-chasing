@@ -338,8 +338,17 @@ def scan_stamp(when):
     return when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def measured(scene, center, channel, lower, upper, *, overpass_time=None):
+def measured(scene, center, channel, lower, upper, *, overpass_time=None, center_at=None):
     bounds = [np.datetime64(t.replace(tzinfo=None), "ms") for t in (lower, upper)]
+    cache = {}
+
+    def target_for(stamp):
+        minute = np.datetime64(stamp, "m")
+        key = str(minute)
+        if key not in cache:
+            cache[key] = center_at(minute.astype(datetime).replace(tzinfo=UTC))
+        return cache[key]
+
     best = None
     for fields in scene.horns.values():
         times = fields.get("scan_utc")
@@ -355,11 +364,21 @@ def measured(scene, center, channel, lower, upper, *, overpass_time=None):
         for pol in needed_channels(channel):
             valid &= np.isfinite(fields[pol])
         rows, cols = np.nonzero(valid)
-        if rows.size:
+        if not rows.size:
+            continue
+        if center_at is None:
             km = distance(lat[rows, cols], lon[rows, cols], center)
             i = np.argmin(km)
             if best is None or km[i] < best[0]:
                 best = float(km[i]), times[rows[i]].astype(datetime).replace(tzinfo=UTC)
+        else:
+            for row in np.unique(rows):
+                sel = cols[rows == row]
+                stamp = times[row]
+                km = distance(lat[row, sel], lon[row, sel], target_for(stamp))
+                i = np.argmin(km)
+                if best is None or km[i] < best[0]:
+                    best = float(km[i]), stamp.astype(datetime).replace(tzinfo=UTC)
     return best
 
 
@@ -379,7 +398,7 @@ def search_settings(center, sensor, band, channel, width_km):
 
 
 def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
-                   width_km=160.0, channel="PCT", cache=CACHE, band=89, budget=None):
+                   width_km=160.0, channel="PCT", cache=CACHE, band=89, budget=None, center_at=None):
     """Use 12 hours back for latest, or ±3 hours around an ISO UTC unless overridden."""
     sensor, channel, radius = search_settings(center, sensor, band, channel, width_km)
     ref, lower, upper = time_window(utc, window_hours)
@@ -390,11 +409,12 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
     cache.mkdir(parents=True, exist_ok=True)
     orbits = load_tles(cache)
     attempts = candidates(files, orbits, center, ref, lower, upper)
-    return try_groups(attempts, files, cache, center, channel, band, lower, upper, radius, budget)
+    return try_groups(attempts, files, cache, center, channel, band, lower, upper, radius, budget,
+                      center_at=center_at)
 
 
 def try_groups(attempts, files, cache, center, channel, band, lower, upper, radius, budget=None,
-               *, cached=False):
+               *, cached=False, center_at=None):
     def paths_for(group):
         return [cache / f.name if cached else download(f, cache) for f in group]
 
@@ -407,7 +427,7 @@ def try_groups(attempts, files, cache, center, channel, band, lower, upper, radi
                     break
             paths = paths_for(group)
             scene = concat_scenes([read_scene(path, channel, group[0].platform, band=band) for path in paths])
-            hit = measured(scene, center, channel, lower, upper)
+            hit = measured(scene, center, channel, lower, upper, center_at=center_at)
             if not hit or hit[0] > radius:
                 del scene
                 continue
@@ -420,7 +440,7 @@ def try_groups(attempts, files, cache, center, channel, band, lower, upper, radi
                     ordered = sorted([item, *extra], key=lambda f: f.start)
                     paths = paths_for(ordered)
                     scene = concat_scenes([read_scene(path, channel, item.platform, band=band) for path in paths])
-                    hit = measured(scene, center, channel, lower, upper)
+                    hit = measured(scene, center, channel, lower, upper, center_at=center_at)
                     if not hit or hit[0] > radius:
                         continue
             km, when = hit

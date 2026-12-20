@@ -25,6 +25,8 @@ PRODUCTS = dict(amsr2="GCOMW1AMSR2", amsr3="GOSATGWAMSR3", gmi="GPMGMI",
                 f16="F16SSMIS", f17="F17SSMIS", f18="F18SSMIS", mwi="WSFM1MWI")
 READ_ERRORS = (OSError, HTTPException, ValueError, KeyError, RuntimeError, ElementTree.ParseError)
 GRACE = timedelta(hours=12)
+NEAR_CACHE = timedelta(minutes=30)
+CMR_PLATFORMS = {"amsr2", "gmi", "f16", "f17", "f18"}
 
 
 def iso(when):
@@ -318,20 +320,71 @@ def deduplicate(files):
     return list(by_orbit.values())
 
 
-def cmr_names(platform, center, lower, upper):
-    query = urlencode(dict(short_name="GPM_1C" + PRODUCTS[platform],
-                           temporal=f"{iso(lower)},{iso(upper)}",
-                           point=f"{center[1]},{center[0]}", page_size=2000))
-    with urlopen(CMR + "?" + query, timeout=25) as response:
-        entries = json.load(response)["feed"]["entry"]
-    return {entry["producer_granule_id"] for entry in entries if "producer_granule_id" in entry}
+def track_center_at(track):
+    first, last = bounds(track)
+    low, high = first - GRACE, last + GRACE
+    return lambda t: track_center(track, min(max(t, low), high))
+
+
+def overpass_time(result):
+    return datetime.fromisoformat(result.overpass_utc.replace("Z", "+00:00"))
+
+
+def track_bboxes(track, lower, upper, pad=0.5):
+    first, last = bounds(track)
+    start, end = max(lower, first - GRACE), min(upper, last + GRACE)
+    if start > end:
+        return []
+    samples = []
+    t = start
+    while t < end:
+        samples.append(track_center(track, t))
+        t += timedelta(hours=1)
+    samples.append(track_center(track, end))
+    lats = [p[0] for p in samples]
+    lons = [((p[1] + 180) % 360) - 180 for p in samples]
+    south, north = max(-90.0, min(lats) - pad), min(90.0, max(lats) + pad)
+    if max(lons) - min(lons) > 180:
+        pos = [lon for lon in lons if lon >= 0]
+        neg = [lon for lon in lons if lon < 0]
+        boxes = []
+        if pos:
+            boxes.append((max(-180.0, min(pos) - pad), south, 180.0, north))
+        if neg:
+            boxes.append((-180.0, south, min(180.0, max(neg) + pad), north))
+        return boxes
+    west, east = min(lons) - pad, max(lons) + pad
+    if west < -180.0:
+        return [(west + 360.0, south, 180.0, north), (-180.0, south, min(180.0, east), north)]
+    if east > 180.0:
+        return [(max(-180.0, west), south, 180.0, north), (-180.0, south, east - 360.0, north)]
+    return [(west, south, east, north)]
+
+
+def cmr_names(platform, center, lower, upper, *, track=None):
+    base = dict(short_name="GPM_1C" + PRODUCTS[platform],
+                temporal=f"{iso(lower)},{iso(upper)}",
+                page_size=2000)
+    if track is None:
+        spatial = [dict(point=f"{center[1]},{center[0]}")]
+    else:
+        boxes = track_bboxes(track, lower, upper)
+        spatial = ([dict(bounding_box=f"{w:.4f},{s:.4f},{e:.4f},{n:.4f}") for w, s, e, n in boxes]
+                   or [dict(point=f"{center[1]},{center[0]}")])
+    found = set()
+    for extra in spatial:
+        query = urlencode({**base, **extra})
+        with urlopen(CMR + "?" + query, timeout=25) as response:
+            entries = json.load(response)["feed"]["entry"]
+        found.update(entry["producer_granule_id"] for entry in entries if "producer_granule_id" in entry)
+    return found
 
 
 def by_time(item, ref):
     return max(item.start-ref, ref-item.end, timedelta(0)), abs(item.start+(item.end-item.start)/2-ref)
 
 
-def research_candidates(center, sensor, band, ref, lower, upper):
+def research_candidates(center, sensor, band, ref, lower, upper, *, track=None):
     # An orbit starting before midnight may still cover the first scans of a day.
     day = (lower - timedelta(hours=2)).date()
     files = []
@@ -342,15 +395,19 @@ def research_candidates(center, sensor, band, ref, lower, upper):
     selected, fallback = [], []
     for platform in sorted({f.platform for f in files}):
         group = [f for f in files if f.platform == platform]
+        if platform not in CMR_PLATFORMS:
+            fallback.extend(deduplicate(group))
+            continue
         try:
-            names = cmr_names(platform, center, lower, upper)
+            names = cmr_names(platform, center, lower, upper, track=track)
         except (OSError, HTTPException, ValueError, KeyError, TypeError):
-            names = set()
-        matches = {orbit_key(f) for f in group if f.name in names}
+            fallback.extend(deduplicate(group))
+            continue
+        if not names:
+            continue
+        cmr_keys = {orbit_key(p) for name in names if (p := pps.parse_granule(name)) is not None}
         for item in deduplicate(group):
-            if not matches:
-                fallback.append(item)
-            elif orbit_key(item) in matches:
+            if item.name in names or orbit_key(item) in cmr_keys:
                 selected.append(item)
     return [item for group in (selected, fallback) for item in sorted(group, key=lambda f: by_time(f, ref))]
 
@@ -366,12 +423,17 @@ class OrbitBudget:
         return True
 
 
-def research_overpass(center, sensor, band, channel, radius, ref, lower, upper, cache, budget):
+def research_overpass(center, sensor, band, channel, radius, ref, lower, upper, cache, budget,
+                      *, track=None, center_at=None, max_delta=None):
     if not budget.remaining:
         raise ValueError("未找到有效亮温覆盖中心的过境，已达单次 6 轨下载上限。")
     cache.mkdir(parents=True, exist_ok=True)
     last_error = ""
-    for item in research_candidates(center, sensor, band, ref, lower, upper):
+    candidates = (research_candidates(center, sensor, band, ref, lower, upper, track=track)
+                  if track is not None else research_candidates(center, sensor, band, ref, lower, upper))
+    for item in candidates:
+        if max_delta is not None and by_time(item, ref)[0] >= max_delta:
+            continue
         path = cache / item.name
         if path.is_file() and h5py.is_hdf5(path):
             # Already measured during the local pass.
@@ -382,9 +444,10 @@ def research_overpass(center, sensor, band, channel, radius, ref, lower, upper, 
         try:
             pps.save_download(pps.pps_open(resource, research=True), path, validate=h5py.is_hdf5)
             scene = read_scene(path, channel, item.platform, band=band)
-            hit = pps.measured(scene, center, channel, lower, upper)
+            hit = pps.measured(scene, center, channel, lower, upper, center_at=center_at)
             if hit and hit[0] <= radius:
-                return pps.Overpass(scene, [path], pps.scan_stamp(hit[1]), hit[0], "PPS Research")
+                if max_delta is None or abs(hit[1] - ref) < max_delta:
+                    return pps.Overpass(scene, [path], pps.scan_stamp(hit[1]), hit[0], "PPS Research")
             del scene
         except HTTPError as error:
             if error.code in (401, 403):
@@ -397,7 +460,7 @@ def research_overpass(center, sensor, band, channel, radius, ref, lower, upper, 
     raise ValueError("PPS Research 时段内未找到有效亮温覆盖中心的过境。" + limit + detail)
 
 
-def cached_pps(cache, center, sensor, band, channel, radius, ref, lower, upper):
+def cached_pps(cache, center, sensor, band, channel, radius, ref, lower, upper, *, center_at=None):
     files = []
     for path in cache.glob("1C*"):
         item = pps.parse_granule(path.name)
@@ -412,7 +475,7 @@ def cached_pps(cache, center, sensor, band, channel, radius, ref, lower, upper):
     attempts = [[f] for f in sorted(files, key=lambda f: by_time(f, ref))]
     try:
         result = pps.try_groups(attempts, files, cache, center, channel, band, lower, upper,
-                                radius, cached=True)
+                                radius, cached=True, center_at=center_at)
     except ValueError:
         return
     if ".RT-" not in result.paths[0].name.upper():
@@ -432,6 +495,7 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None, wi
     if track and window_hours is None:
         window_hours = 6
     ref, lower, upper = pps.time_window(utc, window_hours)
+    center_at = track_center_at(track) if track is not None else None
     if overpass:
         item = parse_crop(overpass)
         ident = storm_id(number)
@@ -443,33 +507,57 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None, wi
             raise ValueError("所选 TC PRIMED 过境未通过路径或亮温覆盖核验，请选择其他过境。")
         return result
 
+    local = []
+    best_cached = None
     if track:
         local = list(crops(track, number, sensor, band, lower, upper, cache=cache))
-        result = try_crops(local, track, number, cache, ref, lower, upper, channel, band, radius)
-        if result:
-            return result
-    result = cached_pps(cache, center, sensor, band, channel, radius, ref, lower, upper)
-    if result:
-        return result
+        best_cached = try_crops(local, track, number, cache, ref, lower, upper, channel, band, radius)
+    pps_cached = cached_pps(cache, center, sensor, band, channel, radius, ref, lower, upper, center_at=center_at)
+    if pps_cached is not None:
+        if best_cached is None or abs(overpass_time(pps_cached) - ref) < abs(overpass_time(best_cached) - ref):
+            best_cached = pps_cached
+    best_delta = abs(overpass_time(best_cached) - ref) if best_cached is not None else None
+    if best_cached is not None and best_delta <= NEAR_CACHE:
+        return best_cached
+
     if track:
-        remote = set(crops(track, number, sensor, band, lower, upper)).difference(local)
-        result = try_crops(remote, track, number, cache, ref, lower, upper, channel, band, radius)
-        if result:
-            return result
+        remote = list(crops(track, number, sensor, band, lower, upper))
+        merged = list({c.name: c for c in (*local, *remote)}.values())
+        if best_delta is not None:
+            merged = [c for c in merged if abs(c.when - ref) < best_delta]
+        if merged:
+            result = try_crops(merged, track, number, cache, ref, lower, upper, channel, band, radius)
+            if result and (best_delta is None or abs(overpass_time(result) - ref) < best_delta):
+                return result
 
     budget = OrbitBudget()
     if ref >= datetime.now(UTC) - timedelta(days=7):
         try:
-            return pps.fetch_overpass(center, utc=utc, sensor=sensor, window_hours=window_hours,
-                                      width_km=width_km, channel=channel, cache=cache, band=band,
-                                      budget=budget)
+            nrt_kwargs = dict(utc=utc, sensor=sensor, window_hours=window_hours,
+                              width_km=width_km, channel=channel, cache=cache, band=band,
+                              budget=budget)
+            if center_at is not None:
+                nrt_kwargs["center_at"] = center_at
+            result = pps.fetch_overpass(center, **nrt_kwargs)
+            if best_delta is None or abs(overpass_time(result) - ref) < best_delta:
+                return result
         except (OSError, HTTPException, ValueError) as error:
             if ref >= datetime.now(UTC):
+                if best_cached is not None:
+                    return best_cached
                 raise
             print(f"近实时检索未命中，转查 PPS Research。{error}", file=sys.stderr)
     try:
         pps.pps_email()
     except ValueError as error:
+        if best_cached is not None:
+            return best_cached
         reason = "TC PRIMED 未找到可用过境。" if track else ""
         raise ValueError(reason + str(error)) from error
-    return research_overpass(center, sensor, band, channel, radius, ref, lower, upper, cache, budget)
+    try:
+        return research_overpass(center, sensor, band, channel, radius, ref, lower, upper, cache, budget,
+                                 track=track, center_at=center_at, max_delta=best_delta)
+    except (OSError, HTTPException, ValueError):
+        if best_cached is not None:
+            return best_cached
+        raise

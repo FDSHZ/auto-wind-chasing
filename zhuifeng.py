@@ -103,7 +103,9 @@ def historical_args(command, options):
             raise ValueError("必须填写目标 UTC。")
     args.extend(["--utc", utc, "--storm-name", data["storm"]])
     band = microwave_band(options)
-    args.extend(["--band", str(band), "--channel", "PCT" if band == 89 else "H"])
+    args.extend(["--band", str(band)])
+    if band != 89:
+        args.extend(["--channel", "H"])
     return args
 
 

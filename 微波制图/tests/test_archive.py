@@ -184,12 +184,20 @@ class Archive(unittest.TestCase):
             result = self.fetch(track=TRACK, number=ATCF)
             self.assertEqual(result.paths, [self.cache/names[1]])
             get.assert_called_once_with(archive.S3 + items[1].key, timeout=60)
-        self.assertEqual(self.fetch(track=TRACK, number=ATCF).paths, result.paths)
+        # Cached crop 4 h away (> 30 min) checks remote for closer passes, then falls back cleanly.
+        with (patch.object(archive, "list_keys", return_value=[]),
+              patch.object(pps, "pps_email", side_effect=ValueError("请配置 PPS_EMAIL"))):
+            self.assertEqual(self.fetch(track=TRACK, number=ATCF).paths, result.paths)
+        # Cached crop within <= 30 min returns immediately with zero network requests.
+        near = crop(time="121500")
+        (self.cache / near).write_bytes(crop_data())
+        pps.pps_email.reset_mock()
+        self.assertEqual(self.fetch(track=TRACK, number=ATCF).paths, [self.cache/near])
         pps.pps_email.assert_not_called()
         with (patch.object(archive, "list_keys", return_value=[]),
               patch.object(pps, "pps_email", side_effect=ValueError("请配置 PPS_EMAIL")),
               self.assertRaisesRegex(ValueError, "TC PRIMED.*PPS_EMAIL")):
-            self.fetch(track=TRACK, number=ATCF, window_hours=3)
+            self.fetch(track=TRACK, number=ATCF, window_hours=0.1)
 
     def test_cli_track_listing_and_selection(self):
         path = self.cache / "路径 文本.csv"
@@ -280,7 +288,7 @@ class Archive(unittest.TestCase):
             stats = self.cli("--storm", "2420", "--utc", REF.isoformat(), "--auto-center",
                              "--storm-name", "自定名", "--lookback-hours", "2",
                              "--out-dir", str(self.cache))
-            cmr.assert_called_once_with("gmi", (0., 130.), REF-2*HOUR, REF+2*HOUR)
+            cmr.assert_called_once_with("gmi", (0., 130.), REF-2*HOUR, REF+2*HOUR, track=TRACK)
             self.assertEqual(fix.call_args.kwargs["files"], [GMI])
             self.assertIn("自定名", stats["output_png"])
             self.assertEqual(stats["source"], "PPS Research")
@@ -298,9 +306,17 @@ class Archive(unittest.TestCase):
             self.assertLess(result.distance_km, 100)
 
     def test_unindexed_stop_immediately_and_six_attempt_limit(self):
+        # Confirmed CMR zero hit on indexed platform skips download completely.
         lines = "\n".join(DIRECTORY+GMI.replace("000003", f"{i:06}") for i in range(10))
+        with (patch.object(archive, "cmr_names", return_value=set()),
+              patch.object(pps, "pps_open", side_effect=[response(lines)]) as get,
+              self.assertRaisesRegex(ValueError, "未找到有效亮温")):
+            self.fetch(width_km=300)
+        self.assertEqual(get.call_count, 1)
+
+        # CMR network failure falls back and stops at 6 attempts or first hit.
         for count, lat in ((6, 3), (1, 1.1)):
-            with (patch.object(archive, "cmr_names", return_value=set()),
+            with (patch.object(archive, "cmr_names", side_effect=OSError("cmr down")),
                   patch.object(pps, "pps_open", side_effect=[response(lines)]+[
                       response(orbit_data(lat)) for _ in range(count)]) as get):
                 if count == 6:
@@ -344,8 +360,87 @@ class Archive(unittest.TestCase):
                 self.assertIn("2420-Test", buf.getvalue())
                 self.assertIn("--auto-center", cmd)
                 self.assertEqual("--overpass" in cmd, bool(selection))
-                for key, value in (("--band", expected), ("--channel", "PCT" if expected == "89" else "H"),
-                                   ("--storm-name", "2420-Test"), ("--utc", row["utc"]),
-                                   ("--out-dir", str(ROOT/"出图"))):
+                if expected == "89":
+                    self.assertNotIn("--channel", cmd)
+                else:
+                    self.assertEqual(cmd[cmd.index("--channel")+1], "H")
+                for key, value in (("--band", expected), ("--storm-name", "2420-Test"),
+                                   ("--utc", row["utc"]), ("--out-dir", str(ROOT/"出图"))):
                     self.assertEqual(cmd[cmd.index(key)+1], value)
                 preview.assert_called_once_with(Path("demo.png"))
+
+    def test_far_cache_prefers_closer_remote_tc_primed_and_pps(self):
+        far_crop = crop(time="160000")
+        closer_crop = crop(time="130000", stage="preliminary")
+        (self.cache / far_crop).write_bytes(crop_data())
+        closer_item = archive.parse_crop(closer_crop)
+        with (patch.object(archive, "list_keys", side_effect=lambda p: [closer_item.key] if closer_item.key.startswith(p) else []),
+              patch.object(archive, "urlopen", return_value=response(crop_data()))):
+            hit = self.fetch(track=TRACK, number=ATCF)
+        self.assertEqual(hit.paths, [self.cache / closer_crop])
+
+        # PPS Research also beats a 4 h-old local cache when a closer orbit exists, and skips farther ones.
+        old_cache = Path(self.enterContext(TemporaryDirectory()))
+        (old_cache / far_crop).write_bytes(crop_data())
+        far_pps = GMI.replace("000001", "000001").replace("S110000-E123000", "S060000-E073000")
+        near_pps = GMI.replace("000003", "000004").replace("S110000-E123000", "S113000-E124000")
+        with (patch.object(archive, "list_keys", return_value=[]),
+              patch.object(archive, "cmr_names", return_value={far_pps, near_pps}),
+              patch.object(pps, "pps_open", side_effect=[
+                  response("\n".join((DIRECTORY+far_pps, DIRECTORY+near_pps))),
+                  response(orbit_data(0))]) as get):
+            hit = archive.fetch_overpass((0, 130), utc=REF.isoformat(), cache=old_cache,
+                                         track=TRACK, number=ATCF)
+        self.assertEqual(hit.paths, [old_cache / near_pps])
+        self.assertEqual([c.args[0] for c in get.call_args_list[1:]], [DIRECTORY + near_pps])
+
+    def test_dynamic_track_center_cmr_bbox_and_overpass_center_sync(self):
+        # Fast-moving storm: +2 deg lat in 5 h (> 220 km), plus antimeridian bbox split.
+        fast = hsd.make_track("jma", "2421", "Fast", [
+            hsd.track_point(REF-5*HOUR, 0.0, 130.0),
+            hsd.track_point(REF+5*HOUR, 4.0, 130.0),
+        ])
+        dateline = hsd.make_track("local", "dl", "", [
+            hsd.track_point(REF-2*HOUR, 20.0, 179.0),
+            hsd.track_point(REF+2*HOUR, 20.0, -179.0),
+        ])
+        boxes = archive.track_bboxes(dateline, REF-2*HOUR, REF+2*HOUR)
+        self.assertEqual(len(boxes), 2)
+        self.assertEqual(boxes[0][2], 180.0)
+        self.assertEqual(boxes[1][0], -180.0)
+
+        # Orbit scans at REF+5h near lat=4.0 (444 km away from REF's lat=2.0).
+        buf = BytesIO()
+        when = REF + 5*HOUR
+        with h5py.File(buf, "w") as file:
+            group = file.create_group("S1")
+            group["Latitude"], group["Longitude"] = np.mgrid[3.9:4.11:.05, 129.9:130.11:.05]
+            group["Tc"] = np.full((5, 5, 9), 240.)
+            clock = group.create_group("ScanTime")
+            for key in ("Year", "Month", "DayOfMonth", "Hour", "Minute", "Second", "MilliSecond"):
+                value = when.day if key == "DayOfMonth" else getattr(when, key.lower(), 0)
+                clock[key] = np.full(5, value)
+        fast_gmi = GMI.replace("S110000-E123000", "S163000-E173000")
+        with (patch.object(hsd, "online_track", return_value=fast),
+              patch.object(archive, "list_keys", return_value=[]),
+              patch.object(archive, "urlopen", return_value=response(json.dumps(
+                  {"feed": {"entry": [{"producer_granule_id": fast_gmi}]}}))) as cmr,
+              patch.object(pps, "pps_open", side_effect=[response(DIRECTORY+fast_gmi), response(buf.getvalue())])):
+            stats = self.cli("--storm", "2421", "--utc", REF.isoformat(), "--out-dir", str(self.cache))
+        query = parse_qs(urlsplit(cmr.call_args.args[0]).query)
+        self.assertIn("bounding_box", query)
+        self.assertNotIn("point", query)
+        self.assertEqual(stats["source"], "PPS Research")
+        self.assertAlmostEqual(stats["center_latlon"][0], 4.0, places=2)
+
+    def test_cmr_cross_version_match_and_unindexed_platforms(self):
+        v7_cmr = GMI.replace("V08A.nc", "V07A.HDF5")
+        amsr3 = "1C.GOSATGW.AMSR3.XCAL2016-V.20241029-S110000-E123000.000010.V08A.nc"
+        mwi = "1C.WSFM1.MWI.XCAL2016-V.20241029-S110000-E123000.000011.V08A.nc"
+        lines = "\n".join(DIRECTORY + n for n in (GMI, amsr3, mwi))
+        with (patch.object(pps, "pps_open", return_value=response(lines)),
+              patch.object(archive, "cmr_names", return_value={v7_cmr}) as cmr):
+            items = archive.research_candidates((0, 130), "auto", 89, REF, REF-HOUR, REF+HOUR)
+        # Only indexed platform (gmi) queries CMR; amsr3 and mwi go straight to fallback.
+        cmr.assert_called_once()
+        self.assertEqual([f.name for f in items], [GMI, amsr3, mwi])

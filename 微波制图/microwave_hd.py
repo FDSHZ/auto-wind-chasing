@@ -989,10 +989,10 @@ def main():
             args.width_km = 600 if args.band == 10 else 500
         if args.range is None:
             args.range = LOW_RANGES[args.band]
-    adaptive = (not low_band and args.nrt and args.channel is None
+    online = args.nrt or bool(args.storm)
+    adaptive = (not low_band and online and args.channel is None
                 and args.width_km is None and args.range is None)
     args.exposed = False
-    online = args.nrt or bool(args.storm)
     args.channel = args.channel or ("PCT" if online else "H")
     args.layout = args.layout or ("comparison" if args.demo else "native")
     native = args.layout == "native"
@@ -1039,9 +1039,10 @@ def main():
                                         channel=read_channel, cache=args.cache, band=args.band, **storm_options)
                 scene = result.scene
                 source = getattr(result, "source", "PPS NRT")
-                if args.storm and source == "NOAA TC PRIMED":
+                if args.storm:
                     track_time = parse_utc_timestamp(result.overpass_utc)
-                    args.center = track_center(track, track_time)
+                    if track_time is not None:
+                        args.center = track_center(track, track_time)
                 if not args.label:
                     args.label = "  /  ".join(filter(None, [args.storm_name, result.overpass_utc]))
             else:
