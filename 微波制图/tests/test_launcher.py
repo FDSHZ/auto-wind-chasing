@@ -74,6 +74,8 @@ class Menu(unittest.TestCase):
         self.preview = self.enterContext(patch.object(launcher, "open_preview"))
         self.run = self.enterContext(patch.object(subprocess, "run"))
         self.run.return_value.returncode = 0
+        self.rendered = self.folder / "出图" / "rendered.png"
+        self.run.return_value.stdout = json.dumps(dict(output_png=str(self.rendered)))
 
     def invoke(self, answers, *flags, status=0):
         with patch("builtins.input", side_effect=answers):
@@ -109,7 +111,8 @@ class Menu(unittest.TestCase):
         self.assertIn("PCT", cmd)
         self.assertIn("93", cmd)
         self.assertNotIn("--auto-center", cmd)
-        self.preview.assert_called_once_with(Path(cmd[-1]))
+        self.assertEqual(cmd[-2:], ["--out-dir", str(self.folder / "出图")])
+        self.preview.assert_called_once_with(self.rendered)
         self.preview.reset_mock()
         cmd = self.invoke(["2"], "--microwave", "--no-preview")
         self.assertIn("comparison", cmd)
@@ -122,28 +125,38 @@ class Menu(unittest.TestCase):
 
     def test_storm_selection(self):
         row = dict(source="JTWC", id="12W", name="测试", utc="00Z", center=[-12, 153.2])
-        self.run.return_value.stdout = json.dumps(dict(status="ok", storms=[row]))
+        self.run.side_effect = [
+            subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(status="ok", storms=[row]))),
+            subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(output_png=str(self.rendered)))),
+        ]
         cmd = self.invoke(["1", "1", ""], "--microwave", "--sensor", "GMI")
         self.assertEqual(self.run.call_args_list[0].args[0][-1], "--list-storms")
         self.assertEqual(cmd[2:11], ["--nrt", "--sensor", "GMI", "--center", "-12", "153.2",
                                      "--storm-name", "12W 测试", "--auto-center"])
+        self.assertEqual(cmd[-2:], ["--out-dir", str(self.folder / "出图")])
+        self.preview.assert_called_once_with(self.rendered)
 
     def test_no_storm_or_bad_index(self):
         row = dict(source="JMA", id="12", name="A", utc="00Z", center=[10, 130])
         for storms, choice in (([], ""), ([row], "0"), ([row], "x")):
             self.run.reset_mock()
+            self.run.side_effect = None
             self.run.return_value.stdout = json.dumps(dict(status="ok", storms=storms))
             self.invoke(["1", choice], "--microwave", status=1)
             self.run.assert_called_once()
         self.preview.assert_not_called()
 
     def test_manual(self):
-        cmd = self.invoke(["3", "-12 150", ""], "--microwave", "--no-auto-center")
+        cmd = self.invoke(["3", "-12 150", "", ""], "--microwave", "--no-auto-center")
         self.assertIn("latest", cmd)
         self.assertNotIn("--auto-center", cmd)
-        cmd = self.invoke(["3", "15 135 2026-01-26T02:44Z", "91"], "--microwave", "--no-auto-center", "--auto-center")
+        self.assertNotIn("--storm-name", cmd)
+        self.assertEqual(cmd[-2:], ["--out-dir", str(self.folder / "出图")])
+        cmd = self.invoke(["3", "15 135 2026-01-26T02:44Z", "91", "In-fa"],
+                          "--microwave", "--no-auto-center", "--auto-center")
         self.assertIn("2026-01-26T02:44Z", cmd)
         self.assertIn("--auto-center", cmd)
+        self.assertEqual(cmd[cmd.index("--storm-name")+1], "In-fa")
 
     def test_local(self):
         path = self.folder / "一个 文件.h5"
@@ -152,25 +165,36 @@ class Menu(unittest.TestCase):
             cmd = self.invoke([f'"{path}"', "", "", "2", "", "", f"-12 130 {suffix}", "观测"],
                               "--microwave")
             self.assertEqual(cmd[2:13], [str(path.resolve()), "--sensor", "auto", "--width-km", "220",
-                                         "--channel", "H", "--label", "观测", "--center", "-12"])
+                                         "--channel", "H", "--storm-name", "观测", "--center", "-12"])
             self.assertIn("comparison", cmd)
             self.assertNotIn("--auto-center", cmd)
+            self.assertNotIn("--label", cmd)
         cmd = self.invoke([str(path), "", "", "v", "140", ""], "--microwave", "--sensor", "F18",
                           "--center", "12", "-130")
         for value in ("native", "F18", "V", "140", "-130", "--auto-center"):
             self.assertIn(value, cmd)
+        self.assertNotIn("--storm-name", cmd)
+        self.assertNotIn("--label", cmd)
 
     def test_low_band_menus(self):
         path = self.folder / "观测.h5"
         path.touch()
         row = dict(source="JMA", id="12", name="A", utc="00Z", center=[10, 130])
-        self.run.return_value.stdout = json.dumps(dict(status="ok", storms=[row]))
         for choice in ("10", "10.65", "10.7", "36", "36.5", "36.64", "37"):
             band, width = ("10", "600") if choice.startswith("10") else ("37", "500")
-            for answers in ([str(path), "", choice, "", "", ""], ["1", "1", choice], ["3", "10 130", choice]):
+            for answers in ([str(path), "", choice, "", "", ""], ["1", "1", choice], ["3", "10 130", choice, ""]):
                 with self.subTest(answers=answers):
+                    if answers[0] == "1":
+                        self.run.side_effect = [
+                            subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(status="ok", storms=[row]))),
+                            subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(output_png=str(self.rendered)))),
+                        ]
+                    else:
+                        self.run.side_effect = None
+                        self.run.return_value.stdout = json.dumps(dict(output_png=str(self.rendered)))
                     cmd = self.invoke(answers, "--microwave", "--comparison")
                     self.assertIn("--auto-center", cmd)
+                    self.assertEqual(cmd[-2:], ["--out-dir", str(self.folder / "出图")])
                     for flag, value in (("--band", band), ("--layout", "native"), ("--channel", "H")):
                         self.assertEqual(cmd[cmd.index(flag)+1], value)
                     if "--nrt" not in cmd:

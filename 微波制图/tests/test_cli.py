@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+import h5py
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
 
@@ -179,3 +180,84 @@ class CliSmokeTests(unittest.TestCase):
         self.assertEqual(stats["layout"], "comparison")
         self.assertEqual(stats["source"], "synthetic")
         self.assertGreater(stats["combined_coverage"], 0)
+
+    def test_out_dir_naming_sanitization_and_collision(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        out_dir = folder / "出图"
+        lon, lat = np.meshgrid([-.1, 0., .1], [-.1, 0., .1])
+        # 1. With --storm-name containing spaces and illegal path chars.
+        low = folder / "infa.npz"
+        np.savez(low, sensor="AMSR2", overpass_utc="2026-10-29T14:52:00Z",
+                 lat_A=lat, lon_A=lon, H_A=np.full_like(lat, 200.), chart_center_latlon=[0., 0.])
+        expected_1 = out_dir / "In-fa-2026-10" / "In-fa-2026-10_20261029_1452Z_10.65H_AMSR2.png"
+        expected_2 = out_dir / "In-fa-2026-10" / "In-fa-2026-10_20261029_1452Z_10.65H_AMSR2_2.png"
+        for expected in (expected_1, expected_2):
+            argv = ["hd", str(low), "--band", "10", "--storm-name", "  In-fa / 2026:10  ",
+                    "--out-dir", str(out_dir)]
+            with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body, redirect_stderr(StringIO()):
+                hd.main()
+            stats = json.loads(body.getvalue())
+            self.assertEqual(Path(stats["output_png"]), expected)
+            self.assertTrue(expected.is_file())
+        with Image.open(expected_1) as image:
+            ink = ImageChops.invert(image.convert("L"))
+            header = ink.crop((88, 0, 1078, 52))
+            self.assertIsNotNone(header.getbbox())
+            self.assertGreater(header.crop(header.getbbox()).width, text_mask("AMSR2 10.65H  Tmax=200.0K", 28).width)
+        self.assertEqual(expected_1.read_bytes(), expected_2.read_bytes())
+
+        # 2. Without --storm-name: flat in out_dir, comparison appends _四联.
+        f18 = folder / "1C.F18.SSMIS.20261215-S151200-E164429.V08.npz"
+        np.savez(f18, sensor="F18", lat_A=lat, lon_A=lon, H_A=np.full_like(lat, 210.),
+                 chart_center_latlon=[0., 0.])
+        for extra, name in (
+            (["--band", "37"], "20261215_1512Z_37H_SSMIS-F18.png"),
+            (["--layout", "comparison"], "20261215_1512Z_91H_SSMIS-F18_四联.png"),
+        ):
+            argv = ["hd", str(f18), "--out-dir", str(out_dir), *extra]
+            with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body, redirect_stderr(StringIO()):
+                hd.main()
+            stats = json.loads(body.getvalue())
+            self.assertEqual(Path(stats["output_png"]), out_dir / name)
+            self.assertTrue((out_dir / name).is_file())
+
+        # 3. Timestamp-less file omits time segment without error.
+        plain = folder / "plain.npz"
+        np.savez(plain, sensor="GMI", lat_A=lat, lon_A=lon, H_A=np.full_like(lat, 210.),
+                 chart_center_latlon=[0., 0.])
+        argv = ["hd", str(plain), "--out-dir", str(out_dir)]
+        with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body, redirect_stderr(StringIO()):
+            hd.main()
+        self.assertEqual(Path(json.loads(body.getvalue())["output_png"]), out_dir / "89H_GMI.png")
+
+        # 4. --out and --out-dir are mutually exclusive, and one is required.
+        for flags in ([], ["--out", "a.png", "--out-dir", str(out_dir)]):
+            with (patch.object(sys, "argv", ["hd", str(plain), *flags]),
+                  redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc):
+                hd.main()
+            self.assertEqual(exc.exception.code, 2)
+
+    def test_out_dir_uses_closest_scan_utc_row(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        pps = folder / "multi_row.h5"
+        out_dir = folder / "out"
+        lat = np.array([[0.0, 0.0], [5.0, 5.0], [10.0, 10.0]])
+        lon = np.array([[120.0, 120.1], [120.0, 120.1], [120.0, 120.1]])
+        with h5py.File(pps, "w") as f:
+            f.attrs["FileHeader"] = "InstrumentName=GMI;StartGranuleDateTime=2026-11-01T00:00:00Z;"
+            g = f.create_group("S1")
+            g["Latitude"], g["Longitude"] = lat, lon
+            g["Tc"] = np.full((*lat.shape, 9), 220.0)
+            clock = g.create_group("ScanTime")
+            clock["Year"] = [2026, 2026, 2026]
+            clock["Month"] = [11, 11, 11]
+            clock["DayOfMonth"] = [1, 1, 1]
+            clock["Hour"] = [0, 1, 2]
+            clock["Minute"] = [5, 23, 45]
+            clock["Second"] = [0, 0, 0]
+        argv = ["hd", str(pps), "--center", "10.0", "120.05", "--storm-name", "Test",
+                "--out-dir", str(out_dir)]
+        with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body, redirect_stderr(StringIO()):
+            hd.main()
+        stats = json.loads(body.getvalue())
+        self.assertEqual(Path(stats["output_png"]), out_dir / "Test" / "Test_20261101_0245Z_89H_GMI.png")

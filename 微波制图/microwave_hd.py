@@ -5,8 +5,10 @@ import argparse
 import json
 import math
 import os
+import re
 import sys
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -794,6 +796,123 @@ def same_orbit_pct(paths, sensor):
         return None
 
 
+SENSOR_TAGS = {
+    "amsr2": "AMSR2",
+    "amsr3": "AMSR3",
+    "gmi": "GMI",
+    "mwi": "MWI",
+    "ssmis": "SSMIS",
+    "f16": "SSMIS-F16",
+    "f17": "SSMIS-F17",
+    "f18": "SSMIS-F18",
+}
+
+
+def sanitize_storm_slug(name):
+    text = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', "-", (name or "").strip())
+    text = re.sub(r"\s+", "-", text)
+    text = re.sub(r"-+", "-", text).strip("._-")
+    return "" if text in ("", ".", "..") else text
+
+
+def parse_utc_timestamp(value):
+    if not value:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    iso = text[:-4].strip() if text.upper().endswith(" UTC") else text
+    if iso.endswith("Z"):
+        iso = iso[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+
+def filename_utc_timestamp(path):
+    if path is None:
+        return None
+    match = re.search(
+        r"(?<!\d)(20\d{2}|19\d{2})[-_]?([01]\d)[-_]?([0-3]\d)[T_\s-]?S?([0-2]\d):?([0-5]\d)(?::?[0-5]\d)?(?!\d)",
+        path.name,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    try:
+        return datetime(*map(int, match.groups()), tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def closest_scan_utc(scene, center):
+    if scene is None or center is None:
+        return None
+    center_lat, center_lon = center
+    best = None
+    for fields in scene.horns.values():
+        times = fields.get("scan_utc")
+        lat, lon = fields.get("lat"), fields.get("lon")
+        if times is None or lat is None or lon is None or lat.ndim < 1:
+            continue
+        x, y = local_xy(lat, lon, center_lat, center_lon)
+        dist = np.hypot(x, y)
+        mask = np.isfinite(dist) & ~np.isnat(times)[:, None] if dist.ndim == 2 else np.isfinite(dist) & ~np.isnat(times)
+        if "valid" in fields and fields["valid"].shape == dist.shape:
+            mask &= fields["valid"]
+        for key in ("H", "V"):
+            if key in fields and fields[key].shape == dist.shape:
+                mask &= np.isfinite(fields[key])
+        if not np.any(mask):
+            continue
+        masked_dist = np.where(mask, dist, np.inf)
+        idx = np.unravel_index(int(np.argmin(masked_dist)), masked_dist.shape)
+        row_dist = float(masked_dist[idx])
+        stamp = times[idx[0]]
+        if np.isnat(stamp):
+            continue
+        if best is None or row_dist < best[0]:
+            best = (row_dist, stamp)
+    if best is None:
+        return None
+    return parse_utc_timestamp(np.datetime_as_string(best[1], unit="m") + "Z")
+
+
+def observation_utc_text(args, scene, center, nrt_overpass=None):
+    if args.demo:
+        return "模拟", "模拟"
+    if args.nrt and nrt_overpass:
+        dt = parse_utc_timestamp(nrt_overpass)
+        return (dt.strftime("%Y%m%d_%H%MZ") if dt else ""), nrt_overpass
+    dt = closest_scan_utc(scene, center) or parse_utc_timestamp(scene.time_utc if scene else None)
+    if dt is None:
+        dt = filename_utc_timestamp(args.input)
+    if dt is None:
+        return "", ""
+    return dt.strftime("%Y%m%d_%H%MZ"), dt.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def resolve_output_path(args, instrument, time_tag):
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        return args.out
+    slug = sanitize_storm_slug(args.storm_name)
+    folder = args.out_dir / slug if slug else args.out_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    band_pol = instrument.band(args.channel)
+    sensor_tag = SENSOR_TAGS.get(instrument.key, instrument.key.upper())
+    layout_tag = "四联" if args.layout == "comparison" else ""
+    stem = "_".join(part for part in (slug, time_tag, band_pol, sensor_tag, layout_tag) if part)
+    path = folder / f"{stem}.png"
+    index = 2
+    while path.exists():
+        path = folder / f"{stem}_{index}.png"
+        index += 1
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", nargs="?", type=Path,
@@ -827,7 +946,9 @@ def main():
     parser.add_argument("--label-max", type=float, default=225, help="maximum K to label in native layout")
     parser.add_argument("--no-labels", action="store_true", help="hide values in native layout")
     parser.add_argument("--label", default="", help="storm and observation time to show on the image")
-    parser.add_argument("--out", type=Path)
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--out", type=Path)
+    output.add_argument("--out-dir", type=Path)
     parser.add_argument("--grid", type=Path, help="also save numerical results as a compressed NPZ")
     parser.add_argument("--zh", action="store_true", help="Chinese chart labels (macOS STHeiti or Noto CJK)")
     args = parser.parse_args()
@@ -840,8 +961,8 @@ def main():
         return
     if args.nrt and args.center is None:
         parser.error("--nrt 需要 --center LAT LON")
-    if not args.out:
-        parser.error("出图需要 --out")
+    if not args.out and not args.out_dir:
+        parser.error("出图需要 --out 或 --out-dir")
     aliases = {"10H": 10, "37H": 37, "36H": 37}
     if args.channel in aliases:
         args.band, args.channel = aliases[args.channel], "H"
@@ -889,7 +1010,6 @@ def main():
                 scene = result.scene
                 if not args.label:
                     args.label = "  /  ".join(filter(None, [args.storm_name, result.overpass_utc]))
-                args.out.parent.mkdir(parents=True, exist_ok=True)
             else:
                 scene = read_scene(args.input, read_channel, args.sensor, band=args.band)
             instrument = scene.instrument
@@ -918,6 +1038,11 @@ def main():
                 center_source = "mw_fix"
         band = instrument.band(args.channel)
         instrument_label = f"{instrument.title} {band}"
+        time_tag, obs_label = observation_utc_text(
+            args, scene, None if args.demo else center, result.overpass_utc if args.nrt else None)
+        if not args.nrt and not args.label and args.storm_name:
+            args.label = "  /  ".join(filter(None, [args.storm_name, obs_label]))
+        out_path = resolve_output_path(args, instrument, time_tag)
         if center_source == "scan_midpoint" and fix is not None:
             print("整轨未检出达标热带气旋结构，已按扫描带中部出图", file=sys.stderr)
         elif center_source == "scan_midpoint":
@@ -937,6 +1062,7 @@ def main():
             "band": band,
             "nominal_footprint_km": instrument.footprint,
             "source_time_utc": scene.time_utc if scene else None,
+            "output_png": str(out_path),
         }
         if fix is not None:
             stats["mw_fix"] = asdict(fix)
@@ -954,7 +1080,7 @@ def main():
             subtitle = args.label.strip()
             if args.demo and not subtitle:
                 subtitle = "合成亮温场  /  模拟过境"
-            stats.update(render_native(swaths, args.width_km, center, args.out, subtitle, args, instrument))
+            stats.update(render_native(swaths, args.width_km, center, out_path, subtitle, args, instrument))
             if not args.grid:
                 print(json.dumps(stats, indent=2, ensure_ascii=False))
                 return
@@ -1013,7 +1139,7 @@ def main():
                         f"  /  {args.step_km:g} km grid")
             unit_label = "Brightness temperature (K)"
         if not native:
-            render(panels, both.axis, args.out, title, subtitle, unit_label, args.range, args.zh)
+            render(panels, both.axis, out_path, title, subtitle, unit_label, args.range, args.zh)
         stats.update({
             "grid_spacing_km": args.step_km,
             "first_horn_coverage": float(cover_1 / 100),

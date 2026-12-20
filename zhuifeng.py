@@ -1,11 +1,9 @@
 """追风交互入口。使用当前 Python 启动两个独立的诊断程序。"""
 import argparse
-from datetime import datetime
 from importlib import import_module
 import json
 import os
 from pathlib import Path
-import secrets
 import subprocess
 import sys
 
@@ -106,9 +104,11 @@ def local_args(entry, options):
             options.auto_center = False
         if center and len(center) != 2:
             raise ValueError("请填写纬度和经度，坐标后只能追加「固定」或 lock。")
-    label = input("图上的风暴名称或过境时刻（可直接回车）：").strip()
+    storm_name = input("气旋名称（可直接回车跳过）：").strip()
     args = [str(path.resolve()), "--sensor", sensor, "--width-km", width,
-            "--channel", channel, "--label", label]
+            "--channel", channel]
+    if storm_name:
+        args.extend(["--storm-name", storm_name])
     if band != 89:
         args.extend(["--band", str(band)])
     if center:
@@ -130,6 +130,10 @@ def run_microwave(options):
         band = microwave_band(options)
         if band != 89:
             args.extend(["--band", str(band), "--channel", "H"])
+        if entry == "3":
+            storm_name = input("气旋名称（可直接回车跳过）：").strip()
+            if storm_name:
+                args.extend(["--storm-name", storm_name])
     elif entry in ("", "2"):
         options.comparison = options.comparison or entry == "2"
         args = [str(SAMPLE), "--center", "-6.16", "-21.80", "--label",
@@ -143,14 +147,16 @@ def run_microwave(options):
     if entry not in ("", "2") and options.auto_center:
         args.append("--auto-center")
     layout, name = ("comparison", "四联诊断") if options.comparison else ("native", "单幅色块")
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output = MICROWAVE / "出图" / f"微波_{name}_{stamp}_{secrets.token_hex(3)}.png"
-    output.parent.mkdir(parents=True, exist_ok=True)
+    out_dir = MICROWAVE / "出图"
     print(f"\n正在生成{name}图…", flush=True)
-    result = subprocess.run([*command, *args, "--layout", layout, "--zh", "--out", str(output)])
+    result = subprocess.run(
+        [*command, *args, "--layout", layout, "--zh", "--out-dir", str(out_dir)],
+        stdout=subprocess.PIPE, encoding="utf-8",
+        env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     if result.returncode:
         print("出图失败。请根据上面的提示核对文件和扫描范围。", file=sys.stderr)
         return result.returncode
+    output = Path(json.loads(result.stdout)["output_png"])
     print(f"\n已保存到：{output}")
     if not options.no_preview:
         open_preview(output)
