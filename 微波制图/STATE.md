@@ -5,21 +5,23 @@
 - **项目定位**：`自动追风` 开源仓库核心模块之一，面向 89 / 91 GHz 极轨卫星微波过境实测的**足迹感知制图、多传感器原生分辨率重采样与客观微波定心工具**（本地文件零账号即用，NASA PPS 近实时抓取为可选插件）。
 - **非目标边界**：不引入 GIS/深度学习或重型地理绘图库依赖（严守 8 GB Apple M1 标准库 + `numpy / Pillow / h5py` 离线纯算）；不将大体积观测原始数据、个人 `.env` 凭据或多 MB 字体二进制包入库。
 
-## 1. 锁定基线与生效口径
+## 1. 出图与数据口径
 
-- **运行环境与测试**：独立仓库 `/Users/wuyun/Desktop/shenhanzhe/追风/自动追风`（`main` 分支，Python 统一用仓库根 `./.venv/bin/python` `3.13.3`）；离线单测 `微波制图/tests` 67 项（含跨平台启动器、缺包中文指引、经典横幅等比例 `native` 版式与弯曲弧无缝拼接、白底四联诊断图与中文字体回退），macOS 全绿 0 失败。
-- **多传感器支持口径**：GCOM-W `AMSR2`（`.h5`）、GOSAT-GW `AMSR3`（`.h5`）、GPM `GMI`（`.h5`）、DMSP `SSMIS`（`F16/F17/F18`，含 NOAA CLASS `.NS` 二进制 SDR 与 `.nc`）、WSF-M1 `MWI`（`.nc`）；支持 `PCT / H / V` 通道单幅原生色块图（`native`）与四联足迹重采样诊断图（`comparison`）。
-- **客观微波定心核心规则**：① 强切变微波定心采用 `V-H` 极化差 + 冰核钝化 + 同文件 `36.5 / 37 GHz` 低频穿透联合定心，抗深对流冰散射假中心偏移；② `--nrt` 裸露低层环流自动切换 `H` 通道并扩幅裁图；③ 与 `自动德法/center_fix.py` 协同提供无环中置信微波 ↔ `Δt = 0` 高置信 `vis_fix` 仲裁。
-- **跨平台字体与预览底座**：统一复用仓库根目录 `zhuifeng_common.py`（支持 `ZHUIFENG_FONT` 覆盖，依次回退 macOS `STHeiti/PingFang`、Windows `%WINDIR%\Fonts` `msyhbd/msyh/simhei`、Linux `NotoSansCJK/WenQuanYi`；看图按 `darwin / win32 / linux` 自动分发，失败仅提示保存路径不崩进程）。
+- **入口**。菜单 `1`、`3` 和本地文件均可选波段，回车保留 89/91 GHz。命令行用 `--band 10`、`--band 37`，或 `--channel 10H / 36H / 37H`。低频锁定 H 单幅，无格内数字。
+- **低频渲染**。10H 默认 600 km、100–315 K，按实际频率标注通道和可视图内 Tmax。37H 默认 500 km、125–300 K。沿采样和跨扫描两个方向取相邻中心构造共享顶点，重叠取最近中心，30 km 以上断档不拼接。
+- **产品**。PPS 1C、JAXA AMSR2/3 L1B、TC PRIMED、MWI SDR 和单频 NPZ。AMSR2 缺独立定位时按 10G-/36G- 系数与 89A 奇偶射线配准。SSMIS 无 10 GHz，CLASS .NS 仅读 91 GHz。
+- **近实时**。低频按目标 H 通道及扫描时刻核验覆盖，距离阈值为画宽的 45%，限 75–100 km。10 GHz 自动跳过 SSMIS。仅 89/91 GHz 保留裸露核心自动切 H 与扩幅。
+- **客观定心**。低频图从同轨文件或原 NRT 分块重读 89/91 GHz PCT 及可用的 low_horns。沿用 V−H、冰核钝化与 36.5–37 GHz 联合约束。缺少高频双极化时提示跳过，按手填、内置、扫描带中部回退。
+- **高频基线**。保留 H/V/PCT、原生色块与四联诊断、中文字体回退及跨平台预览。Windows 拖入路径继续通过 `zhuifeng_common.split_dragged_paths` 解析。
 
-## 2. 已证伪死胡同
+## 2. 验证
 
-- **禁止仅用 89/91 GHz PCT 孤立搜索强切变气旋中心**：冰散射深对流团易吸偏中心，必须保留 `V-H` + 冰核钝化 + 同轨 `36.5 / 37 GHz` 联合约束。
-- **禁止在 Windows 下对拖入路径使用 POSIX 模式 `shlex.split`**：会吞掉反斜杠 `\` 路径分隔符；统一走 `zhuifeng_common.split_dragged_paths`。
+- 根目录 `./.venv/bin/python -m unittest discover -s 微波制图/tests`（84 项，跳过 1 项）和 `./.venv/bin/python -m unittest discover -s 自动德法/tests`（328 项，跳过 7 项）在 macOS 离线回归通过。随附 AMSR2 89PCT 和合成 F18 91PCT 的 PNG 均与改动前逐字节一致。
+- 低频回归覆盖各产品合成数据、近实时分块、同轨定心与单频回退、菜单、色标和网格断档；实测 AMSR2 `10.65H / 37H`（`--auto-center`）与 SSMIS F18 `37H` 样图多模态对照通过（网格无缝、眼区清晰、色阶跳变与刻度一致）。
 
 ## 3. 当前焦点与灵感暂存
 
-- **当前焦点（`--layout native` 经典风迷科研版式对齐与三项视觉精修完成，公开仓库 `auto-wind-chasing` 待推送就绪）**：单幅色块图已对齐为 `990×860` 1:1 等比例横幅画框、弯曲弧外凸侧无缝分割、默认 `≤ 225 K` 三位整数密排（`luma < 65 & max(RGB) < 140` 仅暗藏青冷核反白）、`chart_font` 紧凑西文/度数标注与右侧竖排 `Brightness Temperature (K)` 色标轴；两张 `175 km` 样图视觉核验全部 PASS，全仓单测全绿待推送。
+- **当前焦点**：`10H / 37H` 低频波段全链路与实测样图视觉核验完成，公开仓库 `auto-wind-chasing` 待推送就绪。
 - **灵感暂存**：① 眼壁置换（ERC）期提取微波双/单眼墙结构分，为 `自动德法` 脚本外多源综合定强上层协同提供结构依据；② 视需求扩展更多极轨微波源的统一足迹核与色标微调。
 
 ## 4. 关键入口路径

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native 89/91 GHz brightness maps and gridding diagnostics for a single overpass."""
+"""Native 10/37/89/91 GHz brightness maps and high-frequency gridding diagnostics."""
 
 import argparse
 import json
@@ -12,7 +12,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from microwave_inputs import INSTRUMENTS, read_scene, sensor_key
+from microwave_inputs import INSTRUMENTS, LOW_BANDS, concat_scenes, instrument_for, read_scene, sensor_key
 from pps_nrt import CACHE, fetch_overpass
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -198,7 +198,7 @@ def scan_midpoint(horns):
     raise ValueError("No usable observations to center the map on.")
 
 
-def project_scene(horns, stored_center, center, channel, pct_theta):
+def project_scene(horns, stored_center, center, channel, pct_theta, *, keep_scan_gaps=False):
     observed = {horn: horn_coordinates_and_brightness(fields, horn, channel, pct_theta)
                 for horn, fields in horns.items()}
     if center is not None:
@@ -212,6 +212,10 @@ def project_scene(horns, stored_center, center, channel, pct_theta):
         # Keep complete scans for along-scan tangents. Even the largest map
         # (1400 km square) fits within 15 degrees of latitude at any longitude.
         rows = (np.abs(lat-center[0]) <= 15).any(axis=1)
+        if keep_scan_gaps and rows.any():
+            # Retain missing rows between scans so their neighbors remain separated.
+            indices = np.flatnonzero(rows)
+            rows = slice(indices[0], indices[-1]+1)
         swaths.append(Swath(*local_xy(lat[rows], lon[rows], *center), tb[rows], horn))
     return swaths, center, source
 
@@ -334,6 +338,24 @@ def render(panels, axis, path, title, subtitle, unit_label, scale, chinese):
 
 
 NATIVE_RANGE = (100, 320)
+LOW_RANGES = {10: (100, 315), 37: (125, 300)}
+LOW_TICKS = {10: (100, 125, 150, 175, 200, 225, 250, 275, 300),
+             37: (125, 150, 180, 200, 220, 240, 260, 280, 300)}
+LOW_PALETTES = {
+    10: (
+        (100, (0, 0, 168)), (115, (0, 0, 168)), (159.99, (0, 210, 253)),
+        (160, (1, 202, 0)), (184.99, (127, 224, 0)), (185, (255, 253, 0)),
+        (202.99, (255, 240, 0)), (203, (254, 2, 1)), (234.99, (166, 92, 22)),
+        (235, (171, 105, 211)), (265, (252, 252, 252)), (290, (135, 152, 182)),
+        (315, (5, 21, 55)),
+    ),
+    37: (
+        (125, (253, 254, 232)), (150, (205, 139, 190)), (180, (147, 1, 144)),
+        (195, (7, 124, 255)), (210, (56, 182, 254)), (220, (117, 249, 249)),
+        (230, (116, 255, 136)), (240, (255, 253, 118)), (260, (253, 125, 2)),
+        (279.99, (128, 4, 4)), (280, (195, 195, 195)), (300, (0, 0, 0)),
+    ),
+}
 EXPOSED_RANGE = (220, 285)
 # Resolve warm ocean and rain-band contrast near the blue end of the PCT scale.
 EXPOSED_PALETTE = (
@@ -428,6 +450,101 @@ def draw_native_blocks(samples, width, size, instrument=None):
         section[better] = q[better]
         owner[c:d, a:b][better] = idx
     return owner
+
+
+def sample_spacing(swaths, max_gap):
+    """Estimate rectangle axes for optional nominal/grid output from native spacing."""
+    steps = []
+    for axis in (1, 0):
+        distances = np.concatenate([np.hypot(np.diff(s.x, axis=axis), np.diff(s.y, axis=axis)).ravel()
+                                    for s in swaths])
+        valid = distances[(distances > 0) & (distances <= max_gap)]
+        steps.append(float(np.median(valid)) if valid.size else None)
+    along, across = steps
+    if not (along or across):
+        raise ValueError("缺少相邻有效定位点，无法估算低频网格间距。")
+    return along or across, across or along
+
+
+def scan_cells(swath, extent, max_gap=30.0):
+    """Return visible centers, TB and four corners from the two native scan axes."""
+    x, y, tb = swath.x, swath.y, swath.tb
+    rows, cols = np.nonzero((abs(x) <= extent[0]/2 + max_gap)
+                            & (abs(y) <= extent[1]/2 + max_gap) & np.isfinite(tb))
+    centers = np.column_stack((x[rows, cols], y[rows, cols]))
+
+    def offset(dr, dc):
+        i = np.clip(rows + dr, 0, x.shape[0]-1)
+        j = np.clip(cols + dc, 0, x.shape[1]-1)
+        return np.column_stack((x[i, j], y[i, j])) - centers
+
+    def adjacent(delta):
+        length = np.hypot(*delta.T)
+        return (length > 0) & (length <= max_gap)
+
+    def sides(dr, dc):
+        # At edges extrapolate from the other side, never across a scan break.
+        before, after = offset(-dr, -dc), offset(dr, dc)
+        a, b = adjacent(before), adjacent(after)
+        before = np.where(a[:, None], before, np.where(b[:, None], -after, 0))
+        after = np.where(b[:, None], after, -before)
+        return {-1: (before, a), 1: (after, b)}
+
+    along, across = sides(0, 1), sides(1, 0)
+    corners = []
+    for dr, dc in ((-1, -1), (-1, 1), (1, 1), (1, -1)):
+        u, has_u = along[dc]
+        v, has_v = across[dr]
+        # A lone scan has no row spacing. Use the perpendicular sample step.
+        v = np.where((v == 0).all(axis=1)[:, None], dr*dc*np.column_stack((-u[:, 1], u[:, 0])), v)
+        u = np.where((u == 0).all(axis=1)[:, None], dr*dc*np.column_stack((v[:, 1], -v[:, 0])), u)
+        diagonal = offset(dr, dc)
+        shared = has_u & has_v & adjacent(diagonal-u) & adjacent(diagonal-v)
+        # All four neighboring cells agree on the mean of their four centers.
+        diagonal = np.where(shared[:, None], diagonal, u+v)
+        corners.append(centers + (u + v + diagonal)/4)
+    return centers, tb[rows, cols], np.stack(corners, axis=1)
+
+
+def draw_scan_cells(swaths, extent, size):
+    """Rasterize native quadrilaterals, resolving overlaps by nearest center."""
+    cells = [scan_cells(s, extent) for s in swaths]
+    centers, values, corners = (np.concatenate(parts) for parts in zip(*cells))
+    w, h = size
+    step = extent[0] / w
+    owner = np.full((h, w), -1, dtype=np.int32)
+    best = np.full((h, w), np.inf)
+    xs = (np.arange(w) + .5 - w/2)*step
+    ys = (np.arange(h) + .5 - h/2)*step
+    # Slight overlap at curved and extrapolated edges avoids subpixel cracks.
+    corners = centers[:, None] + 1.01*(corners - centers[:, None])
+    for idx, ((x, y), quad) in enumerate(zip(centers, corners)):
+        left, bottom = quad.min(axis=0)
+        right, top = quad.max(axis=0)
+        if left == right and bottom == top:
+            # A fully isolated sample can only locate one display pixel.
+            col, row = math.floor(w/2 + x/step), math.floor(h/2 - y/step)
+            if 0 <= col < w and 0 <= row < h:
+                distance = (xs[col]-x)**2 + (ys[row]+y)**2
+                if distance < best[row, col]:
+                    best[row, col], owner[row, col] = distance, idx
+            continue
+        a, b = np.searchsorted(xs, (left, right))
+        c, d = np.searchsorted(ys, (-top, -bottom))
+        if a == b or c == d:
+            continue
+        px, py = xs[None, a:b], -ys[c:d, None]
+        # Either winding is possible on ascending and descending passes.
+        edges = np.roll(quad, -1, axis=0) - quad
+        cross = (edges[:, 0, None, None]*(py-quad[:, 1, None, None])
+                 - edges[:, 1, None, None]*(px-quad[:, 0, None, None]))
+        inside = (cross >= 0).all(axis=0) | (cross <= 0).all(axis=0)
+        distance = (px-x)**2 + (py-y)**2
+        section = best[c:d, a:b]
+        better = inside & (distance < section)
+        section[better] = distance[better]
+        owner[c:d, a:b][better] = idx
+    return values, owner
 
 
 def degree_label(value, longitude):
@@ -562,32 +679,41 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
     plot_x, plot_y = 88, 52
     right, bottom = plot_x + plot_w - 1, plot_y + plot_h - 1
     extent = native_extent(width, size)
-    samples = np.concatenate([native_samples(s, extent, args.tile_width == "sample", instrument)
-                              for s in swaths])
-    owner = draw_native_blocks(samples, extent, size, instrument)
+    low_band = args.band in LOW_BANDS
+    if low_band and args.tile_width == "sample":
+        values, owner = draw_scan_cells(swaths, extent, size)
+    else:
+        samples = np.concatenate([native_samples(s, extent, args.tile_width == "sample", instrument)
+                                  for s in swaths])
+        owner = draw_native_blocks(samples, extent, size, instrument)
+        values = samples[:, 4]
     covered = owner >= 0
     if not np.any(covered):
         raise ValueError("No usable native sample intersects this map. Check the center and swath.")
-    palette = EXPOSED_PALETTE if args.exposed else NATIVE_PALETTE
-    colors = native_colors(samples[:, 4], args.range, palette)
+    palette = LOW_PALETTES.get(args.band, EXPOSED_PALETTE if args.exposed else NATIVE_PALETTE)
+    colors = native_colors(values, args.range, palette)
     rgb = np.full((*owner.shape, 3), 255, dtype=np.uint8)
     rgb[covered] = colors[owner[covered]]
     plot = Image.fromarray(rgb)
     ticks = draw_geo_grid(plot, extent, center)
     cutoff = None if args.no_labels else args.label_max
-    count = add_native_labels(plot, owner, samples, extent, colors, cutoff)
+    count = 0 if low_band else add_native_labels(plot, owner, samples, extent, colors, cutoff)
 
     page = Image.new("RGB", (1200, 960), "white")
     page.paste(plot, (plot_x, plot_y))
     draw = ImageDraw.Draw(page)
     profile = instrument or INSTRUMENTS["amsr2"]
-    horn_pair = "".join(s.horn for s in swaths) if profile.key in ("amsr2", "amsr3") else ""
+    horn_pair = "".join(s.horn for s in swaths) if not low_band and profile.key in ("amsr2", "amsr3") else ""
     band = profile.band(args.channel)
     title = " ".join(filter(None, (profile.title, horn_pair, band)))
     if args.demo:
         title = "模拟眼墙  /  原始扫描色块"
+        if low_band:
+            title += "  " + band
     if annotation:
         title += "  " + " ".join(annotation.splitlines())
+    if args.band == 10:
+        title += f"  Tmax={values[owner[covered]].max():.1f}K"
     title_font = chart_font(title, 28)
     while title_font.getlength(title) > plot_w and title_font.size > 1:
         title_font = chart_font(title, title_font.size - 1)
@@ -610,7 +736,9 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
     legend = native_colors(np.linspace(high, low, plot_h), args.range, palette)
     page.paste(Image.fromarray(np.repeat(legend[:, None, :], legend_w, axis=1)), (legend_x, plot_y))
     draw.rectangle((legend_x, plot_y, legend_right, bottom), outline="black")
-    if args.exposed:
+    if low_band and (low, high) == LOW_RANGES[args.band]:
+        color_ticks = LOW_TICKS[args.band]
+    elif args.exposed:
         color_ticks = [value for value, _ in palette]
     elif (low, high) == NATIVE_RANGE:
         color_ticks = np.arange(low, high, 25)
@@ -654,6 +782,18 @@ def exposed_core(scene, center):
                 and np.mean(pct[core] < 240) < .10 and np.median(pct[core]) >= 255)
 
 
+def same_orbit_pct(paths, sensor):
+    """Only the high-frequency scene (including its own low_horns) can drive a fix."""
+    try:
+        if any(p.suffix.lower() == ".npz" for p in paths):
+            # The NPZ schema has one H/V pair. It belongs to the selected display band.
+            raise ValueError("单频 NPZ 未提供独立的高频通道")
+        return concat_scenes([read_scene(p, "PCT", sensor, band=89) for p in paths])
+    except (KeyError, ValueError) as error:
+        print(f"无法读取同轨 89/91 GHz 双极化亮温，已跳过自动定心（{error}）。", file=sys.stderr)
+        return None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", nargs="?", type=Path,
@@ -666,7 +806,9 @@ def main():
                         help="override the automatic map center")
     parser.add_argument("--width-km", type=float)
     parser.add_argument("--step-km", type=float, default=1.0)
-    parser.add_argument("--channel", choices=["H", "V", "PCT"])
+    parser.add_argument("--band", type=int, choices=(89, 91, 37, 10), default=89,
+                        help="默认 89/91 GHz（按仪器识别），10/37 GHz 仅支持 H 单幅")
+    parser.add_argument("--channel", choices=["H", "V", "PCT", "10H", "37H", "36H"])
     parser.add_argument("--list-storms", action="store_true")
     parser.add_argument("--nrt", action="store_true")
     parser.add_argument("--auto-center", action=argparse.BooleanOptionalAction, default=False,
@@ -700,7 +842,22 @@ def main():
         parser.error("--nrt 需要 --center LAT LON")
     if not args.out:
         parser.error("出图需要 --out")
-    adaptive = args.nrt and args.channel is None and args.width_km is None and args.range is None
+    aliases = {"10H": 10, "37H": 37, "36H": 37}
+    if args.channel in aliases:
+        args.band, args.channel = aliases[args.channel], "H"
+    low_band = args.band in LOW_BANDS
+    if low_band:
+        if args.channel not in (None, "H"):
+            parser.error("10 / 37 GHz 仅支持 H 极化，请使用 --channel H。")
+        if args.layout == "comparison":
+            parser.error("10 / 37 GHz 仅支持 native 单幅版式。")
+        args.channel, args.layout, args.no_labels = "H", "native", True
+        if args.width_km is None:
+            args.width_km = 600 if args.band == 10 else 500
+        if args.range is None:
+            args.range = LOW_RANGES[args.band]
+    adaptive = (not low_band and args.nrt and args.channel is None
+                and args.width_km is None and args.range is None)
     args.exposed = False
     args.channel = args.channel or ("PCT" if args.nrt else "H")
     args.layout = args.layout or ("comparison" if args.demo else "native")
@@ -719,39 +876,44 @@ def main():
     if args.center is not None and not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180):
         parser.error("--center latitude must be within ±90 and longitude within ±180 degrees.")
     try:
-        scene = fix = None
+        scene = fix = diagnostic = None
         if args.demo:
-            instrument = INSTRUMENTS["amsr2"]
+            instrument = instrument_for("amsr2", "auto", band=args.band)
             swaths, center, center_source = simulate(), (0, 0), "simulation"
         else:
-            read_channel = "PCT" if args.auto_center else args.channel
+            read_channel = "PCT" if args.auto_center and not low_band else args.channel
             if args.nrt:
                 result = fetch_overpass(args.center, utc=args.utc, sensor=args.sensor,
                                         window_hours=args.lookback_hours, width_km=args.width_km,
-                                        channel=read_channel, cache=args.cache)
+                                        channel=read_channel, cache=args.cache, band=args.band)
                 scene = result.scene
                 if not args.label:
                     args.label = "  /  ".join(filter(None, [args.storm_name, result.overpass_utc]))
                 args.out.parent.mkdir(parents=True, exist_ok=True)
             else:
-                scene = read_scene(args.input, read_channel, args.sensor)
+                scene = read_scene(args.input, read_channel, args.sensor, band=args.band)
             instrument = scene.instrument
             if args.auto_center or adaptive:
                 from mw_center import find_mw_center
                 guess = args.center or scene.center
-                # A locked center still needs an eyewall check, without low-band refinement.
-                diagnostic = find_mw_center(scene if args.auto_center else replace(scene, low_horns=None),
-                                             guess, overpass_utc=result.overpass_utc if args.nrt else None,
-                                             files=[p.name for p in result.paths] if args.nrt else [args.input.name])
-                if args.auto_center:
-                    fix = diagnostic
+                paths = result.paths if args.nrt else [args.input]
+                center_scene = same_orbit_pct(paths, instrument.key) if low_band else scene
+                if center_scene is not None:
+                    # A locked center still needs an eyewall check, without low-band refinement.
+                    diagnostic = find_mw_center(
+                        center_scene if args.auto_center else replace(center_scene, low_horns=None),
+                        guess, overpass_utc=result.overpass_utc if args.nrt else None,
+                        files=[p.name for p in paths])
+                    if args.auto_center:
+                        fix = diagnostic
+                del center_scene
             refined = fix is not None and fix.confidence != "low"
             plot_center = fix.center if refined else args.center
-            if adaptive and not diagnostic.ring_detected and exposed_core(scene, plot_center):
+            if adaptive and diagnostic is not None and not diagnostic.ring_detected and exposed_core(scene, plot_center):
                 args.exposed = True
                 args.channel, args.range, args.width_km = "H", EXPOSED_RANGE, 300
             swaths, center, center_source = project_scene(
-                scene.horns, scene.center, plot_center, args.channel, args.pct_theta)
+                scene.horns, scene.center, plot_center, args.channel, args.pct_theta, keep_scan_gaps=low_band)
             if refined:
                 center_source = "mw_fix"
         band = instrument.band(args.channel)
@@ -778,6 +940,12 @@ def main():
         }
         if fix is not None:
             stats["mw_fix"] = asdict(fix)
+        if low_band:
+            stats.update(width_km=args.width_km, range=args.range)
+            if args.tile_width == "nominal" or args.grid:
+                spacing = sample_spacing(swaths, instrument.sample_gap)
+                stats["sample_spacing_km"] = spacing
+                instrument = replace(instrument, footprint=spacing)
         if args.nrt:
             stats.update(files=[p.name for p in result.paths], overpass_utc=result.overpass_utc,
                          distance_km=result.distance_km, width_km=args.width_km,

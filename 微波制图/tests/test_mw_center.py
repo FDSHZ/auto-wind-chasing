@@ -79,6 +79,36 @@ def full_orbit(storm=True):
 
 
 class Center(unittest.TestCase):
+    def test_local_37h_follows_high_frequency_fix(self):
+        scene, low = sheared()
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = folder/"dual.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["FileHeader"] = "InstrumentName=AMSR2;"
+            f.attrs["chart_center_latlon"] = scene.center
+            for group, horn, step in (("S5", scene.horns["A"], 1), ("S4", low, 5)):
+                g = f.create_group(group)
+                g["Latitude"] = horn["lat"][::step, ::step]
+                g["Longitude"] = horn["lon"][::step, ::step]
+                g["Tc"] = np.stack([horn[k][::step, ::step] for k in "VH"], axis=-1)
+        expected = find_mw_center(read_scene(path, "PCT"), scene.center)
+        args = ["hd", str(path), "--band", "37", "--auto-center", "--out", str(folder/"low.png")]
+        with patch.object(sys, "argv", args), redirect_stdout(StringIO()) as body:
+            hd.main()
+        stats = json.loads(body.getvalue())
+        self.assertEqual(stats["center_latlon"], list(expected.center))
+        self.assertEqual(stats["center_source"], "mw_fix")
+        self.assertTrue(stats["mw_fix"]["low_band_used"])
+        self.assertEqual(stats["band"], "37H")
+        self.assertEqual(stats["native_samples"], low["H"][::5, ::5].size)
+        with h5py.File(path, "r+") as f:
+            del f["S5"]
+        with (patch.object(sys, "argv", args), redirect_stdout(StringIO()) as body,
+              redirect_stderr(StringIO()) as err):
+            hd.main()
+        self.assertIn("已跳过自动定心", err.getvalue())
+        self.assertEqual(json.loads(body.getvalue())["center_latlon"], list(scene.center))
+
     def test_shear_single_and_same_file_dual(self):
         scene, low = sheared()
         with tempfile.TemporaryDirectory() as folder:

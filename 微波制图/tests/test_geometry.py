@@ -7,12 +7,47 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from microwave_hd import (NATIVE_RANGE, Swath, add_native_labels, degree_label,
+from microwave_hd import (LOW_PALETTES, LOW_RANGES, NATIVE_RANGE, Swath, add_native_labels, degree_label,
+                          draw_scan_cells,
                           draw_geo_grid, draw_native_blocks, native_colors, native_extent,
                           native_samples, tangent, tick_degrees)
 
 
 class GeometryTests(unittest.TestCase):
+    def test_low_curved_cells_gap_and_quality_hole(self):
+        u, v = np.meshgrid(np.arange(-40., 41., 8.), [-40., -30., -20., -10., 0., 10., 50., 60.])
+        x, y = u+.2*v, v+.003*u**2
+        tb = np.full_like(x, 180.)
+        tb[2, 5] = np.nan
+        values, owner = draw_scan_cells([Swath(x, y, tb, "")], (140, 140), (700, 700))
+        self.assertEqual(len(values), tb.size-1)
+        axis = (np.arange(700)+.5)*.2-70
+        px, py = np.meshgrid(axis, -axis)
+        interior = (abs(px) < 28) & (py >= -11) & (py <= 9)
+        self.assertTrue(np.all(owner[interior] >= 0))
+        self.assertTrue(np.all(owner[(py > 22) & (py < 43)] < 0))
+        self.assertTrue(np.all(owner[(abs(px+4) < 2) & (abs(py+20) < 2)] < 0))
+        self.assertTrue(np.all(owner[abs(px) > 60] < 0))
+
+    def test_low_cell_overlaps_use_nearest_center(self):
+        x, y = np.meshgrid([-5., 5.], [-5., 5.])
+        swath = Swath(x, y, x+200, "")
+        values, owner = draw_scan_cells([swath], (20, 20), (1000, 1000))
+        np.testing.assert_array_equal(values[owner[250, 498:502]], [195, 195, 205, 205])
+
+    def test_low_palette_breaks(self):
+        for band, temperatures, colors in (
+            (10, [100, 115, 159.99, 160, 184.99, 185, 202.99, 203, 234.99, 235, 265, 290, 315],
+             [(0, 0, 168), (0, 0, 168), (0, 210, 253), (1, 202, 0), (127, 224, 0), (255, 253, 0),
+              (255, 240, 0), (254, 2, 1), (166, 92, 22), (171, 105, 211), (252, 252, 252),
+              (135, 152, 182), (5, 21, 55)]),
+            (37, [125, 150, 180, 195, 210, 220, 230, 240, 260, 279.99, 280, 300],
+             [(253, 254, 232), (205, 139, 190), (147, 1, 144), (7, 124, 255), (56, 182, 254),
+              (117, 249, 249), (116, 255, 136), (255, 253, 118), (253, 125, 2), (128, 4, 4),
+              (195, 195, 195), (0, 0, 0)]),
+        ):
+            np.testing.assert_array_equal(native_colors(temperatures, LOW_RANGES[band], LOW_PALETTES[band]), colors)
+
     def test_tangent_points_forward_with_either_neighbor_missing(self):
         x = np.array([[np.nan, 0.0, 3.0, np.nan]])
         y = np.array([[np.nan, 0.0, 4.0, np.nan]])

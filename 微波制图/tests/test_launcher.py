@@ -123,7 +123,7 @@ class Menu(unittest.TestCase):
     def test_storm_selection(self):
         row = dict(source="JTWC", id="12W", name="测试", utc="00Z", center=[-12, 153.2])
         self.run.return_value.stdout = json.dumps(dict(status="ok", storms=[row]))
-        cmd = self.invoke(["1", "1"], "--microwave", "--sensor", "GMI")
+        cmd = self.invoke(["1", "1", ""], "--microwave", "--sensor", "GMI")
         self.assertEqual(self.run.call_args_list[0].args[0][-1], "--list-storms")
         self.assertEqual(cmd[2:11], ["--nrt", "--sensor", "GMI", "--center", "-12", "153.2",
                                      "--storm-name", "12W 测试", "--auto-center"])
@@ -138,10 +138,10 @@ class Menu(unittest.TestCase):
         self.preview.assert_not_called()
 
     def test_manual(self):
-        cmd = self.invoke(["3", "-12 150"], "--microwave", "--no-auto-center")
+        cmd = self.invoke(["3", "-12 150", ""], "--microwave", "--no-auto-center")
         self.assertIn("latest", cmd)
         self.assertNotIn("--auto-center", cmd)
-        cmd = self.invoke(["3", "15 135 2026-01-26T02:44Z"], "--microwave", "--no-auto-center", "--auto-center")
+        cmd = self.invoke(["3", "15 135 2026-01-26T02:44Z", "91"], "--microwave", "--no-auto-center", "--auto-center")
         self.assertIn("2026-01-26T02:44Z", cmd)
         self.assertIn("--auto-center", cmd)
 
@@ -149,16 +149,32 @@ class Menu(unittest.TestCase):
         path = self.folder / "一个 文件.h5"
         path.touch()
         for suffix in ("固定", "lock"):
-            cmd = self.invoke([f'"{path}"', "", "2", "", "", f"-12 130 {suffix}", "观测"],
+            cmd = self.invoke([f'"{path}"', "", "", "2", "", "", f"-12 130 {suffix}", "观测"],
                               "--microwave")
             self.assertEqual(cmd[2:13], [str(path.resolve()), "--sensor", "auto", "--width-km", "220",
                                          "--channel", "H", "--label", "观测", "--center", "-12"])
             self.assertIn("comparison", cmd)
             self.assertNotIn("--auto-center", cmd)
-        cmd = self.invoke([str(path), "", "v", "140", ""], "--microwave", "--sensor", "F18",
+        cmd = self.invoke([str(path), "", "", "v", "140", ""], "--microwave", "--sensor", "F18",
                           "--center", "12", "-130")
         for value in ("native", "F18", "V", "140", "-130", "--auto-center"):
             self.assertIn(value, cmd)
+
+    def test_low_band_menus(self):
+        path = self.folder / "观测.h5"
+        path.touch()
+        row = dict(source="JMA", id="12", name="A", utc="00Z", center=[10, 130])
+        self.run.return_value.stdout = json.dumps(dict(status="ok", storms=[row]))
+        for choice in ("10", "10.65", "10.7", "36", "36.5", "36.64", "37"):
+            band, width = ("10", "600") if choice.startswith("10") else ("37", "500")
+            for answers in ([str(path), "", choice, "", "", ""], ["1", "1", choice], ["3", "10 130", choice]):
+                with self.subTest(answers=answers):
+                    cmd = self.invoke(answers, "--microwave", "--comparison")
+                    self.assertIn("--auto-center", cmd)
+                    for flag, value in (("--band", band), ("--layout", "native"), ("--channel", "H")):
+                        self.assertEqual(cmd[cmd.index(flag)+1], value)
+                    if "--nrt" not in cmd:
+                        self.assertEqual(cmd[cmd.index("--width-km")+1], width)
 
     def test_failures_skip_preview(self):
         self.invoke(["3", "12"], "--microwave", status=1)

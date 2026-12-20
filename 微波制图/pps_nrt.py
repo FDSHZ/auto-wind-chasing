@@ -15,7 +15,8 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
-from microwave_inputs import SEGMENTED, Scene, concat_scenes, needed_channels, read_scene, sensor_key
+from microwave_inputs import (LOW_BANDS, NO_SSMIS_10, SEGMENTED, SSMIS_KEYS, Scene,
+                              concat_scenes, needed_channels, read_scene, sensor_key)
 
 UTC = timezone.utc
 ROOT = Path(__file__).resolve().parent
@@ -122,10 +123,12 @@ def time_window(utc, hours):
     return ref, ref - span, ref if latest else ref + span
 
 
-def find_granules(sensor, lower, upper):
+def find_granules(sensor, lower, upper, *, band=89):
     folders = list(HALF_WIDTH) if sensor == "auto" else [sensor_folder(sensor)]
     files = {}
     for folder in folders:
+        if band == 10 and folder == "SSMIS":
+            continue
         for line in listing(folder + "/"):
             name = line.strip().rstrip("/").split("/")[-1]
             item = parse_granule(name)
@@ -338,15 +341,21 @@ def measured(scene, center, channel, lower, upper):
 
 
 def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
-                   width_km=160.0, channel="PCT", cache=CACHE):
+                   width_km=160.0, channel="PCT", cache=CACHE, band=89):
     """Use 12 hours back for latest, or ±3 hours around an ISO UTC unless overridden."""
     sensor = sensor_key(sensor)
+    if band == 10 and sensor in SSMIS_KEYS:
+        raise ValueError(NO_SSMIS_10)
+    radius = max(75.0, width_km * 0.45)
+    if band in LOW_BANDS:
+        channel = "H"
+        radius = min(100.0, radius)
     if sensor not in ("auto", "ssmis", *SATELLITES):
         raise ValueError("PPS NRT 仅支持 GMI、AMSR2、AMSR3、MWI、SSMIS 或 F16/F17/F18。")
     if not (-90 <= center[0] <= 90 and -180 <= center[1] <= 180):
         raise ValueError("请检查中心经纬度。")
     ref, lower, upper = time_window(utc, window_hours)
-    files = find_granules(sensor, lower, upper)
+    files = find_granules(sensor, lower, upper, band=band)
     if not files:
         raise ValueError("所选时段没有 PPS 1C 文件。")
     cache = Path(cache)
@@ -357,9 +366,9 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
     for group in attempts:
         try:
             paths = [download(f, cache) for f in group]
-            scene = concat_scenes([read_scene(path, channel, group[0].platform) for path in paths])
+            scene = concat_scenes([read_scene(path, channel, group[0].platform, band=band) for path in paths])
             hit = measured(scene, center, channel, lower, upper)
-            if not hit or hit[0] > max(75, width_km*0.45):
+            if not hit or hit[0] > radius:
                 continue
             if group[0].platform in SEGMENTED and len(group) == 1:
                 item = group[0]
@@ -369,8 +378,10 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
                 if extra:
                     ordered = sorted([item, *extra], key=lambda f: f.start)
                     paths = [download(f, cache) for f in ordered]
-                    scene = concat_scenes([read_scene(path, channel, item.platform) for path in paths])
+                    scene = concat_scenes([read_scene(path, channel, item.platform, band=band) for path in paths])
                     hit = measured(scene, center, channel, lower, upper)
+                    if not hit or hit[0] > radius:
+                        continue
             km, when = hit
             return Overpass(scene, paths, when.isoformat(timespec="milliseconds").replace("+00:00", "Z"), km)
         except HTTPError as error:

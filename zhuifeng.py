@@ -60,6 +60,20 @@ def manual_args():
     return ["--center", *fields[:2], "--utc", fields[2] if len(fields) == 3 else "latest"]
 
 
+def microwave_band(options):
+    choice = input("波段 89/91、37 或 10 GHz（回车默认 89/91）：").strip()
+    if choice in ("", "89", "91", "89/91"):
+        return 89
+    if choice in ("36", "36.5", "36.64", "37", "37.0"):
+        band = 37
+    elif choice in ("10", "10.65", "10.7"):
+        band = 10
+    else:
+        raise ValueError("请选择 89/91、37 或 10 GHz。")
+    options.comparison = False
+    return band
+
+
 def local_args(entry, options):
     path = Path(os.path.expanduser(entry))
     if not path.is_file():
@@ -70,10 +84,14 @@ def local_args(entry, options):
     sensor = options.sensor
     if sensor == "auto":
         sensor = input("仪器（回车自动，也可填 AMSR2、AMSR3、GMI、F16、F17、F18 或 MWI）：").strip() or "auto"
-    if not options.comparison:
-        options.comparison = input("版式（回车用单幅色块图，输入 2 用四联诊断图）：").strip() == "2"
-    channel, width = ("H", "220") if options.comparison else ("PCT", "100")
-    channel = input(f"通道 H、V 或 PCT（回车默认 {channel}）：").strip().upper() or channel
+    band = microwave_band(options)
+    if band == 89:
+        if not options.comparison:
+            options.comparison = input("版式（回车用单幅色块图，输入 2 用四联诊断图）：").strip() == "2"
+        channel, width = ("H", "220") if options.comparison else ("PCT", "100")
+        channel = input(f"通道 H、V 或 PCT（回车默认 {channel}）：").strip().upper() or channel
+    else:
+        channel, width = "H", "600" if band == 10 else "500"
     width = input(f"画面宽度，单位 km（回车默认 {width}）：").strip() or width
     center = options.center
     if not center:
@@ -91,6 +109,8 @@ def local_args(entry, options):
     label = input("图上的风暴名称或过境时刻（可直接回车）：").strip()
     args = [str(path.resolve()), "--sensor", sensor, "--width-km", width,
             "--channel", channel, "--label", label]
+    if band != 89:
+        args.extend(["--band", str(band)])
     if center:
         args.extend(["--center", *center])
     return args
@@ -99,7 +119,7 @@ def local_args(entry, options):
 def run_microwave(options):
     command = [sys.executable, str(MICROWAVE / "microwave_hd.py")]
     entry = "" if options.demo else input(
-        "\n89 / 91 GHz 微波制图\n"
+        "\n89 / 91 GHz、37 GHz 与 10 GHz 微波制图\n"
         "1 选择全球活跃气旋，3 手填经纬度，自动下载最近微波过境。\n"
         "回车运行单幅色块示例，输入 2 运行四联诊断示例。\n"
         "也可以拖入 .nc、.h5、.h5.gz、.npz 或 NOAA CLASS .NS 文件，再按回车。\n文件或选项："
@@ -107,6 +127,9 @@ def run_microwave(options):
     if entry in ("1", "3"):
         args = ["--nrt", "--sensor", options.sensor]
         args.extend(storm_args(command) if entry == "1" else manual_args())
+        band = microwave_band(options)
+        if band != 89:
+            args.extend(["--band", str(band), "--channel", "H"])
     elif entry in ("", "2"):
         options.comparison = options.comparison or entry == "2"
         args = [str(SAMPLE), "--center", "-6.16", "-21.80", "--label",

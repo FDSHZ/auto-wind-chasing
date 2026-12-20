@@ -50,6 +50,55 @@ class NRT(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.cache = Path(tmp.name)
 
+    def test_low_band_directory_and_distance(self):
+        for sensor in ("ssmis", "f16", "f17", "f18"):
+            with self.assertRaisesRegex(ValueError, "SSMIS 无 10 GHz 通道"):
+                p.fetch_overpass((0, 0), sensor=sensor, band=10, cache=self.cache)
+        for band, width in ((10, 600), (37, 500)):
+            with (patch.object(p, "listing", return_value=[SECOND]) as listing,
+                  patch.object(p, "load_tles", return_value={}), patch.object(p, "pps_open", side_effect=AssertionError)):
+                args = dict(utc=REF.isoformat(), cache=self.cache, width_km=width, band=band)
+                fixture(self.cache/SECOND, 1.0, 12, 0)
+                with self.assertRaisesRegex(ValueError, "覆盖中心"):
+                    p.fetch_overpass((0, 0), **args)
+                self.assertEqual(call("SSMIS/") in listing.call_args_list, band == 37)
+                fixture(self.cache/SECOND, .85, 12, 0)
+                result = p.fetch_overpass((0, 0), **args)
+                self.assertLess(result.distance_km, 100)
+                self.assertEqual(result.scene.instrument.band("H"), "10.65H" if band == 10 else "37H")
+                self.assertNotIn("V", result.scene.horns[""])
+
+    def test_low_band_auto_center_reopens_both_segments(self):
+        from mw_center import MwFix
+
+        for name, lat in ((FIRST, -.12), (SECOND, -.04)):
+            fixture(self.cache/name, lat, 12, 0)
+            with h5py.File(self.cache/name, "r+") as f:
+                f["S1/Tc"][...] = np.arange(9)+180.
+        fix = MwFix((.01, .02), None, "gmi", 2., True, .4, "high", (FIRST, SECOND))
+        argv = ["hd", "--nrt", "--utc", REF.isoformat(), "--center", "0", "0", "--auto-center",
+                "--cache", str(self.cache), "--band", "10", "--out", str(self.cache/"chart.png")]
+        with (patch.object(sys, "argv", argv), patch.object(p, "listing", return_value=[FIRST, SECOND]),
+              patch.object(p, "load_tles", return_value={}), patch.object(p, "pps_open", side_effect=AssertionError),
+              patch("mw_center.find_mw_center", return_value=fix) as find,
+              patch.object(microwave_hd, "exposed_core", side_effect=AssertionError),
+              patch.object(microwave_hd, "render_native", return_value={}) as render,
+              redirect_stdout(io.StringIO()) as output):
+            microwave_hd.main()
+        high, guess = find.call_args.args
+        self.assertEqual(guess, [0., 0.])
+        self.assertEqual(find.call_args.kwargs["files"], [FIRST, SECOND])
+        self.assertEqual(high.instrument.frequency, 89.)
+        self.assertEqual(high.horns[""]["V"].shape, (4, 5))
+        np.testing.assert_array_equal(high.horns[""]["H"], 188.)
+        np.testing.assert_array_equal(high.low_horns[""]["H"], 186.)
+        swaths, width, center = render.call_args.args[:3]
+        self.assertEqual((width, center), (600, fix.center))
+        np.testing.assert_array_equal(swaths[0].tb, 181.)
+        stats = json.loads(output.getvalue())
+        self.assertEqual(stats["center_source"], "mw_fix")
+        self.assertFalse(stats["exposed_display"])
+
     def test_auth(self):
         with patch.object(p, "ROOT", self.cache/"project"), patch.dict(p.os.environ, {}, clear=True), \
                 patch.object(p.netrc, "netrc") as net, patch.object(p, "urlopen") as send:

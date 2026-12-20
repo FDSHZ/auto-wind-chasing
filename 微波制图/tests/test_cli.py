@@ -1,9 +1,12 @@
 import json
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
@@ -12,6 +15,7 @@ from PIL import Image, ImageChops, ImageDraw
 PROJECT = Path(__file__).resolve().parents[1]
 SAMPLES = PROJECT / "示例数据"
 sys.path.insert(0, str(PROJECT))
+import microwave_hd as hd
 from microwave_hd import chart_font
 
 
@@ -22,6 +26,72 @@ def text_mask(text, size):
 
 
 class CliSmokeTests(unittest.TestCase):
+    def test_low_band_titles_ticks_and_single_band_fallback(self):
+        tmp = Path(self.enterContext(TemporaryDirectory()))
+        path, output = tmp/"low.npz", tmp/"chart.png"
+        lon, lat = np.meshgrid([-.1, 0., .1, 3.], [-.1, 0., .1])
+        np.savez(path, sensor="GMI", lat_A=lat, lon_A=lon, chart_center_latlon=[0, 0],
+                 H_A=np.tile([160., 175., 208.34, 310.], (3, 1)))
+        for alias, width, scale, ticks, title in (
+            ("10H", 600, (100, 315), range(100, 301, 25), "GPM GMI 10.65H  Tmax=208.3K"),
+            ("36H", 500, (125, 300), [125, 150, 180, 200, 220, 240, 260, 280, 300], "GPM GMI 37H"),
+            ("37H", 220, (125, 300), [125, 150, 180, 200, 220, 240, 260, 280, 300], "GPM GMI 37H"),
+        ):
+            argv = ["hd", str(path), "--auto-center", "--channel", alias, "--out", str(output)]
+            if alias == "37H":
+                argv += ["--width-km", "220"]
+            with (self.subTest(alias=alias), patch.object(sys, "argv", argv),
+                  redirect_stdout(StringIO()) as body, redirect_stderr(StringIO()) as err):
+                hd.main()
+                stats = json.loads(body.getvalue())
+                self.assertIn("已跳过自动定心", err.getvalue())
+                self.assertEqual(stats["center_source"], "file_metadata")
+                self.assertEqual((stats["layout"], stats["channel"], stats["value_labels"]), ("native", "H", 0))
+                self.assertEqual((stats["width_km"], tuple(stats["range"])), (width, scale))
+                with Image.open(output) as image:
+                    ink = ImageChops.invert(image.convert("L"))
+                    header = ink.crop((88, 0, 1078, 52))
+                    np.testing.assert_array_equal(header.crop(header.getbbox()), text_mask(title, 28))
+                    low, high = scale
+                    np.testing.assert_array_equal(np.flatnonzero(np.asarray(ink)[:, 1125]),
+                                                  [52+round(859*(high-k)/(high-low)) for k in reversed(ticks)])
+
+    def test_low_band_rejects_other_polarizations_and_layout(self):
+        for flags, message in ((["--channel", "V"], "H 极化"), (["--channel", "PCT"], "H 极化"),
+                               (["--layout", "comparison"], "单幅")):
+            argv = ["hd", "missing.h5", "--band", "37", "--out", "unused", *flags]
+            with patch.object(sys, "argv", argv), redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as exc:
+                hd.main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn(message, err.getvalue())
+
+    def test_low_band_manual_or_midpoint_without_navigation_neighbors(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        path = folder/"isolated.npz"
+        np.savez(path, lat_A=[[0., 0., 0.]], lon_A=[[-1., 0., 1.]], H_A=[[155., 190., 210.]])
+        for flags, source in (([], "scan_midpoint"), (["--center", "0", "1"], "manual")):
+            argv = ["hd", str(path), "--band", "10", "--auto-center", "--out", str(folder/"chart.png"), *flags]
+            with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body, redirect_stderr(StringIO()):
+                hd.main()
+            stats = json.loads(body.getvalue())
+            self.assertEqual(stats["center_source"], source)
+            self.assertEqual(stats["native_samples"], 3)
+
+    def test_low_optional_grid_does_not_reuse_89_footprint(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        path, grid = folder/"low.npz", folder/"grid.npz"
+        lon, lat = np.meshgrid([-.08, 0., .08], [-.1, 0., .1])
+        np.savez(path, lat_A=lat, lon_A=lon, H_A=lat+180, chart_center_latlon=[0., 0.])
+        argv = ["hd", str(path), "--band", "37", "--tile-width", "nominal", "--width-km", "60",
+                "--out", str(folder/"chart.png"), "--grid", str(grid)]
+        with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body:
+            hd.main()
+        stats = json.loads(body.getvalue())
+        self.assertIsNone(stats["nominal_footprint_km"])
+        np.testing.assert_allclose(stats["sample_spacing_km"], [8.90, 11.12], atol=.01)
+        with np.load(grid) as data:
+            self.assertTrue(np.isfinite(data["tb"][30, 30]))
+
     def render(self, *args, expected_title=None):
         with TemporaryDirectory() as tmp:
             output = Path(tmp) / "chart.png"

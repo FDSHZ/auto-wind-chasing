@@ -20,6 +20,109 @@ class ReadSceneTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
 
+    def test_low_pps_indexes_and_navigation(self):
+        for sensor, band, group, index, freq in (
+                ("GMI", 10, "S1", 1, 10.65), ("GMI", 37, "S1", 6, 36.64),
+                ("AMSR2", 10, "S1", 1, 10.65), ("AMSR2", 37, "S4", 1, 36.5),
+                ("AMSR3", 37, "S5", 1, 36.5), ("SSMIS", 37, "S2", 1, 37.0)):
+            with self.subTest(sensor=sensor, band=band):
+                path = self.root / "low.h5"
+                with h5py.File(path, "w") as f:
+                    f.attrs["FileHeader"] = f"InstrumentName={sensor};SatelliteName=F16;"
+                    g = f.create_group(group)
+                    g["Latitude"], g["Longitude"] = LAT, LON
+                    g["Tc"] = np.broadcast_to(np.arange(9)+200., (*LAT.shape, 9))
+                    g["Quality"] = [[0, 1, 0], [0, 0, 0]]
+                scene = read_scene(path, "H", band=band)
+                self.assertEqual(scene.instrument.frequency, freq)
+                np.testing.assert_array_equal(scene.horns[""]["H"], 200+index)
+                self.assertFalse(scene.horns[""]["valid"][0, 1])
+                if sensor == "SSMIS":
+                    with self.assertRaisesRegex(ValueError, "SSMIS 无 10 GHz 通道，请改选 37 或 91 GHz"):
+                        read_scene(path, "H", band=10)
+
+    def test_low_pps_declared_channels_override_indexes(self):
+        path = self.root / "low.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["FileHeader"] = "InstrumentName=AMSR3;"
+            g = f.create_group("S5")
+            g["Latitude"], g["Longitude"] = LAT, LON
+            g["Tc"] = np.broadcast_to([225., 235., 245.], (*LAT.shape, 3))
+            g["Tc"].attrs["LongName"] = "1) 10.7 GHz H-Pol 2) 36.5 GHz V-Pol 3) 36.5 GHz H-Pol"
+        for band, label, value in ((10, "10.7H", 225), (37, "37H", 245)):
+            scene = read_scene(path, "H", band=band)
+            self.assertEqual(scene.instrument.band("H"), label)
+            np.testing.assert_array_equal(scene.horns[""]["H"], value)
+
+    def test_low_jaxa_amsr2_registration_and_explicit_position(self):
+        path = self.root / "low.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["CoRegistrationParameterA1"] = "10G-1.0,36G-0.0"
+            f.attrs["CoRegistrationParameterA2"] = "10G-0.0,36G-0.0"
+            f["Latitude of Observation Point for 89A"] = np.repeat(LAT, 2, axis=1)
+            f["Longitude of Observation Point for 89A"] = np.repeat(LON, 2, axis=1)
+            f["Longitude of Observation Point for 89A"][:, 1::2] = LON+.05
+            f["Brightness Temperature (10.7GHz,H)"] = np.full(LAT.shape, 17500, dtype="u2")
+            f["Brightness Temperature (36.5GHz,H)"] = LAT+211
+            f["Pixel Data Quality 6 to 36"] = [[0, 1, 0], [0, 0, 0]]
+        for band, lon, tb in ((10, LON+.05, 175.), (37, LON, LAT+211)):
+            scene = read_scene(path, "H", band=band)
+            fields = scene.horns[""]
+            np.testing.assert_allclose(fields["lon"], lon)
+            np.testing.assert_allclose(fields["H"], tb)
+            self.assertFalse(fields["valid"][0, 1])
+        with h5py.File(path, "w") as f:
+            f["Latitude of Observation Point for 10.65"] = LAT
+            f["Longitude of Observation Point for 10.65"] = LON
+            f["Brightness Temperature (10.65GHz,H)"] = LAT+160
+        scene = read_scene(path, "H", band=10)
+        self.assertEqual(scene.instrument.band("H"), "10.65H")
+        np.testing.assert_array_equal(scene.horns[""]["lat"], LAT)
+
+    def test_low_jaxa_amsr3_quality(self):
+        path = self.root / "low.h5"
+        with h5py.File(path, "w") as f:
+            for code in (10, 36):
+                f[f"Latitude_P{code}"], f[f"Longitude_P{code}"] = LAT+code, LON
+                f[f"Tb_Ch{code}H"] = LAT+160+code
+                f[f"Tb_Ch{code}H_Quality"] = [[0, 1, 0], [0, 0, 0]]
+        for band, code in ((10, 10), (37, 36)):
+            fields = read_scene(path, "H", band=band).horns[""]
+            np.testing.assert_array_equal(fields["lat"], LAT+code)
+            np.testing.assert_array_equal(fields["H"], LAT+160+code)
+            self.assertFalse(fields["valid"][0, 1])
+
+    def test_low_tc_primed_and_mwi(self):
+        path = self.root / "low.nc"
+        with h5py.File(path, "w") as f:
+            f["overpass_metadata/instrument_name"] = b"GMI"
+            for i, freq in enumerate((10.65, 36.64)):
+                g = f.create_group(f"passive_microwave/S{i}")
+                g["latitude"], g["longitude"], g[f"TB_{freq}H"] = LAT+i, LON, LAT+180+i
+        for i, band in enumerate((10, 37)):
+            fields = read_scene(path, "H", band=band).horns[""]
+            np.testing.assert_array_equal(fields["lat"], LAT+i)
+            np.testing.assert_array_equal(fields["H"], LAT+180+i)
+        with h5py.File(path, "w") as f:
+            f["BandFrequency"], f["ChanFrequency"] = [10.65, 36.5], [36.64, 10.7, 10.7]
+            f["ChanPolarization"] = [b"H", b"V", b"H"]
+            f["Latitude"], f["Longitude"] = [LAT, LAT+1], [LON, LON+1]
+            f["BrightnessTemperature"] = [LAT+201, LAT+220, LAT+200]
+            f["QualityFlag"] = np.array([[[0, 1, 0], [0, 0, 0]]]*2, dtype="u1")
+        for i, band in enumerate((10, 37)):
+            scene = read_scene(path, "H", band=band)
+            fields = scene.horns[""]
+            self.assertEqual(scene.instrument.band("H"), ("10.7H", "37H")[i])
+            np.testing.assert_array_equal(fields["H"], LAT+200+i)
+            np.testing.assert_array_equal(fields["lat"], LAT+i)
+            self.assertFalse(fields["valid"][0, 1])
+
+    def test_class_rejects_low_before_decoding(self):
+        for band in (10, 37):
+            for name in ("test.NS", "test.NS.gz"):
+                with self.assertRaisesRegex(ValueError, "PPS 1C 或 TC PRIMED"):
+                    read_scene(self.root/name, "H", band=band)
+
     def test_npz(self):
         path = self.root / "scene.npz"
         time = "2026-01-26T02:44:00Z"
