@@ -1,0 +1,351 @@
+"""Offline archive integration, including real HDF5 decoding and UTC selection."""
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
+from io import BytesIO, StringIO
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import call, patch
+from urllib.parse import parse_qs, urlsplit
+
+import h5py
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT.parent), str(ROOT.parent / "自动德法")]
+import hsd_inputs as hsd
+import microwave_hd as hd
+import mw_archive as archive
+import pps_nrt as pps
+import zhuifeng
+
+UTC = timezone.utc
+REF = datetime(2024, 10, 29, 12, tzinfo=UTC)
+HOUR = timedelta(hours=1)
+TRACK = hsd.make_track("jma", "2420", "Test", [
+    hsd.track_point(t, 0, 130) for t in (REF-6*HOUR, REF+6*HOUR)])
+JMA = hsd.normalize_storm_number("2420")
+ATCF = hsd.normalize_storm_number("WP222024")
+GMI = "1C.GPM.GMI.XCAL2016-V.20241029-S110000-E123000.000003.V08A.nc"
+DIRECTORY = "/gpmdata/2024/10/29/1C/"
+
+
+def response(data):
+    result = BytesIO(data.encode() if isinstance(data, str) else data)
+    result.headers = {}
+    return result
+
+
+def crop(storm="WP222024", sensor="GMI_GPM", time="120000", stage="final"):
+    return f"TCPRIMED_v01r01-{stage}_{storm}_{sensor}_031100_20241029{time}.nc"
+
+
+def crop_data(lat=0):
+    buf = BytesIO()
+    with h5py.File(buf, "w") as file:
+        header = file.create_group("overpass_metadata")
+        header["instrument_name"], header["platform_name"] = b"GMI", b"GPM"
+        group = file.create_group("overpass_storm_metadata")
+        group["storm_latitude"], group["storm_longitude"] = lat, 130
+        scan = file.create_group("passive_microwave/S1")
+        scan["latitude"], scan["longitude"] = np.mgrid[-.1:.11:.05, 129.9:130.11:.05]
+        for name in ("89.0H", "89.0V", "36.64H"):
+            scan["TB_" + name] = np.full((5, 5), 235.)
+    return buf.getvalue()
+
+
+def orbit_data(lat):
+    buf = BytesIO()
+    with h5py.File(buf, "w") as file:
+        group = file.create_group("S1")
+        group["Latitude"], group["Longitude"] = np.mgrid[-.1:.11:.05, 129.9:130.11:.05]
+        group["Latitude"][...] += lat
+        group["Tc"] = np.full((5, 5, 9), 240.)
+        clock = group.create_group("ScanTime")
+        for key in ("Year", "Month", "DayOfMonth", "Hour", "Minute", "Second", "MilliSecond"):
+            value = REF.day if key == "DayOfMonth" else getattr(REF, key.lower(), 0)
+            clock[key] = np.full(5, value)
+    return buf.getvalue()
+
+
+class Archive(unittest.TestCase):
+    def setUp(self):
+        self.cache = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(archive, "urlopen", side_effect=AssertionError("offline")))
+        self.enterContext(patch.object(pps, "urlopen", side_effect=AssertionError("offline")))
+        self.original_email = pps.pps_email
+        self.enterContext(patch.object(pps, "pps_email", return_value="test@example.invalid"))
+        self.enterContext(patch.object(hsd, "online_track", return_value=TRACK))
+        self.err = self.enterContext(redirect_stderr(StringIO()))
+
+    def fetch(self, **options):
+        return archive.fetch_overpass((0, 130), cache=self.cache,
+                                      **dict({"utc": REF.isoformat()}, **options))
+
+    def cli(self, *args):
+        with (patch.object(sys, "argv", ["hd", "--cache", str(self.cache), *args]),
+              patch.object(hd, "render_native", return_value={}), redirect_stdout(StringIO()) as buf):
+            hd.main()
+        return json.loads(buf.getvalue())
+
+    def test_dateline_slerp_and_grace(self):
+        track = hsd.make_track("local", "x", "", [
+            hsd.track_point(REF-HOUR, 50, 170), hsd.track_point(REF+HOUR, 50, -170)])
+        lat, lon = archive.track_center(track, REF)
+        self.assertGreater(lat, 50.4)
+        self.assertAlmostEqual(abs(lon), 180)
+        for sign in (-1, 1):
+            self.assertEqual(archive.track_center(track, REF+sign*13*HOUR), (50, -170*sign))
+            with self.assertRaisesRegex(ValueError, "12 小时.*UTC.*11:00:00Z.*13:00:00Z"):
+                archive.track_center(track, REF+sign*14*HOUR)
+
+    def test_prefixes_and_local_file_named_as_atcf(self):
+        for token, folder in (("WP032018", "2018/WP/03"), ("201803W", "2018/WP/03"),
+                              ("AL062018", "2018/AL/06"), ("2420", "2024/WP")):
+            track, number = archive.load_track(token)
+            with patch.object(archive, "list_keys", return_value=[]) as keys:
+                self.assertEqual(archive.list_overpasses(track, number, cache=self.cache), [])
+                self.assertEqual(keys.call_args_list, [call(f"v01r01/{s}/{folder}/")
+                                                       for s in ("final", "preliminary")])
+        path = self.cache / "WP202024"
+        path.write_text("2024-10-29T12:00Z 15 130", encoding="utf-8")
+        track, number = archive.load_track(path)
+        self.assertIsNone(number)
+        self.assertEqual(list(archive.prefixes(track, number, "final")), ["v01r01/final/2024/WP/"])
+
+    def test_jma_and_local_must_match_actual_storm_position(self):
+        wrong, right = crop("WP202024"), crop(time="121000")
+        for name, lat in ((wrong, 2.70), (right, 2.69)):
+            path = self.cache / name
+            path.write_bytes(crop_data(lat))
+            self.assertEqual(archive.matches_storm(path, (0, 130)), name == right)
+        with patch.object(archive, "list_keys", return_value=[]):
+            for number in (None, JMA):
+                rows = archive.list_overpasses(TRACK, number, cache=self.cache)
+                self.assertEqual([r["name"] for r in rows], [right])
+                self.assertEqual(self.fetch(track=TRACK, number=number).paths, [self.cache/right])
+                with self.assertRaisesRegex(ValueError, "核验"):
+                    self.fetch(track=TRACK, number=number, overpass=wrong)
+
+    def test_bdeck_prefilter_rejects_wrong_storm_without_download(self):
+        wrong, right = crop("WP232024"), crop("WP222024", time="121000")
+        bdeck = {
+            "bwp222024.dat": "WP, 22, 2024102912, , BEST, 0, 5N, 1300E, 60, 980, TY\n",
+            "bwp232024.dat": "WP, 23, 2024102912, , BEST, 0, 150N, 1450E, 60, 980, TY\n",
+        }
+        seen = []
+
+        def fake_open(url, timeout=15):
+            seen.append(url)
+            for name, text in bdeck.items():
+                if url.endswith(name):
+                    return response(text)
+            raise AssertionError(f"unexpected download: {url}")
+
+        keys = [archive.parse_crop(name).key for name in (wrong, right)]
+        with (patch.object(archive, "urlopen", side_effect=fake_open),
+              patch.object(archive, "list_keys", side_effect=[keys, []])):
+            self.assertIs(archive.match_atcf_track("WP222024", TRACK), True)
+            self.assertIs(archive.match_atcf_track("WP232024", TRACK), False)
+            rows = archive.list_overpasses(TRACK, JMA, cache=self.cache)
+        self.assertEqual([r["name"] for r in rows], [right])
+        self.assertTrue(all(url.endswith(".dat") for url in seen))
+
+    def test_paginated_xml_instruments_and_band(self):
+        sample = "TCPRIMED_v01r01-final_WP032018_AMSR2_GCOMW1_031100_20180323034652.nc"
+        self.assertEqual(archive.parse_crop(sample).key, "v01r01/final/2018/WP/03/" + sample)
+        prefix = "v01r01/final/2024/WP/22/"
+        sensors = ("AMSR2_GCOMW1", "AMSR3_GOSATGW", "GMI_GPM", "MWI_WSFM1",
+                   "SSMIS_DMSP-F16", "SSMIS_DMSPF17", "SSMIS_F18", "SSMIS_F19",
+                   "env_ERA5", "MHS_NOAA18", "AMSU_A", "ATMS_NPP", "TMI_TRMM", "SSMI_F15")
+
+        def xml(names, next_page=""):
+            keys = "".join(f"<Contents><Key>{prefix}{crop(sensor=s)}</Key></Contents>" for s in names)
+            return response(f'<ListBucketResult xmlns="urn:s3">{keys}{next_page}</ListBucketResult>')
+
+        with patch.object(archive, "urlopen", side_effect=[
+                xml(sensors[:3], "<NextContinuationToken>tok+</NextContinuationToken>"),
+                xml(sensors[3:]), xml([])]) as get:
+            items = list(archive.crops(TRACK, ATCF, "auto", 89, REF, REF))
+            self.assertEqual({c.platform for c in items}, set(archive.PRODUCTS))
+            self.assertIn("continuation-token=tok%2B", get.call_args_list[1].args[0])
+        with patch.object(archive, "list_keys", return_value=[c.key for c in items]):
+            for sensor, band, count in (("auto", 10, 4), ("ssmis", 37, 3), ("f18", 89, 1)):
+                self.assertEqual(len(list(archive.crops(TRACK, ATCF, sensor, band, REF, REF))), count)
+
+    def test_nearest_noaa_cache_reuse_default_window_and_override(self):
+        names = [crop(time="063000"), crop(time="160000", stage="preliminary")]
+        items = [archive.parse_crop(n) for n in names]
+        with (patch.object(archive, "list_keys", side_effect=lambda p: [c.key for c in items if c.key.startswith(p)]),
+              patch.object(archive, "urlopen", return_value=response(crop_data())) as get):
+            result = self.fetch(track=TRACK, number=ATCF)
+            self.assertEqual(result.paths, [self.cache/names[1]])
+            get.assert_called_once_with(archive.S3 + items[1].key, timeout=60)
+        self.assertEqual(self.fetch(track=TRACK, number=ATCF).paths, result.paths)
+        pps.pps_email.assert_not_called()
+        with (patch.object(archive, "list_keys", return_value=[]),
+              patch.object(pps, "pps_email", side_effect=ValueError("请配置 PPS_EMAIL")),
+              self.assertRaisesRegex(ValueError, "TC PRIMED.*PPS_EMAIL")):
+            self.fetch(track=TRACK, number=ATCF, window_hours=3)
+
+    def test_cli_track_listing_and_selection(self):
+        path = self.cache / "路径 文本.csv"
+        path.write_text("2024-10-29T12:00Z,0,130", encoding="utf-8")
+        (self.cache/crop()).write_bytes(crop_data())
+        with patch.object(archive, "list_keys", return_value=[]):
+            data = self.cli("--storm", str(path), "--list-overpasses")
+        self.assertEqual(data["start"], data["end"])
+        self.assertEqual(data["overpasses"][0]["name"], crop())
+        for band, channel in (("89", "PCT"), ("37", "H")):
+            stats = self.cli("--storm", "2420", "--overpass", crop(), "--utc", archive.iso(REF),
+                             "--sensor", "GMI", "--band", band, "--out-dir", str(self.cache))
+            self.assertEqual(stats["source"], "NOAA TC PRIMED")
+            self.assertEqual(stats["center_source"], "track")
+            self.assertEqual(stats["channel"], channel)
+            self.assertIn("2420-Test", stats["output_png"])
+            self.assertEqual(stats["center_latlon"], [0., 130.])
+        for bad in (["--demo"], ["--list-storms"], ["--nrt"], ["file.nc"], ["--center", "0", "130"]):
+            with self.assertRaises(SystemExit):
+                self.cli("--storm", "2420", "--utc", archive.iso(REF), "--out", "unused", *bad)
+
+    def test_directory_midnight_hdf5_orbit_dedup_and_cmr(self):
+        old = "1C.F17.SSMIS.XCAL2016-V.20241028-S230000-E004000.000003.V07A.HDF5"
+        new = GMI.replace("S110000-E123000", "S001000-E014000")
+        second = new.replace("000003", "000004")
+        first = DIRECTORY.replace("/29/", "/28/")
+        lines = [new.replace("1C.", "1C-R."), new, second, "1C.TMI.20241029-S000000-E010000.nc"]
+        ref = REF-12*HOUR
+        with (patch.object(pps, "pps_open", side_effect=[response(first+old),
+              response("\n".join(DIRECTORY+name for name in lines))]) as get,
+              patch.object(archive, "urlopen", side_effect=[response(json.dumps(
+                  {"feed": {"entry": [{"producer_granule_id": name}]}})) for name in (old, lines[0])]) as cmr):
+            items = archive.research_candidates((0, 130), "auto", 89, ref, ref-HOUR, ref+HOUR)
+        self.assertEqual([f.name for f in items], [old, new])
+        self.assertEqual(get.call_args_list, [call("/text"+d, research=True) for d in (first, DIRECTORY)])
+        queries = [parse_qs(urlsplit(c.args[0]).query) for c in cmr.call_args_list]
+        self.assertEqual([q["short_name"][0] for q in queries], ["GPM_1CF17SSMIS", "GPM_1CGPMGMI"])
+        self.assertEqual(queries[1]["point"], ["130,0"])
+        self.assertEqual(queries[1]["temporal"], ["2024-10-28T23:00:00Z,2024-10-29T01:00:00Z"])
+
+    def test_historical_nrt_cli_research_then_cache(self):
+        args = ["--nrt", "--utc", REF.isoformat(), "--center", "0", "130", "--channel", "PCT",
+                "--out", str(self.cache/"test.png")]
+        with (patch.object(pps, "fetch_overpass", side_effect=AssertionError),
+              patch.object(archive, "cmr_names", return_value={GMI}),
+              patch.object(pps, "pps_open", side_effect=[response(DIRECTORY+GMI), response(orbit_data(0))]) as get):
+            stats = self.cli(*args)
+            self.assertEqual(stats["source"], "PPS Research")
+            self.assertEqual(stats["files"], [GMI])
+            self.assertEqual(get.call_args_list[-1], call(DIRECTORY+GMI, research=True))
+        self.assertEqual(self.cli(*args), stats)
+
+    def test_recent_nrt_first_then_research(self):
+        when = datetime.now(UTC)-HOUR
+        with (patch.object(pps, "fetch_overpass", side_effect=[1, ValueError("没有文件")]) as nrt,
+              patch.object(archive, "research_overpass", return_value=2) as research):
+            self.assertEqual(self.fetch(utc=when.isoformat()), 1)
+            research.assert_not_called()
+            self.assertEqual(self.fetch(utc=when.isoformat()), 2)
+            self.assertEqual(nrt.call_count, 2)
+            research.assert_called_once()
+
+    def test_latest_still_queries_new_listings(self):
+        with (patch.object(archive, "cached_pps", side_effect=AssertionError),
+              patch.object(pps, "fetch_overpass", return_value="fresh")):
+            self.assertEqual(self.fetch(utc="latest"), "fresh")
+
+    def test_budget_shared_between_nrt_and_research(self):
+        ref = datetime.now(UTC)-HOUR
+        items = [pps.Granule(f"test{i}", "amsr2", ref-HOUR, ref+HOUR, str(i)) for i in range(3)]
+        attempts = [[item] for item in items]
+        fallback = [pps.parse_granule(GMI.replace("000003", f"{i:06}")) for i in range(8)]
+        with (patch.object(pps, "find_granules", return_value=items),
+              patch.object(pps, "load_tles", return_value={}),
+              patch.object(pps, "candidates", return_value=attempts),
+              patch.object(pps, "download", side_effect=TimeoutError) as nrt,
+              patch.object(archive, "research_candidates", return_value=fallback),
+              patch.object(pps, "pps_open", side_effect=TimeoutError) as research):
+            with self.assertRaisesRegex(ValueError, "6 轨"):
+                self.fetch(utc=ref.isoformat())
+            self.assertEqual((nrt.call_count, research.call_count), (3, 3))
+
+    def test_storm_noaa_empty_research_uses_track_and_explicit_name(self):
+        with (patch.object(archive, "list_keys", return_value=[]),
+              patch.object(archive, "cmr_names", return_value={GMI}) as cmr,
+              patch.object(pps, "pps_open", side_effect=[response(DIRECTORY+GMI), response(orbit_data(0))]),
+              patch("mw_center.find_mw_center", return_value=None) as fix):
+            stats = self.cli("--storm", "2420", "--utc", REF.isoformat(), "--auto-center",
+                             "--storm-name", "自定名", "--lookback-hours", "2",
+                             "--out-dir", str(self.cache))
+            cmr.assert_called_once_with("gmi", (0., 130.), REF-2*HOUR, REF+2*HOUR)
+            self.assertEqual(fix.call_args.kwargs["files"], [GMI])
+            self.assertIn("自定名", stats["output_png"])
+            self.assertEqual(stats["source"], "PPS Research")
+
+    def test_fallback_nearest_first_mixed_index_low_band_stops(self):
+        other = GMI.replace("GPM.GMI", "F16.SSMIS")
+        far = GMI.replace("000003", "000002").replace("S110000-E123000", "S100000-E113000")
+        lines = "\n".join(DIRECTORY+n for n in (far, GMI, other))
+        with (patch.object(archive, "cmr_names", side_effect=[{other}, TimeoutError()]),
+              patch.object(pps, "pps_open", side_effect=[response(lines), response(orbit_data(0)),
+                                                       response(orbit_data(1.1)), response(orbit_data(.95))]) as get):
+            result = self.fetch(band=37, width_km=500)
+            self.assertEqual([c.args[0] for c in get.call_args_list[1:]], [DIRECTORY+n for n in (other, GMI, far)])
+            self.assertEqual(result.paths[0].name, far)
+            self.assertLess(result.distance_km, 100)
+
+    def test_unindexed_stop_immediately_and_six_attempt_limit(self):
+        lines = "\n".join(DIRECTORY+GMI.replace("000003", f"{i:06}") for i in range(10))
+        for count, lat in ((6, 3), (1, 1.1)):
+            with (patch.object(archive, "cmr_names", return_value=set()),
+                  patch.object(pps, "pps_open", side_effect=[response(lines)]+[
+                      response(orbit_data(lat)) for _ in range(count)]) as get):
+                if count == 6:
+                    with self.assertRaisesRegex(ValueError, "6 轨"):
+                        self.fetch(width_km=300)
+                else:
+                    self.assertLess(self.fetch(width_km=300).distance_km, 135)
+                self.assertEqual(get.call_count, count+1)
+                self.assertFalse(list(self.cache.glob("*.part")))
+
+    def test_failed_download_attempts_count_and_cleanup(self):
+        lines = "\n".join(DIRECTORY+GMI.replace("000003", f"{i:06}") for i in range(8))
+        with (patch.object(archive, "cmr_names", side_effect=OSError),
+              patch.object(pps, "pps_open", side_effect=[response(lines)]+[response("broken") for _ in range(6)]),
+              self.assertRaisesRegex(ValueError, "6 轨")):
+            self.fetch()
+        self.assertFalse(list(self.cache.iterdir()))
+
+    def test_unmocked_research_auth_with_fake_netrc(self):
+        with (patch.object(pps, "ROOT", self.cache/"app"), patch.dict(pps.os.environ, {}, clear=True),
+              patch.object(pps.netrc, "netrc") as net, patch.object(pps, "urlopen") as send):
+            net.return_value.hosts = {pps.RESEARCH_HOST: ("research@example.invalid", "", "")}
+            self.assertEqual(self.original_email(), "research@example.invalid")
+            pps.pps_open("/text"+DIRECTORY, research=True)
+            request = send.call_args.args[0]
+            self.assertEqual(request.full_url, pps.RESEARCH_BASE + "/text" + DIRECTORY)
+            self.assertIn("Authorization", request.unredirected_hdrs)
+
+    def test_menu_four_direct_and_list_aliases(self):
+        row = dict(utc=archive.iso(REF), sensor="gmi", name=crop())
+        for selection, band, expected in (([], "10.85", "10"), (["1"], "36.75", "37"), (["1"], "", "89")):
+            listing = dict(storm="2420-Test", start=row["utc"], end=row["utc"], overpasses=[row] if selection else [])
+            answers = ["4", "2420", "" if selection else row["utc"], *selection, band]
+            with (patch("builtins.input", side_effect=answers), patch.object(sys.stdin, "isatty", return_value=False),
+                  patch.object(zhuifeng, "open_preview") as preview, redirect_stdout(StringIO()) as buf,
+                  patch.object(subprocess, "run", side_effect=[
+                      subprocess.CompletedProcess([], 0, json.dumps(listing)),
+                      subprocess.CompletedProcess([], 0, json.dumps({"output_png": "demo.png"}))]) as run):
+                self.assertEqual(zhuifeng.main(["--microwave"]), 0)
+                cmd = run.call_args.args[0]
+                self.assertIn("2420-Test", buf.getvalue())
+                self.assertIn("--auto-center", cmd)
+                self.assertEqual("--overpass" in cmd, bool(selection))
+                for key, value in (("--band", expected), ("--channel", "PCT" if expected == "89" else "H"),
+                                   ("--storm-name", "2420-Test"), ("--utc", row["utc"]),
+                                   ("--out-dir", str(ROOT/"出图"))):
+                    self.assertEqual(cmd[cmd.index(key)+1], value)
+                preview.assert_called_once_with(Path("demo.png"))

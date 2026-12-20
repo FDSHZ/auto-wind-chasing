@@ -62,14 +62,49 @@ def microwave_band(options):
     choice = input("波段 89/91、37 或 10 GHz（回车默认 89/91）：").strip()
     if choice in ("", "89", "91", "89/91"):
         return 89
-    if choice in ("36", "36.5", "36.64", "37", "37.0"):
+    if choice in ("36", "36.5", "36.64", "36.75", "37", "37.0"):
         band = 37
-    elif choice in ("10", "10.65", "10.7"):
+    elif choice in ("10", "10.65", "10.7", "10.85"):
         band = 10
     else:
         raise ValueError("请选择 89/91、37 或 10 GHz。")
     options.comparison = False
     return band
+
+
+def historical_args(command, options):
+    value = input("JMA / JTWC / NHC 编号或本地路径文件：").strip()
+    if not Path(value).expanduser().is_file():
+        parts = split_dragged_paths(value)
+        if len(parts) != 1:
+            raise ValueError("请输入一个气旋编号或路径文件。")
+        value = parts[0]
+    print("正在查询路径与 TC PRIMED 过境…", flush=True)
+    args = ["--storm", value, "--sensor", options.sensor]
+    result = subprocess.run([*command, *args, "--list-overpasses"], check=True, stdout=subprocess.PIPE,
+                            encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    data = json.loads(result.stdout)
+    print(f"{data['storm']}  路径 UTC {data['start']} 至 {data['end']}")
+    rows = data["overpasses"]
+    if rows:
+        utc = input("目标 UTC（例如 2018-03-23T03:46Z，直接回车列出 TC PRIMED 过境）：").strip()
+        if not utc:
+            for i, row in enumerate(rows, 1):
+                print(i, row["utc"], row["sensor"].upper(), row["name"])
+            choice = input("请选择过境序号：").strip()
+            if not choice.isdecimal() or not 1 <= int(choice) <= len(rows):
+                raise ValueError("过境序号无效。")
+            row = rows[int(choice)-1]
+            utc = row["utc"]
+            args.extend(["--overpass", row["name"]])
+    else:
+        utc = input("TC PRIMED 未列出可用过境，请填写目标 UTC（例如 2018-03-23T03:46Z）：").strip()
+        if not utc:
+            raise ValueError("必须填写目标 UTC。")
+    args.extend(["--utc", utc, "--storm-name", data["storm"]])
+    band = microwave_band(options)
+    args.extend(["--band", str(band), "--channel", "PCT" if band == 89 else "H"])
+    return args
 
 
 def local_args(entry, options):
@@ -121,6 +156,7 @@ def run_microwave(options):
     entry = "" if options.demo else input(
         "\n89 / 91 GHz、37 GHz 与 10 GHz 微波制图\n"
         "1 选择全球活跃气旋，3 手填经纬度，自动下载最近微波过境。\n"
+        "4 输入历史台风编号或路径文件，自动下载历史微波过境。\n"
         "回车运行单幅色块示例，输入 2 运行四联诊断示例。\n"
         "也可以拖入 .nc、.h5、.h5.gz、.npz 或 NOAA CLASS .NS 文件，再按回车。\n文件或选项："
     ).strip()
@@ -134,6 +170,8 @@ def run_microwave(options):
             storm_name = input("气旋名称（可直接回车跳过）：").strip()
             if storm_name:
                 args.extend(["--storm-name", storm_name])
+    elif entry == "4":
+        args = historical_args(command, options)
     elif entry in ("", "2"):
         options.comparison = options.comparison or entry == "2"
         args = [str(SAMPLE), "--center", "-6.16", "-21.80", "--label",

@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "缓存"
 HOST = "jsimpsonhttps.pps.eosdis.nasa.gov"
 BASE = f"https://{HOST}"
+RESEARCH_HOST = "arthurhouhttps.pps.eosdis.nasa.gov"
+RESEARCH_BASE = f"https://{RESEARCH_HOST}"
 
 
 def pps_email():
@@ -36,18 +38,22 @@ def pps_email():
                 break
     if not value:
         try:
-            value = netrc.netrc().hosts[HOST][0].strip()
-        except (OSError, netrc.NetrcParseError, KeyError):
+            hosts = netrc.netrc().hosts
+            for host in (HOST, RESEARCH_HOST):
+                if host in hosts and hosts[host][0].strip():
+                    value = hosts[host][0].strip()
+                    break
+        except (OSError, netrc.NetrcParseError):
             pass
     if not re.fullmatch(r"[^\s@:]+@[^\s@:]+", value):
-        raise ValueError("请在仓库根目录 .env 中配置 PPS_EMAIL，填写已开通 PPS NRT 的邮箱。")
+        raise ValueError("请在仓库根目录 .env 中配置 PPS_EMAIL，填写已注册 NASA PPS 的邮箱。")
     return value.lower()
 
 
-def pps_open(path):
+def pps_open(path, *, research=False):
     email = pps_email()
     token = base64.b64encode(f"{email}:{email}".encode()).decode("ascii")
-    request = Request(BASE + path)
+    request = Request((RESEARCH_BASE if research else BASE) + path)
     request.add_unredirected_header("Authorization", "Basic " + token)
     return urlopen(request, timeout=60)
 
@@ -93,6 +99,7 @@ class Overpass:
     paths: list[Path]
     overpass_utc: str
     distance_km: float
+    source: str = "PPS NRT"
 
 
 def parse_granule(name):
@@ -103,8 +110,11 @@ def parse_granule(name):
     platform = re.search(r"\b(?:(?:DMSP-?F?|F)(1[678])|AMSR[23]|GMI|MWI|WSFM1?)\b", name.upper())
     if not platform:
         return None
-    start, end = [datetime.strptime(match[1] + stamp, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
-                  for stamp in (match[2], match[3])]
+    try:
+        start, end = [datetime.strptime(match[1] + stamp, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+                      for stamp in (match[2], match[3])]
+    except ValueError:
+        return None
     if end < start:
         end += timedelta(days=1)
     key = "f" + platform[1] if platform[1] else sensor_key(platform[0])
@@ -303,26 +313,39 @@ def download(item, cache):
         if error.code != 404:
             raise
         response = pps_open(resource)
+    return save_download(response, path)
+
+
+def save_download(response, path, *, validate=None):
     with response:
-        output = NamedTemporaryFile(dir=cache, suffix=".part", delete=False)
+        output = NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False)
         part = Path(output.name)
         try:
             with output:
                 copyfileobj(response, output)
                 size = response.headers.get("Content-Length")
                 if not output.tell() or (size and output.tell() != int(size)):
-                    raise OSError("PPS 文件下载不完整。")
+                    raise OSError("微波文件下载不完整。")
+            if validate and not validate(part):
+                raise OSError("下载内容不是有效的 HDF5 / NetCDF4 文件，请检查数据源和账号权限。")
             part.replace(path)
         finally:
             part.unlink(missing_ok=True)
     return path
 
 
-def measured(scene, center, channel, lower, upper):
+def scan_stamp(when):
+    return when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def measured(scene, center, channel, lower, upper, *, overpass_time=None):
     bounds = [np.datetime64(t.replace(tzinfo=None), "ms") for t in (lower, upper)]
     best = None
     for fields in scene.horns.values():
         times = fields.get("scan_utc")
+        if times is None and overpass_time is not None:
+            # TC PRIMED supplies a single UTC for the crop, not per-row times.
+            times = np.full(len(fields["lat"]), np.datetime64(overpass_time.replace(tzinfo=None), "ms"))
         if times is None:
             continue
         lat, lon = fields["lat"], fields["lon"]
@@ -340,9 +363,7 @@ def measured(scene, center, channel, lower, upper):
     return best
 
 
-def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
-                   width_km=160.0, channel="PCT", cache=CACHE, band=89):
-    """Use 12 hours back for latest, or ±3 hours around an ISO UTC unless overridden."""
+def search_settings(center, sensor, band, channel, width_km):
     sensor = sensor_key(sensor)
     if band == 10 and sensor in SSMIS_KEYS:
         raise ValueError(NO_SSMIS_10)
@@ -351,9 +372,16 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
         channel = "H"
         radius = min(100.0, radius)
     if sensor not in ("auto", "ssmis", *SATELLITES):
-        raise ValueError("PPS NRT 仅支持 GMI、AMSR2、AMSR3、MWI、SSMIS 或 F16/F17/F18。")
+        raise ValueError("仅支持 GMI、AMSR2、AMSR3、MWI、SSMIS 或 F16/F17/F18。")
     if not (-90 <= center[0] <= 90 and -180 <= center[1] <= 180):
         raise ValueError("请检查中心经纬度。")
+    return sensor, channel, radius
+
+
+def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
+                   width_km=160.0, channel="PCT", cache=CACHE, band=89, budget=None):
+    """Use 12 hours back for latest, or ±3 hours around an ISO UTC unless overridden."""
+    sensor, channel, radius = search_settings(center, sensor, band, channel, width_km)
     ref, lower, upper = time_window(utc, window_hours)
     files = find_granules(sensor, lower, upper, band=band)
     if not files:
@@ -362,13 +390,26 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
     cache.mkdir(parents=True, exist_ok=True)
     orbits = load_tles(cache)
     attempts = candidates(files, orbits, center, ref, lower, upper)
+    return try_groups(attempts, files, cache, center, channel, band, lower, upper, radius, budget)
+
+
+def try_groups(attempts, files, cache, center, channel, band, lower, upper, radius, budget=None,
+               *, cached=False):
+    def paths_for(group):
+        return [cache / f.name if cached else download(f, cache) for f in group]
+
     last_error = None
     for group in attempts:
         try:
-            paths = [download(f, cache) for f in group]
+            if budget is not None and not short_segment(group[0]):
+                path = cache / group[0].name
+                if not (path.is_file() and path.stat().st_size) and not budget.allow():
+                    break
+            paths = paths_for(group)
             scene = concat_scenes([read_scene(path, channel, group[0].platform, band=band) for path in paths])
             hit = measured(scene, center, channel, lower, upper)
             if not hit or hit[0] > radius:
+                del scene
                 continue
             if group[0].platform in SEGMENTED and len(group) == 1:
                 item = group[0]
@@ -377,19 +418,19 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None,
                          or (adjacent(item, f) and (item.end-hit[1]).total_seconds() <= 90)]
                 if extra:
                     ordered = sorted([item, *extra], key=lambda f: f.start)
-                    paths = [download(f, cache) for f in ordered]
+                    paths = paths_for(ordered)
                     scene = concat_scenes([read_scene(path, channel, item.platform, band=band) for path in paths])
                     hit = measured(scene, center, channel, lower, upper)
                     if not hit or hit[0] > radius:
                         continue
             km, when = hit
-            return Overpass(scene, paths, when.isoformat(timespec="milliseconds").replace("+00:00", "Z"), km)
+            return Overpass(scene, paths, scan_stamp(when), km)
         except HTTPError as error:
             if error.code != 404:
                 raise
-            last_error = error
+            last_error = str(error)
         except (OSError, HTTPException, ValueError, KeyError) as error:
-            last_error = error
+            last_error = str(error)
     detail = f" 最后一次读取失败：{last_error}" if last_error else ""
     raise ValueError("时段内未找到有效亮温和扫描时间覆盖中心的过境，请扩大时间窗。" + detail)
 

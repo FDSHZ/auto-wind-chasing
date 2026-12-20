@@ -9,13 +9,15 @@ import re
 import sys
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
+from http.client import HTTPException
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from microwave_inputs import INSTRUMENTS, LOW_BANDS, concat_scenes, instrument_for, read_scene, sensor_key
-from pps_nrt import CACHE, fetch_overpass
+from mw_archive import bounds, fetch_overpass, iso, list_overpasses, load_track, track_center
+from pps_nrt import CACHE
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from zhuifeng_common import font
@@ -883,7 +885,7 @@ def closest_scan_utc(scene, center):
 def observation_utc_text(args, scene, center, nrt_overpass=None):
     if args.demo:
         return "模拟", "模拟"
-    if args.nrt and nrt_overpass:
+    if nrt_overpass:
         dt = parse_utc_timestamp(nrt_overpass)
         return (dt.strftime("%Y%m%d_%H%MZ") if dt else ""), nrt_overpass
     dt = closest_scan_utc(scene, center) or parse_utc_timestamp(scene.time_utc if scene else None)
@@ -930,12 +932,15 @@ def main():
     parser.add_argument("--channel", choices=["H", "V", "PCT", "10H", "37H", "36H"])
     parser.add_argument("--list-storms", action="store_true")
     parser.add_argument("--nrt", action="store_true")
+    parser.add_argument("--storm", metavar="ID_OR_TRACK", help="历史气旋编号或路径文件，配合 --utc")
+    parser.add_argument("--list-overpasses", action="store_true", help="列出 --storm 路径范围和 TC PRIMED 过境")
+    parser.add_argument("--overpass", metavar="NAME", help="限定 --list-overpasses 返回的 TC PRIMED 文件名")
     parser.add_argument("--auto-center", action=argparse.BooleanOptionalAction, default=False,
                         help="refine a supplied center or search the swath using PCT and H")
     parser.add_argument("--utc", default="latest")
-    parser.add_argument("--lookback-hours", type=float, help="latest: 12 hours back, ISO: ±3 hours")
+    parser.add_argument("--lookback-hours", type=float, help="latest 回看 12 小时，指定 UTC ±3 小时，--storm ±6 小时")
     parser.add_argument("--cache", type=Path, default=CACHE)
-    parser.add_argument("--storm-name", default="")
+    parser.add_argument("--storm-name")
     parser.add_argument("--pct-theta", type=float, default=0.818,
                         help="PCT=(1+theta)*V-theta*H, legacy 85 GHz coefficient by default")
     parser.add_argument("--range", nargs=2, type=float, metavar=("MIN", "MAX"))
@@ -952,8 +957,15 @@ def main():
     parser.add_argument("--grid", type=Path, help="also save numerical results as a compressed NPZ")
     parser.add_argument("--zh", action="store_true", help="Chinese chart labels (macOS STHeiti or Noto CJK)")
     args = parser.parse_args()
-    if sum((args.demo, args.input is not None, args.nrt, args.list_storms)) != 1:
-        parser.error("Choose one input file, --demo, --nrt or --list-storms.")
+    if sum((args.demo, args.input is not None, args.nrt, args.list_storms, args.storm is not None)) != 1:
+        parser.error("请选择一个输入文件、--demo、--nrt、--storm 或 --list-storms。")
+    if (args.list_overpasses or args.overpass) and not args.storm:
+        parser.error("--list-overpasses 与 --overpass 需要 --storm。")
+    if args.storm is not None:
+        if not args.storm or args.center is not None or (args.list_overpasses and args.overpass):
+            parser.error("--storm 需要有效编号或路径，不能指定 --center 或同时列出和选择过境。")
+        if not args.list_overpasses and parse_utc_timestamp(args.utc) is None:
+            parser.error("--storm 需要 --utc，例如 2018-03-23T03:46Z。")
     if args.list_storms:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "自动德法"))
         from hsd_inputs import active_storms
@@ -961,7 +973,7 @@ def main():
         return
     if args.nrt and args.center is None:
         parser.error("--nrt 需要 --center LAT LON")
-    if not args.out and not args.out_dir:
+    if not args.list_overpasses and not args.out and not args.out_dir:
         parser.error("出图需要 --out 或 --out-dir")
     aliases = {"10H": 10, "37H": 37, "36H": 37}
     if args.channel in aliases:
@@ -980,11 +992,12 @@ def main():
     adaptive = (not low_band and args.nrt and args.channel is None
                 and args.width_km is None and args.range is None)
     args.exposed = False
-    args.channel = args.channel or ("PCT" if args.nrt else "H")
+    online = args.nrt or bool(args.storm)
+    args.channel = args.channel or ("PCT" if online else "H")
     args.layout = args.layout or ("comparison" if args.demo else "native")
     native = args.layout == "native"
     if args.width_km is None:
-        args.width_km = (160 if args.nrt else 100) if native else 200
+        args.width_km = (160 if online else 100) if native else 200
     if args.range is None:
         args.range = NATIVE_RANGE if native else (155, 280)
     if not (math.isfinite(args.step_km) and 0.25 <= args.step_km <= 10
@@ -998,31 +1011,53 @@ def main():
         parser.error("--center latitude must be within ±90 and longitude within ±180 degrees.")
     try:
         scene = fix = diagnostic = None
+        storm_options = {}
+        if args.storm:
+            track, number = load_track(args.storm)
+            first, last = bounds(track)
+            if args.list_overpasses:
+                rows = list_overpasses(track, number, args.sensor, args.band, args.cache)
+                print(json.dumps(dict(storm=track["storm"], start=iso(first), end=iso(last),
+                                      overpasses=rows), ensure_ascii=False))
+                return
+            track_time = parse_utc_timestamp(args.utc)
+            args.utc = iso(track_time)
+            args.center = track_center(track, track_time)
+            if not first <= track_time <= last:
+                print("目标时刻在路径外 12 小时内，采用最近端点坐标。", file=sys.stderr)
+            if args.storm_name is None:
+                args.storm_name = track["storm"]
+            storm_options = dict(track=track, number=number, overpass=args.overpass)
         if args.demo:
             instrument = instrument_for("amsr2", "auto", band=args.band)
             swaths, center, center_source = simulate(), (0, 0), "simulation"
         else:
             read_channel = "PCT" if args.auto_center and not low_band else args.channel
-            if args.nrt:
+            if online:
                 result = fetch_overpass(args.center, utc=args.utc, sensor=args.sensor,
                                         window_hours=args.lookback_hours, width_km=args.width_km,
-                                        channel=read_channel, cache=args.cache, band=args.band)
+                                        channel=read_channel, cache=args.cache, band=args.band, **storm_options)
                 scene = result.scene
+                source = getattr(result, "source", "PPS NRT")
+                if args.storm and source == "NOAA TC PRIMED":
+                    track_time = parse_utc_timestamp(result.overpass_utc)
+                    args.center = track_center(track, track_time)
                 if not args.label:
                     args.label = "  /  ".join(filter(None, [args.storm_name, result.overpass_utc]))
             else:
+                source = args.input.name
                 scene = read_scene(args.input, read_channel, args.sensor, band=args.band)
             instrument = scene.instrument
             if args.auto_center or adaptive:
                 from mw_center import find_mw_center
                 guess = args.center or scene.center
-                paths = result.paths if args.nrt else [args.input]
+                paths = result.paths if online else [args.input]
                 center_scene = same_orbit_pct(paths, instrument.key) if low_band else scene
                 if center_scene is not None:
                     # A locked center still needs an eyewall check, without low-band refinement.
                     diagnostic = find_mw_center(
                         center_scene if args.auto_center else replace(center_scene, low_horns=None),
-                        guess, overpass_utc=result.overpass_utc if args.nrt else None,
+                        guess, overpass_utc=result.overpass_utc if online else None,
                         files=[p.name for p in paths])
                     if args.auto_center:
                         fix = diagnostic
@@ -1036,11 +1071,13 @@ def main():
                 scene.horns, scene.center, plot_center, args.channel, args.pct_theta, keep_scan_gaps=low_band)
             if refined:
                 center_source = "mw_fix"
+            elif args.storm:
+                center_source = "track" if first <= track_time <= last else "track_endpoint"
         band = instrument.band(args.channel)
         instrument_label = f"{instrument.title} {band}"
         time_tag, obs_label = observation_utc_text(
-            args, scene, None if args.demo else center, result.overpass_utc if args.nrt else None)
-        if not args.nrt and not args.label and args.storm_name:
+            args, scene, None if args.demo else center, result.overpass_utc if online else None)
+        if not online and not args.label and args.storm_name:
             args.label = "  /  ".join(filter(None, [args.storm_name, obs_label]))
         out_path = resolve_output_path(args, instrument, time_tag)
         if center_source == "scan_midpoint" and fix is not None:
@@ -1050,7 +1087,7 @@ def main():
                   if args.zh else "No storm center in the file. Using the scan midpoint. Use --center to crop.",
                   file=sys.stderr)
         stats = {
-            "source": "synthetic" if args.demo else ("PPS NRT" if args.nrt else args.input.name),
+            "source": "synthetic" if args.demo else source,
             "center_latlon": None if args.demo else center,
             "center_source": center_source,
             "channel": "simulated TB" if args.demo else args.channel,
@@ -1072,7 +1109,7 @@ def main():
                 spacing = sample_spacing(swaths, instrument.sample_gap)
                 stats["sample_spacing_km"] = spacing
                 instrument = replace(instrument, footprint=spacing)
-        if args.nrt:
+        if online:
             stats.update(files=[p.name for p in result.paths], overpass_utc=result.overpass_utc,
                          distance_km=result.distance_km, width_km=args.width_km,
                          range=args.range, exposed_display=args.exposed)
@@ -1170,7 +1207,7 @@ def main():
                 arrays["truth"] = first
             np.savez_compressed(args.grid, **arrays)
         print(json.dumps(stats, indent=2, ensure_ascii=False))
-    except (OSError, ValueError, KeyError) as error:
+    except (OSError, HTTPException, ValueError, KeyError) as error:
         parser.exit(1, f"Error: {error}\n")
 
 

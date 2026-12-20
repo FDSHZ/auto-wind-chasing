@@ -1,0 +1,475 @@
+"""Historical storm tracks, NOAA TC PRIMED crops and NASA PPS Research orbits."""
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
+import json
+from pathlib import Path
+import re
+import sys
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import urlopen
+from xml.etree import ElementTree
+
+import h5py
+import numpy as np
+
+from microwave_inputs import SSMIS_KEYS, hdf_array, read_scene, sensor_key
+import pps_nrt as pps
+
+UTC = timezone.utc
+S3 = "https://noaa-nesdis-tcprimed-pds.s3.amazonaws.com/"
+CMR = "https://cmr.earthdata.nasa.gov/search/granules.json"
+PRODUCTS = dict(amsr2="GCOMW1AMSR2", amsr3="GOSATGWAMSR3", gmi="GPMGMI",
+                f16="F16SSMIS", f17="F17SSMIS", f18="F18SSMIS", mwi="WSFM1MWI")
+READ_ERRORS = (OSError, HTTPException, ValueError, KeyError, RuntimeError, ElementTree.ParseError)
+GRACE = timedelta(hours=12)
+
+
+def iso(when):
+    return when.isoformat().replace("+00:00", "Z")
+
+
+def load_track(value):
+    directory = str(Path(__file__).resolve().parents[1] / "自动德法")
+    sys.path.insert(0, directory)
+    try:
+        from hsd_inputs import replay_track, normalize_storm_number
+    finally:
+        sys.path.pop(0)
+    # A file can have an ATCF-looking name or contain a b-deck. Neither is an online ID.
+    number = None if Path(value).expanduser().is_file() else normalize_storm_number(value)
+    return replay_track(value), number
+
+
+def bounds(track):
+    points = track["points"]
+    return tuple(datetime.fromisoformat(p["utc"]) for p in (points[0], points[-1]))
+
+
+def track_center(track, when):
+    """Slerp along the shorter great-circle arc. Clamp only within 12 h of the ends."""
+    first, last = bounds(track)
+    if not first - GRACE <= when <= last + GRACE:
+        raise ValueError(f"目标时刻超出路径首尾 12 小时。路径有效 UTC 为 {iso(first)} 至 {iso(last)}。")
+    points = track["points"]
+    if when <= first or when >= last:
+        point = points[0] if when <= first else points[-1]
+        return point["lat"], point["lon"]
+
+    def vector(p):
+        lat, lon = np.radians([p["lat"], p["lon"]])
+        return np.array([np.cos(lat)*np.cos(lon), np.cos(lat)*np.sin(lon), np.sin(lat)])
+
+    start = first
+    for left, right in zip(points, points[1:]):
+        end = datetime.fromisoformat(right["utc"])
+        if when <= end:
+            f = (when-start) / (end-start)
+            a, b = vector(left), vector(right)
+            angle = np.arccos(np.clip(a @ b, -1, 1))
+            if np.pi - angle < 1e-9:
+                raise ValueError("相邻路径点互为对跖点，无法确定球面插值方向。")
+            x, y, z = a if angle < 1e-9 else np.sin((1-f)*angle)*a + np.sin(f*angle)*b
+            return float(np.degrees(np.arctan2(z, np.hypot(x, y)))), float(np.degrees(np.arctan2(y, x)))
+        start = end
+
+
+def accepts(platform, sensor, band):
+    if platform not in PRODUCTS or (band == 10 and platform in SSMIS_KEYS):
+        return False
+    return sensor in ("auto", platform) or (sensor == "ssmis" and platform in SSMIS_KEYS)
+
+
+@dataclass(frozen=True)
+class Crop:
+    name: str
+    stage: str
+    storm: str
+    platform: str
+    when: datetime
+
+    @property
+    def key(self):
+        return f"v01r01/{self.stage}/{self.storm[4:]}/{self.storm[:2]}/{self.storm[2:4]}/{self.name}"
+
+
+def parse_crop(name):
+    match = re.fullmatch(
+        r"TCPRIMED_v01r01-(final|preliminary)_((?:WP|SH|IO|AL|EP|CP)\d{6})_"
+        r"(AMSR2|AMSR3|SSMIS|GMI|MWI)_([A-Z0-9-]+)_\d+_(\d{14})\.nc", name)
+    if not match:
+        return None
+    stage, storm, instrument, satellite, stamp = match.groups()
+    platform = sensor_key(satellite if instrument == "SSMIS" else instrument)
+    if instrument == "SSMIS" and platform not in ("f16", "f17", "f18"):
+        return None
+    try:
+        when = datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return Crop(name, stage, storm, platform, when)
+
+
+def list_keys(prefix):
+    params = {"list-type": 2, "prefix": prefix}
+    while True:
+        with urlopen(S3 + "?" + urlencode(params), timeout=30) as response:
+            root = ElementTree.fromstring(response.read())
+        for node in root.findall("{*}Contents/{*}Key"):
+            if node.text and node.text.startswith(prefix):
+                yield node.text
+        token = root.findtext("{*}NextContinuationToken")
+        if not token or token == params.get("continuation-token"):
+            break
+        params["continuation-token"] = token
+
+
+def storm_id(number):
+    if number and number.basin:
+        return number.basin.upper() + number.number + number.year
+
+
+def prefixes(track, number, stage):
+    base = f"v01r01/{stage}/"
+    if storm_id(number):
+        yield f"{base}{number.year}/{number.basin.upper()}/{number.number}/"
+        return
+    # JMA has its own numbering. Local tracks may cross basin or season boundaries.
+    regions = set()
+    for point in track["points"]:
+        year = datetime.fromisoformat(point["utc"]).year
+        lat, lon = point["lat"], point["lon"]
+        if number:
+            regions.add((year, "WP"))
+            regions.add((int(number.year), "WP"))
+        else:
+            if lat >= -3:
+                for basin, west, east in (("IO", 0, 105), ("WP", 95, 185), ("CP", 175, 225),
+                                          ("EP", 215, 285), ("AL", 255, 365)):
+                    if west <= lon % 360 <= east or west <= lon % 360 + 360 <= east:
+                        regions.add((year, basin))
+            if lat <= 3:
+                regions.update(((year, "SH"), (year+1, "SH")))
+    for year, basin in sorted(regions):
+        yield f"{base}{year}/{basin}/"
+
+
+def crops(track, number, sensor, band, lower, upper, *, cache=None):
+    ident = storm_id(number)
+    first, last = bounds(track)
+    lower, upper = max(lower, first-GRACE), min(upper, last+GRACE)
+
+    def eligible(item):
+        return (item and lower <= item.when <= upper and accepts(item.platform, sensor, band)
+                and (not ident or item.storm == ident)
+                and (not number or ident or item.storm.startswith("WP")))
+
+    if cache is not None:
+        for path in cache.glob("TCPRIMED_*.nc"):
+            item = parse_crop(path.name)
+            if eligible(item) and path.is_file() and h5py.is_hdf5(path):
+                yield item
+        return
+    for stage in ("final", "preliminary"):
+        for prefix in prefixes(track, number, stage):
+            try:
+                for key in list_keys(prefix):
+                    item = parse_crop(key.rsplit("/", 1)[-1])
+                    if eligible(item) and key.startswith(prefix) and key == item.key:
+                        yield item
+            except READ_ERRORS as error:
+                print(f"TC PRIMED 目录 {prefix} 查询失败：{error}", file=sys.stderr)
+
+
+def crop_path(item, cache):
+    path = cache / item.name
+    if not path.is_file() or not h5py.is_hdf5(path):
+        cache.mkdir(parents=True, exist_ok=True)
+        pps.save_download(urlopen(S3 + item.key, timeout=60), path, validate=h5py.is_hdf5)
+    return path
+
+
+def matches_storm(path, center):
+    with h5py.File(path, "r") as file:
+        group = file.get("overpass_storm_metadata")
+        if group is None or not {"storm_latitude", "storm_longitude"}.issubset(group):
+            return False
+        lat, lon = (hdf_array(group[k]).item() for k in ("storm_latitude", "storm_longitude"))
+    return -90 <= lat <= 90 and -180 <= lon <= 360 and pps.distance(lat, lon, center) <= 300
+
+
+def match_atcf_track(storm, track):
+    """Verify a candidate ATCF storm against track via a ~5 KB UCAR b-deck before downloading crops."""
+    basin, num, year = storm[:2].lower(), storm[2:4], storm[4:]
+    url = f"https://hurricanes.ral.ucar.edu/repository/data/bdecks_open/{year}/b{basin}{num}{year}.dat"
+    try:
+        with urlopen(url, timeout=15) as response:
+            text = response.read().decode("utf-8", errors="replace")
+    except READ_ERRORS:
+        return None
+    directory = str(Path(__file__).resolve().parents[1] / "自动德法")
+    sys.path.insert(0, directory)
+    try:
+        from hsd_inputs import parse_bdeck
+    finally:
+        sys.path.pop(0)
+    try:
+        candidate = parse_bdeck(text, storm)
+    except ValueError:
+        return None
+    first, last = bounds(track)
+    overlaps = [pps.distance(p["lat"], p["lon"], track_center(track, t)) <= 300
+                for p in candidate["points"]
+                if first <= (t := datetime.fromisoformat(p["utc"])) <= last]
+    return bool(overlaps and int(sum(overlaps)) * 2 >= len(overlaps))
+
+
+def list_overpasses(track, number, sensor="auto", band=89, cache=pps.CACHE):
+    first, last = bounds(track)
+    groups = defaultdict(dict)
+    for local in (cache, None):
+        for item in crops(track, number, sensor, band, first-GRACE, last+GRACE, cache=local):
+            group = groups[item.storm]
+            key = (item.when, item.platform)
+            if key not in group or item.stage == "final":
+                group[key] = item
+    rows = []
+    for storm, group in groups.items():
+        if not storm_id(number):
+            # Prefer an already-cached crop or lightweight b-deck check before downloading a full crop.
+            middle = first + (last-first)/2
+            sample = min(group.values(), key=lambda c: (not (cache / c.name).is_file(),
+                                                        c.platform not in (*SSMIS_KEYS, "gmi"),
+                                                        abs(c.when-middle)))
+            cached_sample = cache / sample.name
+            matched = None if cached_sample.is_file() else match_atcf_track(storm, track)
+            if matched is False:
+                continue
+            if matched is None:
+                try:
+                    if not matches_storm(crop_path(sample, cache), track_center(track, sample.when)):
+                        continue
+                except READ_ERRORS as error:
+                    print(f"无法核验 {sample.name}：{error}", file=sys.stderr)
+                    continue
+        rows.extend(group.values())
+    return [dict(utc=iso(c.when), sensor=c.platform, name=c.name)
+            for c in sorted(rows, key=lambda c: (c.when, c.platform))]
+
+
+def try_crops(items, track, number, cache, ref, lower, upper, channel, band, radius):
+    verdict = {}
+    for item in sorted(items, key=lambda c: (abs(c.when-ref), c.stage, c.name)):
+        try:
+            center = track_center(track, item.when)
+            if not storm_id(number) and not (cache / item.name).is_file():
+                if item.storm not in verdict:
+                    verdict[item.storm] = match_atcf_track(item.storm, track)
+                if verdict[item.storm] is False:
+                    continue
+            path = crop_path(item, cache)
+            if not storm_id(number) and not matches_storm(path, center):
+                continue
+            scene = read_scene(path, channel, item.platform, band=band)
+            hit = pps.measured(scene, center, channel, lower, upper, overpass_time=item.when)
+            if hit and hit[0] <= radius:
+                return pps.Overpass(scene, [path], iso(item.when), hit[0], "NOAA TC PRIMED")
+        except READ_ERRORS as error:
+            print(f"跳过 {item.name}：{error}", file=sys.stderr)
+
+
+def research_day(day):
+    directory = f"/gpmdata/{day:%Y/%m/%d}/1C/"
+    try:
+        with pps.pps_open("/text" + directory, research=True) as response:
+            lines = response.read().decode("utf-8").splitlines()
+    except HTTPError as error:
+        if error.code == 404:
+            return
+        if error.code in (401, 403):
+            raise ValueError("PPS Research 拒绝访问，请核对 PPS_EMAIL 和账号权限。") from error
+        raise
+    for line in lines:
+        path = line.strip()
+        if not path.startswith(directory):
+            continue
+        item = pps.parse_granule(path[len(directory):])
+        if item and item.start.date() == day and is_research(item):
+            yield item
+
+
+def is_research(item):
+    parts = item.name.upper().split(".")
+    return parts[-1] in ("NC", "HDF5") and "".join(parts[1:3]) == PRODUCTS.get(item.platform)
+
+
+def orbit_key(item):
+    return item.platform, int(item.orbit) if item.orbit else item.start
+
+
+def deduplicate(files):
+    by_orbit = {}
+    for item in files:
+        key = orbit_key(item)
+        if key not in by_orbit or by_orbit[key].name.startswith("1C-R."):
+            by_orbit[key] = item
+    return list(by_orbit.values())
+
+
+def cmr_names(platform, center, lower, upper):
+    query = urlencode(dict(short_name="GPM_1C" + PRODUCTS[platform],
+                           temporal=f"{iso(lower)},{iso(upper)}",
+                           point=f"{center[1]},{center[0]}", page_size=2000))
+    with urlopen(CMR + "?" + query, timeout=25) as response:
+        entries = json.load(response)["feed"]["entry"]
+    return {entry["producer_granule_id"] for entry in entries if "producer_granule_id" in entry}
+
+
+def by_time(item, ref):
+    return max(item.start-ref, ref-item.end, timedelta(0)), abs(item.start+(item.end-item.start)/2-ref)
+
+
+def research_candidates(center, sensor, band, ref, lower, upper):
+    # An orbit starting before midnight may still cover the first scans of a day.
+    day = (lower - timedelta(hours=2)).date()
+    files = []
+    while day <= upper.date():
+        files.extend(f for f in research_day(day) if accepts(f.platform, sensor, band)
+                     and f.start <= upper and f.end >= lower)
+        day += timedelta(days=1)
+    selected, fallback = [], []
+    for platform in sorted({f.platform for f in files}):
+        group = [f for f in files if f.platform == platform]
+        try:
+            names = cmr_names(platform, center, lower, upper)
+        except (OSError, HTTPException, ValueError, KeyError, TypeError):
+            names = set()
+        matches = {orbit_key(f) for f in group if f.name in names}
+        for item in deduplicate(group):
+            if not matches:
+                fallback.append(item)
+            elif orbit_key(item) in matches:
+                selected.append(item)
+    return [item for group in (selected, fallback) for item in sorted(group, key=lambda f: by_time(f, ref))]
+
+
+@dataclass
+class OrbitBudget:
+    remaining: int = 6
+
+    def allow(self):
+        if not self.remaining:
+            return False
+        self.remaining -= 1
+        return True
+
+
+def research_overpass(center, sensor, band, channel, radius, ref, lower, upper, cache, budget):
+    if not budget.remaining:
+        raise ValueError("未找到有效亮温覆盖中心的过境，已达单次 6 轨下载上限。")
+    cache.mkdir(parents=True, exist_ok=True)
+    last_error = ""
+    for item in research_candidates(center, sensor, band, ref, lower, upper):
+        path = cache / item.name
+        if path.is_file() and h5py.is_hdf5(path):
+            # Already measured during the local pass.
+            continue
+        if not budget.allow():
+            break
+        resource = f"/gpmdata/{item.start:%Y/%m/%d}/1C/{item.name}"
+        try:
+            pps.save_download(pps.pps_open(resource, research=True), path, validate=h5py.is_hdf5)
+            scene = read_scene(path, channel, item.platform, band=band)
+            hit = pps.measured(scene, center, channel, lower, upper)
+            if hit and hit[0] <= radius:
+                return pps.Overpass(scene, [path], pps.scan_stamp(hit[1]), hit[0], "PPS Research")
+            del scene
+        except HTTPError as error:
+            if error.code in (401, 403):
+                raise ValueError("PPS Research 拒绝访问，请核对 PPS_EMAIL 和账号权限。") from error
+            last_error = str(error)
+        except READ_ERRORS as error:
+            last_error = str(error)
+    limit = "已达单次 6 轨下载上限。" if not budget.remaining else ""
+    detail = f"最后一次读取失败：{last_error}" if last_error else ""
+    raise ValueError("PPS Research 时段内未找到有效亮温覆盖中心的过境。" + limit + detail)
+
+
+def cached_pps(cache, center, sensor, band, channel, radius, ref, lower, upper):
+    files = []
+    for path in cache.glob("1C*"):
+        item = pps.parse_granule(path.name)
+        if (item and accepts(item.platform, sensor, band) and item.start <= upper
+                and item.end >= lower and path.is_file() and path.stat().st_size
+                and (".RT-" in item.name.upper() or is_research(item))):
+            files.append(item)
+    segments = [f for f in files if pps.short_segment(f)]
+    files = segments + deduplicate(f for f in files if not pps.short_segment(f))
+    if not files:
+        return
+    attempts = [[f] for f in sorted(files, key=lambda f: by_time(f, ref))]
+    try:
+        result = pps.try_groups(attempts, files, cache, center, channel, band, lower, upper,
+                                radius, cached=True)
+    except ValueError:
+        return
+    if ".RT-" not in result.paths[0].name.upper():
+        result.source = "PPS Research"
+    return result
+
+
+def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None, width_km=160.0,
+                   channel="PCT", cache=pps.CACHE, band=89, track=None, number=None, overpass=None):
+    """Search cached observations, public crops, recent NRT and finally PPS Research."""
+    cache = Path(cache)
+    if utc == "latest":
+        # Live mode needs a fresh listing to discover passes newer than the cached one.
+        return pps.fetch_overpass(center, utc=utc, sensor=sensor, window_hours=window_hours,
+                                  width_km=width_km, channel=channel, cache=cache, band=band)
+    sensor, channel, radius = pps.search_settings(center, sensor, band, channel, width_km)
+    if track and window_hours is None:
+        window_hours = 6
+    ref, lower, upper = pps.time_window(utc, window_hours)
+    if overpass:
+        item = parse_crop(overpass)
+        ident = storm_id(number)
+        if (not item or item.when != ref or not accepts(item.platform, sensor, band)
+                or (ident and item.storm != ident) or (number and not ident and not item.storm.startswith("WP"))):
+            raise ValueError("指定的 TC PRIMED 过境与气旋、时刻、仪器或波段不符。")
+        result = try_crops([item], track, number, cache, ref, lower, upper, channel, band, radius)
+        if not result:
+            raise ValueError("所选 TC PRIMED 过境未通过路径或亮温覆盖核验，请选择其他过境。")
+        return result
+
+    if track:
+        local = list(crops(track, number, sensor, band, lower, upper, cache=cache))
+        result = try_crops(local, track, number, cache, ref, lower, upper, channel, band, radius)
+        if result:
+            return result
+    result = cached_pps(cache, center, sensor, band, channel, radius, ref, lower, upper)
+    if result:
+        return result
+    if track:
+        remote = set(crops(track, number, sensor, band, lower, upper)).difference(local)
+        result = try_crops(remote, track, number, cache, ref, lower, upper, channel, band, radius)
+        if result:
+            return result
+
+    budget = OrbitBudget()
+    if ref >= datetime.now(UTC) - timedelta(days=7):
+        try:
+            return pps.fetch_overpass(center, utc=utc, sensor=sensor, window_hours=window_hours,
+                                      width_km=width_km, channel=channel, cache=cache, band=band,
+                                      budget=budget)
+        except (OSError, HTTPException, ValueError) as error:
+            if ref >= datetime.now(UTC):
+                raise
+            print(f"近实时检索未命中，转查 PPS Research。{error}", file=sys.stderr)
+    try:
+        pps.pps_email()
+    except ValueError as error:
+        reason = "TC PRIMED 未找到可用过境。" if track else ""
+        raise ValueError(reason + str(error)) from error
+    return research_overpass(center, sensor, band, channel, radius, ref, lower, upper, cache, budget)
