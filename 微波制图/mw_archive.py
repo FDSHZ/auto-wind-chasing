@@ -15,7 +15,7 @@ from xml.etree import ElementTree
 import h5py
 import numpy as np
 
-from microwave_inputs import SSMIS_KEYS, hdf_array, read_scene, sensor_key
+from microwave_inputs import LOW_BANDS, SSMIS_KEYS, hdf_array, read_scene, sensor_key
 import pps_nrt as pps
 
 UTC = timezone.utc
@@ -229,6 +229,8 @@ def match_atcf_track(storm, track):
 
 
 def list_overpasses(track, number, sensor="auto", band=89, cache=pps.CACHE):
+    cache = Path(cache)
+    sensor = sensor_key(sensor)
     first, last = bounds(track)
     groups = defaultdict(dict)
     for local in (cache, None):
@@ -257,8 +259,10 @@ def list_overpasses(track, number, sensor="auto", band=89, cache=pps.CACHE):
                     print(f"无法核验 {sample.name}：{error}", file=sys.stderr)
                     continue
         rows.extend(group.values())
-    return [dict(utc=iso(c.when), sensor=c.platform, name=c.name)
-            for c in sorted(rows, key=lambda c: (c.when, c.platform))]
+    if rows:
+        return [dict(utc=iso(c.when), sensor=c.platform, name=c.name, source="NOAA TC PRIMED")
+                for c in sorted(rows, key=lambda c: (c.when, c.platform, c.name))]
+    return list_pps(track, sensor, band, cache)
 
 
 def try_crops(items, track, number, cache, ref, lower, upper, channel, band, radius):
@@ -298,7 +302,7 @@ def research_day(day):
         if not path.startswith(directory):
             continue
         item = pps.parse_granule(path[len(directory):])
-        if item and item.start.date() == day and is_research(item):
+        if item and is_research(item):
             yield item
 
 
@@ -361,6 +365,155 @@ def track_bboxes(track, lower, upper, pad=0.5):
     return [(west, south, east, north)]
 
 
+def cmr_entries(track, sensor, band):
+    products = ["GPM_1C" + PRODUCTS[p] for p in sorted(CMR_PLATFORMS) if accepts(p, sensor, band)]
+    if not products:
+        return
+    first, last = bounds(track)
+    for box in track_bboxes(track, first, last):
+        params = {"short_name[]": products, "temporal": f"{iso(first)},{iso(last)}",
+                  "bounding_box": ",".join(f"{v:.4f}" for v in box), "page_size": 2000}
+        page, received = 1, 0
+        try:
+            while True:
+                url = CMR + "?" + urlencode(params, doseq=True)
+                with urlopen(url, timeout=25) as response:
+                    entries = json.load(response)["feed"]["entry"]
+                    hits = getattr(response, "headers", {}).get("CMR-Hits")
+                if not isinstance(entries, list):
+                    raise ValueError("过境索引格式异常")
+                yield from entries
+                received += len(entries)
+                more = received < int(hits) if hits is not None else len(entries) == params["page_size"]
+                if not entries or not more:
+                    break
+                page += 1
+                params["page_num"] = page
+        except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
+            print(f"NASA CMR 过境查询失败，保留已找到的候选：{error}", file=sys.stderr)
+
+
+def scan_quad(polygon):
+    """CMR stores one closed latitude/longitude ring per scan interval."""
+    ring = polygon[0] if isinstance(polygon, list) and polygon else polygon
+    if not isinstance(ring, str):
+        return None
+    try:
+        coords = np.array(ring.split(), dtype=float).reshape(-1, 2)
+    except ValueError:
+        return None
+    if len(coords) == 5 and np.array_equal(coords[0], coords[-1]):
+        coords = coords[:-1]
+    if len(coords) != 4 or not (np.abs(coords) <= [90, 360]).all():
+        return None
+    lat, lon = np.radians(coords.T)
+    return np.column_stack((np.cos(lat)*np.cos(lon), np.cos(lat)*np.sin(lon), np.sin(lat)))
+
+
+def scan_fraction(quads, k, center):
+    """Project onto the storm tangent plane and locate the scan between opposite edges."""
+    lat, lon = np.radians(center)
+    s, c = np.sin(lat), np.cos(lat)
+    u, v = np.sin(lon), np.cos(lon)
+    basis = np.array([[-u, v, 0], [-s*v, -s*u, c], [c*v, c*u, s]])
+    xyz = quads[k] @ basis.T
+    # Reject the far hemisphere before the gnomonic projection.
+    if np.any(xyz[:, 2] <= 0):
+        return None
+    xy = xyz[:, :2] / xyz[:, 2:] * 6371.0
+    edges = np.roll(xy, -1, axis=0) - xy
+    lengths = np.hypot(*edges.T)
+    if np.any(lengths < 1e-6):
+        return None
+    # A convex footprint contains the origin if all signed edge distances agree.
+    distances = (xy[:, 0]*edges[:, 1] - xy[:, 1]*edges[:, 0]) / lengths
+    if distances.min() < -1.0 and distances.max() > 1.0:
+        return None
+    # Adjacent slice centres resolve scan direction regardless of ring winding/start.
+    before = quads[k-1] if k else None
+    after = quads[k+1] if k+1 < len(quads) else None
+    if before is None and after is None:
+        return 0.5
+    delta = (after if after is not None else quads[k]) - (before if before is not None else quads[k])
+    direction = delta.mean(axis=0) @ basis[:2].T
+    midpoints = xy + edges/2
+    axes = midpoints[2:] - midpoints[:2]
+    along = axes @ direction
+    i = int(np.argmax(np.abs(along) / np.maximum(np.hypot(*axes.T), 1e-6)))
+    a, b = abs(distances[i]), abs(distances[i+2])
+    if abs(along[i]) < 1e-8 or a+b < 1e-6:
+        return 0.5
+    return float((a if along[i] > 0 else b) / (a+b))
+
+
+def cmr_time(entry, track, lower, upper):
+    polygons = entry.get("polygons")
+    if not isinstance(polygons, list) or not polygons:
+        return None
+    start, end = (datetime.fromisoformat(entry[key]) for key in ("time_start", "time_end"))
+    if end <= start or end < lower or start > upper:
+        return None
+    quads = [scan_quad(p) for p in polygons]
+    step = (end-start)/len(quads)
+    for k, quad in enumerate(quads):
+        middle = start + (k+0.5)*step
+        if quad is None or not lower <= middle <= upper:
+            continue
+        fraction = scan_fraction(quads, k, track_center(track, middle))
+        if fraction is not None:
+            estimate = start + (k+fraction)*step
+            minute = (estimate + timedelta(seconds=30)).replace(second=0, microsecond=0)
+            return min(max(minute, start, lower), end, upper)
+
+
+def cached_granules(cache, sensor, band, lower, upper):
+    for path in cache.glob("1C*"):
+        item = pps.parse_granule(path.name)
+        if (item and accepts(item.platform, sensor, band) and item.start <= upper
+                and item.end >= lower and path.is_file() and h5py.is_hdf5(path)):
+            yield item
+
+
+def list_pps(track, sensor, band, cache):
+    first, last = bounds(track)
+    lower, upper = first-GRACE, last+GRACE
+    center_at = track_center_at(track)
+    center = center_at(first)
+    channel = "H" if band in LOW_BANDS else "PCT"
+    radius = 100 if band in LOW_BANDS else 75
+    found = {}
+    files = cached_granules(cache, sensor, band, lower, upper)
+    for item in sorted(files, key=lambda f: (f.name.startswith("1C-R."), f.name)):
+        try:
+            scene = read_scene(cache/item.name, channel, item.platform, band=band)
+            hit = pps.measured(scene, center, channel, max(lower, item.start), min(upper, item.end),
+                               center_at=center_at)
+            del scene
+        except READ_ERRORS:
+            continue
+        key = orbit_key(item)
+        if hit and hit[0] <= radius and (key not in found or hit[0] < found[key][2]):
+            found[key] = (hit[1], item, hit[0])
+
+    for entry in cmr_entries(track, sensor, band):
+        if not isinstance(entry, dict):
+            continue
+        try:
+            item = pps.parse_granule(entry["producer_granule_id"])
+            if (not item or item.platform not in CMR_PLATFORMS or not accepts(item.platform, sensor, band)
+                    or orbit_key(item) in found):
+                continue
+            when = cmr_time(entry, track, max(lower, item.start), min(upper, item.end))
+            if when is not None:
+                found[orbit_key(item)] = (when, item, None)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            continue
+    recent = datetime.now(UTC) - timedelta(days=7)
+    return [dict(utc=iso(when), sensor=item.platform, name=item.name,
+                 source="PPS" if when >= recent else "PPS Research")
+            for when, item, _ in sorted(found.values(), key=lambda r: (r[0], r[1].platform, r[1].name))]
+
+
 def cmr_names(platform, center, lower, upper, *, track=None):
     base = dict(short_name="GPM_1C" + PRODUCTS[platform],
                 temporal=f"{iso(lower)},{iso(upper)}",
@@ -389,7 +542,8 @@ def research_candidates(center, sensor, band, ref, lower, upper, *, track=None):
     day = (lower - timedelta(hours=2)).date()
     files = []
     while day <= upper.date():
-        files.extend(f for f in research_day(day) if accepts(f.platform, sensor, band)
+        # Automatic search reconstructs the download directory from the start date.
+        files.extend(f for f in research_day(day) if f.start.date() == day and accepts(f.platform, sensor, band)
                      and f.start <= upper and f.end >= lower)
         day += timedelta(days=1)
     selected, fallback = [], []
@@ -483,10 +637,68 @@ def cached_pps(cache, center, sensor, band, channel, radius, ref, lower, upper, 
     return result
 
 
+def selected_file(item, ref, band, cache):
+    """Resolve one orbit against actual filenames without starting a proximity search."""
+    key = orbit_key(item)
+
+    def matches(files):
+        return deduplicate(f for f in files if orbit_key(f) == key and f.start <= ref <= f.end)
+
+    # The listing may have measured several local versions and picked the closest.
+    local = list(cached_granules(cache, item.platform, band, ref, ref))
+    cached = [item] if item in local else matches(local)
+    if cached:
+        chosen = cached[0]
+        source = "PPS NRT" if ".RT-" in chosen.name.upper() else "PPS Research"
+        return cache/chosen.name, source
+
+    pps.pps_email()
+    if ref >= datetime.now(UTC) - timedelta(days=7):
+        try:
+            recent = matches(pps.find_granules(item.platform, item.start, item.end, band=band))
+        except (OSError, HTTPException, ValueError) as error:
+            print(f"PPS NRT 目录查询失败，转查同轨 Research：{error}", file=sys.stderr)
+        else:
+            if recent:
+                cache.mkdir(parents=True, exist_ok=True)
+                return pps.download(recent[0], cache, validate=h5py.is_hdf5), "PPS NRT"
+
+    for offset in (0, -1, 1):
+        day = item.start.date() + timedelta(days=offset)
+        research = matches(research_day(day))
+        if research:
+            chosen = research[0]
+            cache.mkdir(parents=True, exist_ok=True)
+            resource = f"/gpmdata/{day:%Y/%m/%d}/1C/{chosen.name}"
+            path = pps.save_download(pps.pps_open(resource, research=True), cache/chosen.name,
+                                     validate=h5py.is_hdf5)
+            return path, "PPS Research"
+    raise ValueError(f"PPS 目录未找到与 {item.name} 同轨的文件，请改选相邻过境。")
+
+
+def selected_pps(item, track, center, sensor, band, channel, radius, ref, lower, upper, cache, center_at):
+    first, last = bounds(track)
+    lower, upper = max(lower, first-GRACE, item.start), min(upper, last+GRACE, item.end)
+    if not accepts(item.platform, sensor, band) or not lower <= ref <= upper:
+        raise ValueError("指定的 PPS 过境与目标 UTC、路径、仪器或波段不符。")
+    path, source = selected_file(item, ref, band, cache)
+    scene = read_scene(path, channel, item.platform, band=band)
+    hit = pps.measured(scene, center, channel, lower, upper, center_at=center_at)
+    if hit is None:
+        raise ValueError("所选 PPS 过境在目标时段内无有效亮温像元或扫描时间，请改选相邻过境。")
+    km, when = hit
+    if km > radius:
+        advice = "请改选相邻过境" if band in LOW_BANDS and radius >= 100 else "请改选相邻过境或调大 --width-km"
+        raise ValueError(f"实测最近有效像元距台风中心 {km:.1f} km，超出当前覆盖阈值 {radius:g} km，{advice}。")
+    return pps.Overpass(scene, [path], pps.scan_stamp(when), km, source)
+
+
 def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None, width_km=160.0,
                    channel="PCT", cache=pps.CACHE, band=89, track=None, number=None, overpass=None):
     """Search cached observations, public crops, recent NRT and finally PPS Research."""
     cache = Path(cache)
+    if overpass and (not track or utc == "latest"):
+        raise ValueError("指定过境需要 --storm 和对应的 --utc。")
     if utc == "latest":
         # Live mode needs a fresh listing to discover passes newer than the cached one.
         return pps.fetch_overpass(center, utc=utc, sensor=sensor, window_hours=window_hours,
@@ -497,6 +709,10 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None, wi
     ref, lower, upper = pps.time_window(utc, window_hours)
     center_at = track_center_at(track) if track is not None else None
     if overpass:
+        granule = pps.parse_granule(overpass)
+        if granule:
+            return selected_pps(granule, track, center, sensor, band, channel, radius, ref, lower,
+                                upper, cache, center_at)
         item = parse_crop(overpass)
         ident = storm_id(number)
         if (not item or item.when != ref or not accepts(item.platform, sensor, band)

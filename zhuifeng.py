@@ -1,5 +1,6 @@
 """追风交互入口。使用当前 Python 启动两个独立的诊断程序。"""
 import argparse
+from datetime import datetime
 from importlib import import_module
 import json
 import os
@@ -79,15 +80,22 @@ def historical_args(command, options):
         if len(parts) != 1:
             raise ValueError("请输入一个气旋编号或路径文件。")
         value = parts[0]
-    print("正在查询路径与 TC PRIMED 过境…", flush=True)
+    print("正在查询路径与可用过境…", flush=True)
     args = ["--storm", value, "--sensor", options.sensor]
     result = subprocess.run([*command, *args, "--list-overpasses"], check=True, stdout=subprocess.PIPE,
                             encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     data = json.loads(result.stdout)
     print(f"{data['storm']}  路径 UTC {data['start']} 至 {data['end']}")
+    start, end = (datetime.fromisoformat(data[key]) for key in ("start", "end"))
+    example_utc = (start + (end-start)/2).strftime("%Y-%m-%dT%H:%MZ")
     rows = data["overpasses"]
     if rows:
-        utc = input("目标 UTC（例如 2018-03-23T03:46Z，直接回车列出 TC PRIMED 过境）：").strip()
+        if rows[0].get("source") == "NOAA TC PRIMED":
+            notice = f"已列出 {len(rows)} 条 TC PRIMED 过境。"
+        else:
+            notice = (f"TC PRIMED 暂未收录该气旋，已检索到 {len(rows)} 条 NASA PPS 候选过境"
+                      "（AMSR3/MWI 未入公开索引，可直接填 UTC 检索）。")
+        utc = input(f"{notice}输入目标 UTC（如 {example_utc}），或直接回车按序号选择：").strip()
         if not utc:
             for i, row in enumerate(rows, 1):
                 print(i, row["utc"], row["sensor"].upper(), row["name"])
@@ -98,7 +106,7 @@ def historical_args(command, options):
             utc = row["utc"]
             args.extend(["--overpass", row["name"]])
     else:
-        utc = input("TC PRIMED 未列出可用过境，请填写目标 UTC（例如 2018-03-23T03:46Z）：").strip()
+        utc = input(f"未预列出公开过境索引，请填写目标 UTC 以直接检索 NASA PPS 历史归档（例如 {example_utc}）：").strip()
         if not utc:
             raise ValueError("必须填写目标 UTC。")
     args.extend(["--utc", utc, "--storm-name", data["storm"]])

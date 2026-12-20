@@ -933,8 +933,8 @@ def main():
     parser.add_argument("--list-storms", action="store_true")
     parser.add_argument("--nrt", action="store_true")
     parser.add_argument("--storm", metavar="ID_OR_TRACK", help="历史气旋编号或路径文件，配合 --utc")
-    parser.add_argument("--list-overpasses", action="store_true", help="列出 --storm 路径范围和 TC PRIMED 过境")
-    parser.add_argument("--overpass", metavar="NAME", help="限定 --list-overpasses 返回的 TC PRIMED 文件名")
+    parser.add_argument("--list-overpasses", action="store_true", help="列出路径范围和 TC PRIMED 过境，缺失时列出 PPS 候选")
+    parser.add_argument("--overpass", metavar="NAME", help="用清单中的 TC PRIMED 或 PPS 1C 文件名及对应 --utc 锁定单轨")
     parser.add_argument("--auto-center", action=argparse.BooleanOptionalAction, default=False,
                         help="refine a supplied center or search the swath using PCT and H")
     parser.add_argument("--utc", default="latest")
@@ -965,7 +965,7 @@ def main():
         if not args.storm or args.center is not None or (args.list_overpasses and args.overpass):
             parser.error("--storm 需要有效编号或路径，不能指定 --center 或同时列出和选择过境。")
         if not args.list_overpasses and parse_utc_timestamp(args.utc) is None:
-            parser.error("--storm 需要 --utc，例如 2018-03-23T03:46Z。")
+            parser.error("--storm 需要 --utc，请填写路径时段内的 UTC 或使用 --list-overpasses 查询。")
     if args.list_storms:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "自动德法"))
         from hsd_inputs import active_storms

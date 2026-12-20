@@ -300,9 +300,9 @@ def candidates(files, orbits, center, ref, lower, upper):
     return [group for group, _ in sorted(groups, key=priority)]
 
 
-def download(item, cache):
+def download(item, cache, *, validate=None):
     path = cache / item.name
-    if path.is_file() and path.stat().st_size:
+    if path.is_file() and path.stat().st_size and (not validate or validate(path)):
         return path
     resource = f"/1C/{item.folder}/{item.name}"
     if item.name.upper().startswith("1C-R."):
@@ -313,7 +313,7 @@ def download(item, cache):
         if error.code != 404:
             raise
         response = pps_open(resource)
-    return save_download(response, path)
+    return save_download(response, path, validate=validate)
 
 
 def save_download(response, path, *, validate=None):
@@ -372,8 +372,12 @@ def measured(scene, center, channel, lower, upper, *, overpass_time=None, center
             if best is None or km[i] < best[0]:
                 best = float(km[i]), times[rows[i]].astype(datetime).replace(tzinfo=UTC)
         else:
-            for row in np.unique(rows):
-                sel = cols[rows == row]
+            # np.nonzero returns row-major indices. Slice each run once instead
+            # of scanning the entire orbit's index array for every scan line.
+            starts = np.flatnonzero(np.diff(rows)) + 1
+            for begin, end in zip(np.r_[0, starts], np.r_[starts, len(rows)]):
+                row = rows[begin]
+                sel = cols[begin:end]
                 stamp = times[row]
                 km = distance(lat[row, sel], lon[row, sel], target_for(stamp))
                 i = np.argmin(km)

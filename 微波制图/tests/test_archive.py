@@ -30,6 +30,7 @@ TRACK = hsd.make_track("jma", "2420", "Test", [
 JMA = hsd.normalize_storm_number("2420")
 ATCF = hsd.normalize_storm_number("WP222024")
 GMI = "1C.GPM.GMI.XCAL2016-V.20241029-S110000-E123000.000003.V08A.nc"
+CMR_GMI = GMI.replace("1C.", "1C-R.").replace("V08A.nc", "V07A.HDF5")
 DIRECTORY = "/gpmdata/2024/10/29/1C/"
 
 
@@ -57,7 +58,20 @@ def crop_data(lat=0):
     return buf.getvalue()
 
 
-def orbit_data(lat):
+def cmr_entry(name=CMR_GMI, lat=0, west=129, east=131):
+    rings = []
+    for i in (-1, 0, 1):
+        a, b = lat+4*i-3, lat+4*i+1
+        rings.append([f"{a} {west} {a} {east} {b} {east} {b} {west} {a} {west}"])
+    return dict(producer_granule_id=name, polygons=rings, time_start="2024-10-29T11:54:00.000Z",
+                time_end="2024-10-29T12:06:00.000Z")
+
+
+def cmr_page(*entries):
+    return response(json.dumps({"feed": {"entry": entries}}))
+
+
+def orbit_data(lat, when=REF):
     buf = BytesIO()
     with h5py.File(buf, "w") as file:
         group = file.create_group("S1")
@@ -66,7 +80,7 @@ def orbit_data(lat):
         group["Tc"] = np.full((5, 5, 9), 240.)
         clock = group.create_group("ScanTime")
         for key in ("Year", "Month", "DayOfMonth", "Hour", "Minute", "Second", "MilliSecond"):
-            value = REF.day if key == "DayOfMonth" else getattr(REF, key.lower(), 0)
+            value = when.day if key == "DayOfMonth" else getattr(when, key.lower(), 0)
             clock[key] = np.full(5, value)
     return buf.getvalue()
 
@@ -106,7 +120,8 @@ class Archive(unittest.TestCase):
         for token, folder in (("WP032018", "2018/WP/03"), ("201803W", "2018/WP/03"),
                               ("AL062018", "2018/AL/06"), ("2420", "2024/WP")):
             track, number = archive.load_track(token)
-            with patch.object(archive, "list_keys", return_value=[]) as keys:
+            with (patch.object(archive, "list_keys", return_value=[]) as keys,
+                  patch.object(archive, "urlopen", return_value=cmr_page())):
                 self.assertEqual(archive.list_overpasses(track, number, cache=self.cache), [])
                 self.assertEqual(keys.call_args_list, [call(f"v01r01/{s}/{folder}/")
                                                        for s in ("final", "preliminary")])
@@ -207,6 +222,7 @@ class Archive(unittest.TestCase):
             data = self.cli("--storm", str(path), "--list-overpasses")
         self.assertEqual(data["start"], data["end"])
         self.assertEqual(data["overpasses"][0]["name"], crop())
+        self.assertEqual(data["overpasses"][0]["source"], "NOAA TC PRIMED")
         for band, channel in (("89", "PCT"), ("37", "H")):
             stats = self.cli("--storm", "2420", "--overpass", crop(), "--utc", archive.iso(REF),
                              "--sensor", "GMI", "--band", band, "--out-dir", str(self.cache))
@@ -218,6 +234,149 @@ class Archive(unittest.TestCase):
         for bad in (["--demo"], ["--list-storms"], ["--nrt"], ["file.nc"], ["--center", "0", "130"]):
             with self.assertRaises(SystemExit):
                 self.cli("--storm", "2420", "--utc", archive.iso(REF), "--out", "unused", *bad)
+
+    def test_cmr_listing_tracks_storm_by_slice_and_filters_products(self):
+        fast = hsd.make_track("jma", "2420", "Fast", [
+            hsd.track_point(REF-HOUR, -6, 130), hsd.track_point(REF+HOUR, 6, 130)])
+        f17 = GMI.replace("GPM.GMI", "F17.SSMIS")
+        # The storm has already left latitude -6. A whole-track bbox would accept this orbit.
+        late = cmr_entry(GMI.replace("000003", "000004"), lat=-6)
+        missing = dict(cmr_entry(GMI.replace("000003", "000005")), polygons=[])
+        bad = dict(missing, polygons=[["bad"]], time_end="invalid")
+        for band in (89, 10):
+            page = cmr_page(late, missing, bad, cmr_entry(), cmr_entry(f17))
+            with (patch.object(hsd, "online_track", return_value=fast),
+                  patch.object(archive, "list_keys", return_value=[]),
+                  patch.object(archive, "urlopen", return_value=page) as get):
+                rows = self.cli("--storm", "2420", "--list-overpasses", "--band", str(band))["overpasses"]
+            get.assert_called_once()
+            query = parse_qs(urlsplit(get.call_args.args[0]).query)
+            self.assertEqual(query["temporal"], ["2024-10-29T11:00:00Z,2024-10-29T13:00:00Z"])
+            self.assertIn("bounding_box", query)
+            self.assertEqual(query["page_size"], ["2000"])
+            expected = {"GPM_1CGCOMW1AMSR2", "GPM_1CGPMGMI"}
+            if band == 89:
+                expected.update(f"GPM_1CF{i}SSMIS" for i in (16, 17, 18))
+            self.assertEqual(set(query["short_name[]"]), expected)
+            self.assertEqual([r["name"] for r in rows], [f17, CMR_GMI] if band == 89 else [CMR_GMI])
+            for row in rows:
+                self.assertEqual(row["source"], "PPS Research")
+                self.assertEqual(row["utc"], "2024-10-29T12:01:00Z")
+        pps.pps_email.assert_not_called()
+        self.assertFalse(list(self.cache.iterdir()))
+
+    def test_cmr_dateline_split_pagination_and_opposite_hemisphere(self):
+        track = hsd.make_track("local", "x", "", [
+            hsd.track_point(REF-HOUR, 0, 179), hsd.track_point(REF+HOUR, 0, -179)])
+        hit = cmr_entry(west=179, east=-179)
+        wrong = cmr_entry(GMI.replace("000003", "000004"), west=-1, east=1)
+        first = cmr_page(wrong, *([{}]*1999))
+        first.headers["CMR-Hits"] = "2001"
+        with (patch.object(archive, "list_keys", return_value=[]),
+              patch.object(archive, "urlopen", side_effect=[first, cmr_page(hit), cmr_page(hit)]) as get):
+            rows = archive.list_overpasses(track, None, "gmi", cache=self.cache)
+        self.assertEqual([r["name"] for r in rows], [CMR_GMI])
+        queries = [parse_qs(urlsplit(c.args[0]).query) for c in get.call_args_list]
+        self.assertEqual(queries[1]["page_num"], ["2"])
+        self.assertNotEqual(queries[0]["bounding_box"], queries[2]["bounding_box"])
+        self.assertEqual(queries[0]["short_name[]"], ["GPM_1CGPMGMI"])
+
+    def test_cmr_merges_measured_cache_and_survives_outage(self):
+        (self.cache/GMI).write_bytes(orbit_data(0))
+        (self.cache/GMI.replace("000003", "000004")).write_bytes(orbit_data(6))
+        (self.cache/GMI.replace("000003", "000005")).write_bytes(b"bad")
+        other = GMI.replace("000003", "000006")
+        with (patch.object(archive, "list_keys", return_value=[]),
+              patch.object(archive, "urlopen", side_effect=[cmr_page(cmr_entry(), cmr_entry(other)),
+                                                           TimeoutError("timeout")])):
+            rows = archive.list_overpasses(TRACK, JMA, cache=self.cache)
+            offline = archive.list_overpasses(TRACK, JMA, cache=self.cache)
+        self.assertEqual([r["name"] for r in rows], [GMI, other])
+        self.assertEqual(offline, rows[:1])
+        self.assertEqual(offline[0]["utc"], archive.iso(REF))
+        self.assertIn("CMR", self.err.getvalue())
+        pps.pps_email.assert_not_called()
+
+    def test_selected_cmr_orbit_cross_version_and_cache_reuse(self):
+        args = ["--storm", "2420", "--overpass", CMR_GMI, "--utc", "2024-10-29T12:01Z",
+                "--out-dir", str(self.cache)]
+        listing = "\n".join(DIRECTORY+n for n in (CMR_GMI, GMI.replace("000003", "000004"), GMI))
+        with patch.object(pps, "pps_open", side_effect=[response(listing), response(orbit_data(0))]) as get:
+            stats = self.cli(*args)
+        self.assertEqual(get.call_args_list, [call("/text"+DIRECTORY, research=True),
+                                             call(DIRECTORY+GMI, research=True)])
+        self.assertEqual(stats["files"], [GMI])
+        self.assertEqual(stats["overpass_utc"], pps.scan_stamp(REF))
+        self.assertEqual(stats["source"], "PPS Research")
+        pps.pps_email.reset_mock()
+        self.assertEqual(self.cli(*args), stats)
+        rt = GMI.replace("V08A.nc", "V07A.RT-NC")
+        (self.cache/GMI).rename(self.cache/rt)
+        self.assertEqual(self.cli(*args)["files"], [rt])
+        pps.pps_email.assert_not_called()
+        self.assertFalse(list(self.cache.glob("*.part")))
+
+    def test_selected_pps_rejects_mismatch_auth_and_measured_miss_without_fallback(self):
+        for options in (dict(sensor="amsr2"), dict(utc=archive.iso(REF+2*HOUR)),
+                        dict(band=10, overpass=GMI.replace("GPM.GMI", "F17.SSMIS"))):
+            with self.assertRaisesRegex(ValueError, "不符"):
+                self.fetch(track=TRACK, **dict({"overpass": GMI}, **options))
+        pps.pps_email.assert_not_called()
+        with (patch.object(pps, "pps_email", side_effect=ValueError("请配置 PPS_EMAIL")),
+              self.assertRaisesRegex(ValueError, "PPS_EMAIL")):
+            self.fetch(track=TRACK, overpass=GMI)
+        (self.cache/GMI.replace("000003", "000004")).write_bytes(orbit_data(0))
+        (self.cache/GMI).write_bytes(orbit_data(1))
+        with self.assertRaisesRegex(ValueError, r"实测最近有效像元距台风中心 100\.1 km，超出当前覆盖阈值 75 km.*--width-km"):
+            self.fetch(track=TRACK, overpass=CMR_GMI)
+        (self.cache/GMI).write_bytes(orbit_data(0, REF+HOUR))
+        with self.assertRaisesRegex(ValueError, "无有效"):
+            self.fetch(track=TRACK, overpass=GMI)
+
+    def test_selected_pps_midnight_previous_directory_and_dynamic_center(self):
+        ref = REF-12*HOUR
+        track = hsd.make_track("local", "x", "", [
+            hsd.track_point(ref, 0, 130), hsd.track_point(ref+timedelta(minutes=20), 2, 130)])
+        requested = CMR_GMI.replace("S110000-E123000", "S000000-E013000")
+        actual = GMI.replace("20241029-S110000-E123000", "20241028-S235959-E012959")
+        day = DIRECTORY.replace("/29/", "/28/")
+        when = ref+timedelta(minutes=20)
+        with patch.object(pps, "pps_open", side_effect=[
+                response(""), response(day+actual), response(orbit_data(2, when))]) as get:
+            hit = self.fetch(track=track, utc=archive.iso(ref), overpass=requested)
+        self.assertEqual(get.call_args_list, [call("/text"+DIRECTORY, research=True),
+                                             call("/text"+day, research=True), call(day+actual, research=True)])
+        self.assertEqual(hit.overpass_utc, pps.scan_stamp(when))
+        self.assertAlmostEqual(hit.distance_km, 0)
+        with (patch.object(archive, "list_keys", return_value=[]),
+              patch.object(archive, "urlopen", return_value=cmr_page())):
+            rows = archive.list_overpasses(track, None, cache=self.cache)
+        self.assertEqual([r["utc"] for r in rows], [archive.iso(when)])
+
+    def test_selected_midnight_orbit_listed_under_end_date(self):
+        ref = REF-12*HOUR
+        name = GMI.replace("20241029-S110000-E123000", "20241028-S233000-E010000")
+        with patch.object(pps, "pps_open", side_effect=[
+                response(""), response(""), response(DIRECTORY+name), response(orbit_data(0, ref))]) as get:
+            hit = self.fetch(track=TRACK, utc=archive.iso(ref), overpass=name)
+        self.assertEqual(hit.paths, [self.cache/name])
+        self.assertEqual(get.call_args_list[-1], call(DIRECTORY+name, research=True))
+
+    def test_selected_recent_pps_nrt_atomic_validation(self):
+        when = (datetime.now(UTC)-24*HOUR).replace(hour=12, minute=0, second=0, microsecond=0)
+        track = hsd.make_track("local", "x", "", [hsd.track_point(when, 0, 130)])
+        requested = CMR_GMI.replace("20241029", when.strftime("%Y%m%d"))
+        rt = requested.replace("1C-R.", "1C.").replace("V07A.HDF5", "V08A.RT-NC")
+        directory = "/text/1C/GMI/"
+        with patch.object(pps, "pps_open", side_effect=[
+                response(rt), response(b"incomplete"), response(rt), response(orbit_data(0, when))]) as get:
+            with self.assertRaisesRegex(OSError, "HDF5"):
+                self.fetch(track=track, utc=archive.iso(when), overpass=requested)
+            self.assertFalse(list(self.cache.iterdir()))
+            hit = self.fetch(track=track, utc=archive.iso(when), overpass=requested)
+        self.assertEqual(get.call_args_list, [call(directory), call(directory+rt)]*2)
+        self.assertEqual(hit.source, "PPS NRT")
+        self.assertEqual(hit.paths, [self.cache/rt])
 
     def test_directory_midnight_hdf5_orbit_dedup_and_cmr(self):
         old = "1C.F17.SSMIS.XCAL2016-V.20241028-S230000-E004000.000003.V07A.HDF5"
@@ -346,11 +505,22 @@ class Archive(unittest.TestCase):
             self.assertIn("Authorization", request.unredirected_hdrs)
 
     def test_menu_four_direct_and_list_aliases(self):
-        row = dict(utc=archive.iso(REF), sensor="gmi", name=crop())
-        for selection, band, expected in (([], "10.85", "10"), (["1"], "36.75", "37"), (["1"], "", "89")):
-            listing = dict(storm="2420-Test", start=row["utc"], end=row["utc"], overpasses=[row] if selection else [])
+        prompts = {
+            None: "未预列出公开过境索引，请填写目标 UTC 以直接检索 NASA PPS 历史归档（例如 2024-10-29T12:30Z）：",
+            "NOAA TC PRIMED": "已列出 1 条 TC PRIMED 过境。输入目标 UTC（如 2024-10-29T12:30Z），或直接回车按序号选择：",
+            "PPS Research": ("TC PRIMED 暂未收录该气旋，已检索到 1 条 NASA PPS 候选过境"
+                             "（AMSR3/MWI 未入公开索引，可直接填 UTC 检索）。"
+                             "输入目标 UTC（如 2024-10-29T12:30Z），或直接回车按序号选择："),
+        }
+        for source, band, expected in ((None, "10.85", "10"), ("NOAA TC PRIMED", "36.75", "37"),
+                                       ("PPS Research", "", "89")):
+            selection = ["1"] if source else []
+            row = dict(utc=archive.iso(REF), sensor="gmi", name=CMR_GMI if source == "PPS Research" else crop(),
+                       source=source)
+            listing = dict(storm="2420-Test", start=archive.iso(REF-2*HOUR), end=archive.iso(REF+3*HOUR),
+                           overpasses=[row] if selection else [])
             answers = ["4", "2420", "" if selection else row["utc"], *selection, band]
-            with (patch("builtins.input", side_effect=answers), patch.object(sys.stdin, "isatty", return_value=False),
+            with (patch("builtins.input", side_effect=answers) as ask, patch.object(sys.stdin, "isatty", return_value=False),
                   patch.object(zhuifeng, "open_preview") as preview, redirect_stdout(StringIO()) as buf,
                   patch.object(subprocess, "run", side_effect=[
                       subprocess.CompletedProcess([], 0, json.dumps(listing)),
@@ -358,6 +528,11 @@ class Archive(unittest.TestCase):
                 self.assertEqual(zhuifeng.main(["--microwave"]), 0)
                 cmd = run.call_args.args[0]
                 self.assertIn("2420-Test", buf.getvalue())
+                self.assertIn("正在查询路径与可用过境…", buf.getvalue())
+                self.assertIn(call(prompts[source]), ask.call_args_list)
+                if selection:
+                    self.assertIn(f"1 {row['utc']} GMI {row['name']}", buf.getvalue())
+                    self.assertEqual(cmd[cmd.index("--overpass")+1], row["name"])
                 self.assertIn("--auto-center", cmd)
                 self.assertEqual("--overpass" in cmd, bool(selection))
                 if expected == "89":
