@@ -79,7 +79,7 @@ def metadata_sensor(instrument, platform=""):
     return key if key in INSTRUMENTS else None
 
 
-LOW_BANDS = {10: (10.0, 11.0), 37: (36.0, 37.5)}
+LOW_BANDS = {10: (10.5, 11.0), 37: (36.0, 37.5)}
 SSMIS_KEYS = ("ssmis", "f16", "f17", "f18")
 NO_SSMIS_10 = "SSMIS 无 10 GHz 通道，请改选 37 或 91 GHz"
 
@@ -105,9 +105,13 @@ def instrument_for(detected, requested, time_utc=None, *, band=89):
         raise ValueError("无法识别仪器。若文件内已有原始亮温和定位数组，请试着手选仪器。")
     instrument = INSTRUMENTS[key]
     if band in LOW_BANDS:
-        freq = 37.0 if key in SSMIS_KEYS else 36.64 if key == "gmi" else 36.5
-        return replace(instrument, frequency=10.65 if band == 10 else freq,
-                       footprint=None, sample_gap=30.0)
+        if key == "mwi":
+            freq = 10.85 if band == 10 else 36.75
+        elif band == 10:
+            freq = 10.65
+        else:
+            freq = 37.0 if key in SSMIS_KEYS else 36.64 if key == "gmi" else 36.5
+        return replace(instrument, frequency=freq, footprint=None, sample_gap=30.0)
     if key == "gmi" and time_utc and time_utc[:10] < "2023-11-08":
         instrument = replace(instrument, footprint=(4.4, 7.2))
     return instrument
@@ -322,20 +326,28 @@ PPS_LOW_CHANNELS = {
     "amsr2": ("S4", 0, 1), "amsr3": ("S5", 0, 1),
     "gmi": ("S1", 5, 6), "ssmis": ("S2", 0, 1),
 }
-PPS_10_CHANNELS = {"amsr2": ("S1", 0, 1), "gmi": ("S1", 0, 1)}
+PPS_10_CHANNELS = {"amsr2": ("S1", 0, 1), "amsr3": ("S2", 0, 1), "gmi": ("S1", 0, 1)}
 PPS_NUMBERED_CHANNELS = re.compile(
     r"(\d+)\)\s*(\d+(?:\.\d+)?)\s*(?:GHz[\s-]*)?([VH])\b",
     re.IGNORECASE,
 )
 
 
-def pps_band_labels(tb, band):
+def pps_band_labels(tb, band, nominal_freq=None):
     label = as_text(tb.attrs.get("long_name")) or as_text(tb.attrs.get("LongName"))
     description = PPS_NUMBERED_CHANNELS.findall(label)
     if band in LOW_BANDS and not description:
         description = PPS_NUMBERED_CHANNELS.findall(as_text(tb.attrs.get("LongName")))
-    match = {pol.upper(): int(i) - 1 for i, freq, pol in description
-             if matches_frequency(float(freq), band)}
+    if band in LOW_BANDS and nominal_freq is not None:
+        candidates = {}
+        for i, freq, pol in description:
+            f = float(freq)
+            if matches_frequency(f, band):
+                candidates.setdefault(pol.upper(), []).append((abs(f - nominal_freq), int(i) - 1))
+        match = {pol_key: min(items)[1] for pol_key, items in candidates.items()}
+    else:
+        match = {pol.upper(): int(i) - 1 for i, freq, pol in description
+                 if matches_frequency(float(freq), band)}
     return description, match
 
 
@@ -409,10 +421,12 @@ def pps_low_pair(key, name, declared):
 
 def read_pps(file, channel, instrument, time_utc, band=89):
     horns = {}
+    horn_deltas = {}
     low = None
     key = "ssmis" if instrument.key in ("f16", "f17", "f18") else instrument.key
     fallback = PPS_CHANNELS.get(key, {})
-    target = instrument.frequency
+    nominal_freq = instrument.frequency
+    target = nominal_freq
     if band in LOW_BANDS:
         target = band
         groups = PPS_10_CHANNELS if band == 10 else PPS_LOW_CHANNELS
@@ -425,17 +439,19 @@ def read_pps(file, channel, instrument, time_utc, band=89):
         if not isinstance(group, h5py.Group) or not {"Latitude", "Longitude", "Tc"}.issubset(group):
             continue
         tb = group["Tc"]
-        declared, indexes = pps_band_labels(tb, target)
+        declared, indexes = pps_band_labels(tb, target, nominal_freq if band in LOW_BANDS else None)
         if name in fallback and not declared:
             _, v, h = fallback[name]
             indexes = {"V": v, "H": h}
         horn = fallback[name][0] if name in fallback else ""
         needs_horn = band not in LOW_BANDS and key.startswith("amsr")
         main = set(selectors).issubset(indexes) and (not needs_horn or bool(horn))
+        candidate_freq = None
+        candidate_delta = 0.0
         if main and declared and band in LOW_BANDS:
-            freq = next(float(f) for i, f, pol in declared
-                        if pol.upper() == "H" and int(i)-1 == indexes["H"] and matches_frequency(float(f), band))
-            instrument = replace(instrument, frequency=freq)
+            candidate_freq = next(float(f) for i, f, pol in declared
+                                  if pol.upper() == "H" and int(i)-1 == indexes["H"] and matches_frequency(float(f), band))
+            candidate_delta = abs(candidate_freq - nominal_freq)
         pair = pps_low_pair(key, name, declared) if channel == "PCT" else {}
         if pair and (tb.ndim != 3 or tb.shape[:2] != group["Latitude"].shape
                      or tb.shape[:2] != group["Longitude"].shape
@@ -444,7 +460,13 @@ def read_pps(file, channel, instrument, time_utc, band=89):
         if not main and not pair:
             continue
         if main and horn in horns:
-            raise ValueError("PPS 文件有多个符合条件的扫描组，无法确定哪组对应目标频段。")
+            prev_delta = horn_deltas[horn]
+            if band not in LOW_BANDS or candidate_delta == prev_delta:
+                raise ValueError("PPS 文件有多个符合条件的扫描组，无法确定哪组对应目标频段。")
+            if candidate_delta > prev_delta:
+                main = False
+        if not main and not pair:
+            continue
         fields = fields_at(group, "Latitude", "Longitude")
         times = scan_times(group)
         if times is not None:
@@ -466,6 +488,10 @@ def read_pps(file, channel, instrument, time_utc, band=89):
                 raise ValueError(f"PPS {name}/Tc 的扫描或通道维度与产品规格不符。")
             fields[pol] = cleaned_tb(hdf_array(tb, np.s_[:, :, i]))
         horns[horn] = fields
+        if band in LOW_BANDS:
+            horn_deltas[horn] = candidate_delta
+            if candidate_freq is not None:
+                instrument = replace(instrument, frequency=candidate_freq)
     if not horns:
         raise ValueError(f"PPS 文件中找不到 {instrument.band(channel)} 所需的定标亮温通道。请选用 1C 产品。")
     return Scene(horns, metadata_center(file.attrs), instrument, "NASA PPS 1C", time_utc, low)
@@ -475,6 +501,8 @@ def read_tc_primed(file, channel, instrument, time_utc, band=89):
     horns = {}
     low = None
     selectors = needed_channels(channel)
+    nominal_freq = instrument.frequency
+    best_low = None
     stems = ("A89.0", "B89.0") if instrument.key in ("amsr2", "amsr3") else (
         "91.665" if instrument.title.startswith("SSMIS") else "89.0",)
     for group in file["passive_microwave"].values():
@@ -484,13 +512,10 @@ def read_tc_primed(file, channel, instrument, time_utc, band=89):
             for name in group:
                 match = re.fullmatch(r"TB_(\d+(?:\.\d+)?)H", name)
                 if match and matches_frequency(float(match[1]), band):
-                    fields = fields_at(group, "latitude", "longitude")
-                    fields["H"] = cleaned_tb(hdf_array(group[name]))
-                    horns[""] = fields
-                    instrument = replace(instrument, frequency=float(match[1]))
-                    break
-            if horns:
-                break
+                    freq = float(match[1])
+                    delta = abs(freq - nominal_freq)
+                    if best_low is None or delta < best_low[0]:
+                        best_low = (delta, freq, group, name)
             continue
         if channel == "PCT" and {"latitude", "longitude"}.issubset(group):
             for name in group:
@@ -512,6 +537,12 @@ def read_tc_primed(file, channel, instrument, time_utc, band=89):
             fields = fields_at(group, "latitude", "longitude")
             fields.update({pol: cleaned_tb(hdf_array(group[name])) for pol, name in names.items()})
             horns[horn] = fields
+    if best_low is not None:
+        _, freq, group, name = best_low
+        fields = fields_at(group, "latitude", "longitude")
+        fields["H"] = cleaned_tb(hdf_array(group[name]))
+        horns[""] = fields
+        instrument = replace(instrument, frequency=freq)
     if not horns:
         raise ValueError(f"TC PRIMED 文件中没有 {instrument.band(channel)} 所需的亮温。")
     center = metadata_center(file.attrs)
@@ -523,26 +554,40 @@ def read_tc_primed(file, channel, instrument, time_utc, band=89):
 
 
 def find_mwi_channel(frequencies, band, polarizations=None, pol=None):
-    mask = np.isclose(frequencies, band, atol=0.2 if band in (10.65, 36.5) else 0.05)
-    if polarizations is not None:
-        mask &= polarizations == pol
-    indexes = np.flatnonzero(mask)
+    frequencies = np.asarray(frequencies, dtype=float)
+    low_band = next((key for key in LOW_BANDS if matches_frequency(band, key)), None)
+    if low_band is not None:
+        lower, upper = LOW_BANDS[low_band]
+        mask = (frequencies >= lower) & (frequencies <= upper)
+        if polarizations is not None:
+            mask &= polarizations == pol
+        candidates = np.flatnonzero(mask)
+        if candidates.size == 0:
+            raise ValueError(f"MWI 文件缺少唯一的 {band:g}{pol or ''} GHz 通道。")
+        deltas = np.abs(frequencies[candidates] - band)
+        indexes = candidates[np.isclose(deltas, deltas.min(), rtol=0.0, atol=1e-9)]
+    else:
+        mask = np.isclose(frequencies, band, atol=0.05)
+        if polarizations is not None:
+            mask &= polarizations == pol
+        indexes = np.flatnonzero(mask)
     if indexes.size != 1:
         raise ValueError(f"MWI 文件缺少唯一的 {band:g}{pol or ''} GHz 通道。")
     return indexes[0]
 
 
 def read_mwi_sdr(file, channel, instrument):
-    band = instrument.frequency
-    position = find_mwi_channel(file["BandFrequency"][...], band)
+    nominal_freq = instrument.frequency
+    position = find_mwi_channel(file["BandFrequency"][...], nominal_freq)
     fields = {name: hdf_array(file[key], position)
               for name, key in (("lat", "Latitude"), ("lon", "Longitude"))}
     frequencies = file["ChanFrequency"][...]
     polarizations = np.array([as_text(v).upper() for v in file["ChanPolarization"][...]])
+    is_low = any(matches_frequency(nominal_freq, key) for key in LOW_BANDS)
     for pol in needed_channels(channel):
-        index = find_mwi_channel(frequencies, band, polarizations, pol)
+        index = find_mwi_channel(frequencies, nominal_freq, polarizations, pol)
         fields[pol] = cleaned_tb(hdf_array(file["BrightnessTemperature"], index))
-        if band in (10.65, 36.5):
+        if is_low:
             instrument = replace(instrument, frequency=float(frequencies[index]))
     if "QualityFlag" in file:
         # Reject invalid, excluded and degraded observations (bits 0–2).

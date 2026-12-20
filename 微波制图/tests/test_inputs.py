@@ -117,6 +117,105 @@ class ReadSceneTests(unittest.TestCase):
             np.testing.assert_array_equal(fields["lat"], LAT+i)
             self.assertFalse(fields["valid"][0, 1])
 
+    def test_low_amsr3_and_mwi_multi_frequency_selection(self):
+        path = self.root / "amsr3_pps.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["FileHeader"] = "InstrumentName=AMSR3;"
+            for gname, label, base in (
+                    ("S1", "1) 10.25 GHz V-Pol 2) 10.25 GHz H-Pol", 110.),
+                    ("S2", "1) 10.65 GHz V-Pol 2) 10.65 GHz H-Pol", 210.)):
+                g = f.create_group(gname)
+                g["Latitude"], g["Longitude"] = LAT, LON
+                g["Tc"] = np.broadcast_to([base, base+1], (*LAT.shape, 2))
+                g["Tc"].attrs["LongName"] = label
+        scene = read_scene(path, "H", band=10)
+        self.assertEqual(scene.instrument.frequency, 10.65)
+        self.assertEqual(scene.instrument.band("H"), "10.65H")
+        np.testing.assert_array_equal(scene.horns[""]["H"], 211.)
+
+        # Without LongName, AMSR3 band=10 falls back to S2 index 1 (H).
+        with h5py.File(path, "w") as f:
+            f.attrs["FileHeader"] = "InstrumentName=AMSR3;"
+            for gname, base in (("S1", 110.), ("S2", 220.)):
+                g = f.create_group(gname)
+                g["Latitude"], g["Longitude"] = LAT, LON
+                g["Tc"] = np.broadcast_to([base, base+1], (*LAT.shape, 2))
+        scene = read_scene(path, "H", band=10)
+        self.assertEqual(scene.instrument.frequency, 10.65)
+        self.assertEqual(scene.instrument.band("H"), "10.65H")
+        np.testing.assert_array_equal(scene.horns[""]["H"], 221.)
+
+        # WSF-M1 MWI PPS 1C with S4=36.75 GHz and S5=37.3 GHz selects S4 (closest to 36.75).
+        mwi_pps = self.root / "mwi_pps.h5"
+        with h5py.File(mwi_pps, "w") as f:
+            f.attrs["FileHeader"] = "InstrumentName=MWI;SatelliteName=WSF-M1;"
+            for gname, freq, base in (("S4", 36.75, 240.), ("S5", 37.3, 260.)):
+                g = f.create_group(gname)
+                g["Latitude"], g["Longitude"] = LAT, LON
+                g["Tc"] = np.broadcast_to([base, base+1], (*LAT.shape, 2))
+                g["Tc"].attrs["LongName"] = f"1) {freq} GHz V-Pol 2) {freq} GHz H-Pol"
+        scene = read_scene(mwi_pps, "H", band=37)
+        self.assertEqual(scene.instrument.frequency, 36.75)
+        self.assertEqual(scene.instrument.band("H"), "37H")
+        np.testing.assert_array_equal(scene.horns[""]["H"], 241.)
+
+        # Two identical-frequency 36.75 GHz scan groups still fail loudly.
+        with h5py.File(mwi_pps, "w") as f:
+            f.attrs["FileHeader"] = "InstrumentName=MWI;SatelliteName=WSF-M1;"
+            for gname in ("S4", "S5"):
+                g = f.create_group(gname)
+                g["Latitude"], g["Longitude"] = LAT, LON
+                g["Tc"] = np.broadcast_to([240., 241.], (*LAT.shape, 2))
+                g["Tc"].attrs["LongName"] = "1) 36.75 GHz V-Pol 2) 36.75 GHz H-Pol"
+        with self.assertRaisesRegex(ValueError, "多个符合条件的扫描组"):
+            read_scene(mwi_pps, "H", band=37)
+
+        # Real-like NOAA MWI SDR with 10.85, 36.75, 37.3, 89.0 GHz.
+        mwi_sdr = self.root / "mwi_sdr.h5"
+        with h5py.File(mwi_sdr, "w") as f:
+            f["BandFrequency"] = [10.85, 36.75, 37.3, 89.0]
+            f["ChanFrequency"] = [10.85, 10.85, 36.75, 36.75, 37.3, 37.3, 89.0, 89.0]
+            f["ChanPolarization"] = [b"V", b"H", b"V", b"H", b"V", b"H", b"V", b"H"]
+            f["Latitude"] = [LAT, LAT+1, LAT+2, LAT+3]
+            f["Longitude"] = [LON, LON+1, LON+2, LON+3]
+            f["BrightnessTemperature"] = [LAT+100+i for i in range(8)]
+            f["QualityFlag"] = np.zeros((4, *LAT.shape), dtype="u1")
+        s10 = read_scene(mwi_sdr, "H", band=10)
+        self.assertEqual(s10.instrument.frequency, 10.85)
+        self.assertEqual(s10.instrument.band("H"), "10.85H")
+        np.testing.assert_array_equal(s10.horns[""]["H"], LAT+101)
+        np.testing.assert_array_equal(s10.horns[""]["lat"], LAT)
+        s37 = read_scene(mwi_sdr, "H", band=37)
+        self.assertEqual(s37.instrument.frequency, 36.75)
+        self.assertEqual(s37.instrument.band("H"), "37H")
+        np.testing.assert_array_equal(s37.horns[""]["H"], LAT+103)
+        np.testing.assert_array_equal(s37.horns[""]["lat"], LAT+1)
+
+        # Tied minimum frequency delta in MWI SDR raises ValueError.
+        with h5py.File(mwi_sdr, "w") as f:
+            f["BandFrequency"] = [36.65, 36.85]
+            f["ChanFrequency"] = [36.65, 36.85]
+            f["ChanPolarization"] = [b"H", b"H"]
+            f["Latitude"] = [LAT, LAT+1]
+            f["Longitude"] = [LON, LON+1]
+            f["BrightnessTemperature"] = [LAT+200, LAT+201]
+        with self.assertRaisesRegex(ValueError, "缺少唯一的"):
+            read_scene(mwi_sdr, "H", band=37)
+
+        # TC PRIMED containing both TB_10.25H and TB_10.65H ignores 10.25H and reads 10.65H.
+        primed = self.root / "primed.nc"
+        with h5py.File(primed, "w") as f:
+            f["overpass_metadata/instrument_name"] = b"AMSR3"
+            g0 = f.create_group("passive_microwave/S1")
+            g0["latitude"], g0["longitude"], g0["TB_10.25H"] = LAT, LON, LAT+150
+            g1 = f.create_group("passive_microwave/S2")
+            g1["latitude"], g1["longitude"], g1["TB_10.65H"] = LAT+1, LON, LAT+190
+        scene = read_scene(primed, "H", band=10)
+        self.assertEqual(scene.instrument.frequency, 10.65)
+        self.assertEqual(scene.instrument.band("H"), "10.65H")
+        np.testing.assert_array_equal(scene.horns[""]["H"], LAT+190)
+        np.testing.assert_array_equal(scene.horns[""]["lat"], LAT+1)
+
     def test_class_rejects_low_before_decoding(self):
         for band in (10, 37):
             for name in ("test.NS", "test.NS.gz"):
