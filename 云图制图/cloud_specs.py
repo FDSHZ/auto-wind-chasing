@@ -11,6 +11,24 @@ BANDS = {
 }
 DEFAULT_WIDTH = dict(BD=800, OTT=800, VIS=500, EVIS=500, PVIS=800, PVISB=800, AWV=1600)
 
+# 键沿用一期配方的输入位置。FY-4A 的 AWV 只使用前两个水汽输入。
+CHANNELS = {
+    "GK2A": {3: "VI006", 7: "SW038", 8: "WV063", 9: "WV069", 10: "WV073",
+             13: "IR105", 15: "IR123"},
+    "FY4A": {3: "C02", 7: "C08", 8: "C09", 9: "C10", 13: "C12", 15: "C13"},
+    "FY4B": {3: "C02", 7: "C08", 8: "C09", 9: "C10", 10: "C11", 13: "C13", 15: "C14"},
+}
+
+
+def channels(satellite, bands, files=()):
+    mapping = CHANNELS.get(satellite)
+    if mapping is None:
+        return {b: b for b in bands}
+    result = {b: mapping[b] for b in bands if b in mapping}
+    if result.get(7) == "C08" and "C08" not in files and "C07" in files:
+        result[7] = "C07"
+    return result
+
 
 @dataclass(frozen=True)
 class Spec:
@@ -91,25 +109,25 @@ def parse_utc(value):
     return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
-def expand_times(text, now=None):
-    """latest 返回当前 2.5 分钟槽上界，在线调用方从这里回溯可用扫描。"""
+def expand_times(text, now=None, *, latest_seconds=150):
+    """latest 默认取葵花槽，GK 和自动路由可分别传入 120 和 30 秒。"""
     text = text.strip()
     if text.lower() == "latest":
         now = parse_utc(now or datetime.now(UTC))
         return [now.replace(minute=0, second=0, microsecond=0) + timedelta(
-            seconds=(now.minute * 60 + now.second) // 150 * 150)]
+            seconds=(now.minute * 60 + now.second) // latest_seconds * latest_seconds)]
     limits = re.split(r"~|\.\.", text)
     if len(limits) == 1 and "@" not in text:
         return [parse_utc(text)]
     if len(limits) != 2:
         raise ValueError("时间区间格式应为 起~止@步长")
     end, _, step = limits[1].partition("@")
-    match = re.fullmatch(r"(\d+(?:\.\d+)?)([mh])", step.strip().lower())
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([smh])", step.strip().lower())
     if not match:
         raise ValueError("请指定时间步长，例如 @2.5m、@10m 或 @1h")
-    seconds = Fraction(match[1]) * (60 if match[2] == "m" else 3600)
-    if seconds <= 0 or seconds % 150:
-        raise ValueError("步长必须为 2.5 分钟的正整数倍")
+    seconds = Fraction(match[1]) * {"s": 1, "m": 60, "h": 3600}[match[2]]
+    if seconds <= 0 or seconds % 30:
+        raise ValueError("步长必须为 30 秒的正整数倍")
     start = parse_utc(limits[0])
     end = end.strip()
     if re.fullmatch(r"\d{2}:\d{2}(?::\d{2})?[Zz]?", end):

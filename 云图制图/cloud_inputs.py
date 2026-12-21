@@ -1,4 +1,4 @@
-"""Himawari AHI HSD 窗口读取、定标、扫描选择与缓存。"""
+"""Himawari AHI HSD 窗口读取与多卫星共用的插值、场景、下载缓存。"""
 import bz2
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -185,21 +185,27 @@ def _accumulate(path, m, line, col, result, weights):
     x -= c0
     for start, tile in _tiles(path, m, r0, r1, c0, c1):
         sel = (y > start-1) & (y < start+len(tile))
-        dest = idx[sel]
-        ty, tx = y[sel] - start, x[sel]
-        row0 = np.floor(ty).astype(np.int32)
-        col0 = np.floor(tx).astype(np.int32)
-        dy, dx = (ty-row0).astype("f4"), (tx-col0).astype("f4")
-        for iy, wy in ((row0, 1-dy), (row0+1, dy)):
-            for ix, wx in ((col0, 1-dx), (col0+1, dx)):
-                ok = (iy >= 0) & (iy < len(tile)) & (ix < tile.shape[1])
-                data = tile[iy[ok], ix[ok]]
-                w = (wy * wx)[ok]
-                w[~np.isfinite(data)] = 0
-                data[w == 0] = 0
-                pixels = dest[ok]
-                result[pixels] += w * data
-                weights[pixels] += w
+        accumulate_tile(tile, idx[sel], y[sel] - start, x[sel], result, weights)
+
+
+def accumulate_tile(tile, dest, ty, tx, result, weights):
+    """累加当前切片内的双线性角点，跨片和缺测像元统一在最后归一化。"""
+    row0 = np.floor(ty).astype(np.int32)
+    col0 = np.floor(tx).astype(np.int32)
+    dy, dx = (ty-row0).astype("f4"), (tx-col0).astype("f4")
+    used = False
+    for iy, wy in ((row0, 1-dy), (row0+1, dy)):
+        for ix, wx in ((col0, 1-dx), (col0+1, dx)):
+            ok = (iy >= 0) & (iy < len(tile)) & (ix >= 0) & (ix < tile.shape[1])
+            data = tile[iy[ok], ix[ok]]
+            w = (wy * wx)[ok]
+            w[~np.isfinite(data)] = 0
+            used = used or bool(w.any())
+            data[w == 0] = 0
+            pixels = dest[ok]
+            result[pixels] += w * data
+            weights[pixels] += w
+    return used
 
 
 def sample_band_bilinear(paths, lat, lon):
@@ -219,32 +225,39 @@ def sample_band_bilinear(paths, lat, lon):
     return result.reshape(lat.shape)
 
 
-def _validated(part, dest):
+def _validate_hsd(part):
+    m = read_hsd_header(part)
+    expected = m["header_size"] + m["lines"] * m["columns"] * 2
+    total = 0
+    with _stream(part) as stream:
+        while chunk := stream.read(CHUNK):
+            total += len(chunk)
+    if total != expected:
+        raise ValueError(f"解压长度不符 {total}/{expected}")
+
+
+def _validated(part, dest, validator):
     try:
-        m = read_hsd_header(part)
-        expected = m["header_size"] + m["lines"] * m["columns"] * 2
-        total = 0
-        with _stream(part) as stream:
-            while chunk := stream.read(CHUNK):
-                total += len(chunk)
-        if total != expected:
-            raise ValueError(f"解压长度不符 {total}/{expected}")
-    except (OSError, ValueError, EOFError) as exc:
+        if validator(part) is False:
+            raise ValueError("校验未通过")
+    except (OSError, ValueError, EOFError, KeyError, TypeError, RuntimeError) as exc:
         part.unlink(missing_ok=True)
-        raise OSError(f"下载的 HSD 完整性校验失败：{dest.name}") from exc
+        raise OSError(f"下载文件完整性校验失败：{dest.name}，{exc}") from exc
     os.replace(part, dest)
     return dest
 
 
-def download(url, dest):
+def download(url, dest, validator=None):
     """续传单个文件。仅在完整响应到达后验证并发布，不把错误页写进缓存。"""
     dest = Path(dest)
     if dest.is_file():
-        read_hsd_header(dest)
+        if (validator or read_hsd_header)(dest) is False:
+            raise OSError(f"缓存校验失败：{dest.name}")
         return dest
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_name(dest.name + ".part")
     reset = False
+    warned = False
     last = time.monotonic()
     tty = sys.stderr.isatty()
     for attempt in range(5):
@@ -269,6 +282,10 @@ def download(url, dest):
                     start, total = 0, length
                 else:
                     raise HTTPError(url, code, "下载响应异常", {}, None)
+                if not warned and total > 150 * 1024**2:
+                    print(f"正在下载大文件 {dest.name}，总大小 {total/1024**2:.1f} MB",
+                          file=sys.stderr, flush=True)
+                    warned = True
                 done, begin = start, time.monotonic()
                 with part.open("ab" if start else "wb") as output:
                     while chunk := response.read(CHUNK):
@@ -301,7 +318,7 @@ def download(url, dest):
         else:
             if tty and last >= begin:
                 print(file=sys.stderr)
-            return _validated(part, dest)
+            return _validated(part, dest, validator or _validate_hsd)
     raise OSError(f"续传重置后没有剩余尝试次数：{dest.name}")
 
 
@@ -323,8 +340,12 @@ def _prefix(utc, mode):
     return f"AHI-L1b-{mode}/{slot(utc):%Y/%m/%d/%H%M}/"
 
 
+def _ahi_resolution(band):
+    return 5 if band == 3 else 10 if band <= 4 else 20
+
+
 def filename(utc, band, area, segment=None):
-    resolution = "05" if band == 3 else "10" if band <= 4 else "20"
+    resolution = f"{_ahi_resolution(band):02d}"
     suffix = "0101" if segment is None else f"{segment:02d}10"
     return (f"HS_{satellite(utc)}_{slot(utc):%Y%m%d_%H%M}_B{band:02d}_"
             f"{area}_R{resolution}_S{suffix}.DAT.bz2")
@@ -369,7 +390,23 @@ class Scene:
     utc: datetime
     mode: str
     satellite: str
-    files: dict[int, list[Path]] = field(default_factory=dict)
+    files: dict[int | str, list[Path]] = field(default_factory=dict)
+    resolution_km: dict[int | str, float] = field(default_factory=dict)
+    band_modes: dict[int | str, str] = field(default_factory=dict)
+    sub_lon: float = 140.7
+
+    def resolution(self, band):
+        if band in self.resolution_km:
+            return self.resolution_km[band]
+        if isinstance(band, int):
+            # 本地 HSD 优先使用文件标明的 Rxx，改名文件按 AHI 通道回退。
+            match = re.search(r"_R(\d\d)_S", self.files[band][0].name, re.I)
+            return (int(match[1]) if match else _ahi_resolution(band)) / 10
+        raise ValueError(f"缺少 {band} 的分辨率信息")
+
+
+class MissingScan(OSError):
+    """归档缺帧，区别于下载或文件校验错误。"""
 
 
 def _fetch(utc, mode, name, cache):
@@ -521,7 +558,7 @@ def fetch_scene(utc, plan, cache=CACHE, *, target=True, latest=False):
         except HTTPError as exc:
             if exc.code not in (403, 404):
                 raise
-    raise OSError("附近时次没有可用的向日葵扫描")
+    raise MissingScan("附近时次没有可用的向日葵扫描")
 
 
 _NAME = re.compile(r"HS_(H0[89])_(\d{8}_\d{4})_B(\d\d)_(FLDK|R30[1-4])_R\d\d_S(\d\d)\d\d\.DAT(?:\.bz2)?$", re.I)
@@ -563,8 +600,9 @@ def _local_files(path):
             yield child
 
 
-def local_scenes(paths):
+def local_scenes(paths, *, target=True):
     groups = {}
+    h5_files = []
     if isinstance(paths, (str, Path)):
         paths = [paths]
     for item in paths:
@@ -574,8 +612,19 @@ def local_scenes(paths):
         for file in _local_files(path):
             if file.is_file() and file.name.lower().endswith((".dat", ".dat.bz2")):
                 utc, mode, sat, band, seg = _identify(file)
+                if not target and mode == "Target":
+                    continue
                 groups.setdefault((utc, mode, sat), {}).setdefault(band, {})[seg] = file
-    if not groups:
-        raise ValueError("未找到本地 .DAT 或 .DAT.bz2 文件")
-    return [Scene(*key, {b: [parts[s] for s in sorted(parts)] for b, parts in bands.items()})
-            for key, bands in sorted(groups.items())]
+            elif file.is_file() and file.suffix.lower() in (".nc", ".hdf"):
+                h5_files.append(file)
+    scenes = [Scene(*key, {b: [parts[s] for s in sorted(parts)] for b, parts in bands.items()})
+              for key, bands in groups.items()]
+    if h5_files:
+        if __package__:
+            from . import cloud_h5
+        else:
+            import cloud_h5
+        scenes.extend(cloud_h5.local_scenes(h5_files, target=target))
+    if not scenes:
+        raise ValueError("未找到本地 .DAT、.DAT.bz2、.nc 或 .HDF 文件")
+    return sorted(scenes, key=lambda s: (s.utc, s.satellite, s.mode))

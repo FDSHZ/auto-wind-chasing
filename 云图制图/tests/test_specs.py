@@ -50,8 +50,20 @@ class SpecsTests(unittest.TestCase):
         self.assertEqual(s.expand_times("latest", now=start+timedelta(seconds=179)),
                          [start+timedelta(seconds=150)])
 
+    def test_half_minute_slots(self):
+        start = datetime(2026, 10, 29, 3, tzinfo=UTC)
+        for step, seconds in (("30s", 30), ("0.5m", 30), ("1m", 60), ("2m", 120),
+                              ("2.5m", 150), ("10m", 600), ("15m", 900)):
+            with self.subTest(step=step):
+                self.assertEqual(s.expand_times("2026-10-29T03:00Z~03:30Z@"+step),
+                                 [start + timedelta(seconds=i) for i in range(0, 1801, seconds)])
+        now = start + timedelta(seconds=219)
+        for slot, expected in ((150, 150), (120, 120), (30, 210)):
+            self.assertEqual(s.expand_times("latest", now=now, latest_seconds=slot),
+                             [start+timedelta(seconds=expected)])
+
     def test_invalid_ranges(self):
-        for step in ("", "@1m", "@0h", "@-1h", "@2.51m", "@1s"):
+        for step in ("", "@1.1m", "@0h", "@-1h", "@2.51m", "@1s"):
             with self.assertRaises(ValueError):
                 s.expand_times("2026-10-29~2026-10-30"+step)
         with self.assertRaises(ValueError):

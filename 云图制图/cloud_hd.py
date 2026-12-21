@@ -1,6 +1,7 @@
-"""向日葵 AHI 云图命令行入口和正北向上切平面版面。"""
+"""AHI、AMI 和 AGRI 云图命令行入口和正北向上切平面版面。"""
 import argparse
 from collections import Counter
+from dataclasses import replace
 from datetime import timedelta
 from functools import lru_cache
 from http.client import HTTPException
@@ -18,21 +19,20 @@ from PIL import Image, ImageDraw, ImageFont
 
 if __package__:
     from . import cloud_inputs as inputs, cloud_recipes as recipes, cloud_specs as specs
+    from . import cloud_h5 as h5
 else:
     import cloud_inputs as inputs
+    import cloud_h5 as h5
     import cloud_recipes as recipes
     import cloud_specs as specs
 
 ROOT = Path(__file__).resolve().parent
 OUT = ROOT / "出图"
-TITLES = dict(BD="德沃夏克增强红外", OTT="高动态彩色红外", VIS="可见光",
-              EVIS="增强可见光", PVIS="夜间伪可见光", PVISB="夜间伪可见光 · 海蓝",
-              AWV="平均水汽亮温")
 BACKGROUND = "#FFFFFF"
 INK = "#000000"
 BAND_TAGS = dict(BD="BAND13", OTT="BAND13", VIS="BAND03", EVIS="BAND03",
                  PVIS="B07/13/15", PVISB="B07/13/15", AWV="B08-10")
-SAT_NAMES = dict(H08="HIMAWARI-8", H09="HIMAWARI-9")
+SAT_NAMES = dict(H08="HIMAWARI-8", H09="HIMAWARI-9", GK2A="GK-2A", FY4A="FY-4A", FY4B="FY-4B")
 _font = lru_cache(maxsize=48)(inputs.font)
 FRAME_ERRORS = (OSError, EOFError, ValueError, HTTPException, ParseError)
 
@@ -184,7 +184,7 @@ def _legend(image, draw, x, top, side, legend):
     draw.rectangle((x - 1, top - 1, x + bar_w, top + side), outline=INK, width=1)
 
 
-def _right_stat_line(kind, stats, zenith):
+def _right_stat_line(kind, stats, zenith, resolution=None):
     if kind in ("BD", "OTT"):
         if stats.get("Teye") is not None and stats.get("Tmin") is not None:
             return f"[Teye, Tmin] = ({stats['Teye']:.1f}, {stats['Tmin']:.1f}) °C"
@@ -203,10 +203,33 @@ def _right_stat_line(kind, stats, zenith):
         if stats.get("Tmin") is not None:
             return f"Tmin = {stats['Tmin']:.1f}°C | SZA = {zenith:.1f}°"
         return f"SZA = {zenith:.1f}°"
-    return f"SZA = {zenith:.1f}° | Res = 0.5km"
+    return f"SZA = {zenith:.1f}° | Res = {resolution:.1f}km"
 
 
-def render_png(path, product, scene, spec, center, storm, zenith, lat, lon, show_grid=False):
+def _band_tag(scene, kind, channels):
+    if scene.satellite == "GK2A":
+        if kind == "AWV":
+            return "WV063-073"
+        if kind in ("PVIS", "PVISB"):
+            return "SW038/IR105/123"
+        return channels[0]
+    if scene.satellite in ("FY4A", "FY4B"):
+        sep = "-" if kind == "AWV" else "/"
+        parts = (channels[0], channels[-1]) if kind == "AWV" else channels
+        return "C" + sep.join(c[1:] for c in parts)
+    return BAND_TAGS[kind]
+
+
+def _mode(scene, channels):
+    parts = []
+    for c in channels:
+        for part in scene.band_modes.get(c, scene.mode).split("/"):
+            if part and part not in parts:
+                parts.append(part)
+    return "/".join(parts)
+
+
+def render_png(path, product, scene, spec, center, storm, zenith, lat, lon, show_grid=False, channels=None):
     side = len(lat)
     left, top, bottom = 60, 70, 38
     right = 92 if product.legend else 22
@@ -214,11 +237,14 @@ def render_png(path, product, scene, spec, center, storm, zenith, lat, lon, show
     image = Image.new("RGB", (width, top + side + bottom), BACKGROUND)
     draw = ImageDraw.Draw(image)
     sat_name = SAT_NAMES.get(scene.satellite, scene.satellite)
-    left_top = f"{sat_name} {BAND_TAGS[spec.kind]} {spec.kind} ({scene.mode.upper()}, {spec.width_km}km)"
+    channels = channels or list(specs.channels(scene.satellite, spec.bands, scene.files).values())
+    tag = _band_tag(scene, spec.kind, channels)
+    left_top = f"{sat_name} {tag} {spec.kind} ({_mode(scene, channels).upper()}, {spec.width_km}km)"
     left_bottom = f"Time: {scene.utc.strftime('%Y/%m/%d %H:%M:%SZ')}"
     _label(draw, left, 24, left_top, 22, INK, anchor="lm", bold=True)
     _label(draw, left, 50, left_bottom, 19, INK, anchor="lm")
-    right_top = _right_stat_line(spec.kind, product.stats, zenith)
+    resolution = scene.resolution(channels[0]) if spec.kind in ("VIS", "EVIS") else None
+    right_top = _right_stat_line(spec.kind, product.stats, zenith, resolution)
     coords = f"{_degree(center[0], True, 2)}, {_degree(center[1], False, 2)}"
     if storm:
         name = storm.upper() if _latin_only(storm) else storm
@@ -266,17 +292,30 @@ def load_track(args):
                 points=sorted(points, key=lambda p: p["utc"]))
 
 
-def inspect_track(track):
+def _visible(center, utc, sat, scene=None):
+    if scene is not None:
+        return h5.on_disk(center, scene.sub_lon)
+    if sat in ("himawari", "auto") and utc >= inputs.START and inputs.hsd.on_disk(*center):
+        return True
+    return sat in ("gk2a", "auto") and utc >= h5.START and h5.on_disk(center, 128.2)
+
+
+def inspect_track(track, sat="himawari", scenes=()):
     if not track:
         raise ValueError("请指定 --storm 或 --track-stdin")
     points = track["points"]
-    disk = [p["utc"] for p in points if inputs.hsd.on_disk(p["lat"], p["lon"])
-            and specs.parse_utc(p["utc"]) >= inputs.START]
+
+    def visible(center, utc):
+        if scenes:
+            return any(_visible(center, utc, sat, s) for s in scenes)
+        return _visible(center, utc, sat)
+
+    disk = [p["utc"] for p in points if visible((p["lat"], p["lon"]), specs.parse_utc(p["utc"]))]
     example = None
     if disk:
         start, end = specs.parse_utc(disk[0]), specs.parse_utc(disk[-1])
         middle = start + (end-start)/2
-        example = _iso(middle) if inputs.hsd.on_disk(*track_center(track, middle)) else disk[len(disk)//2]
+        example = _iso(middle) if visible(track_center(track, middle), middle) else disk[len(disk)//2]
     return dict(storm=track.get("storm", ""), start_utc=points[0]["utc"], end_utc=points[-1]["utc"],
                 disk_start_utc=disk[0] if disk else None, disk_end_utc=disk[-1] if disk else None,
                 example_utc=example, track=track)
@@ -324,11 +363,11 @@ def _skip(skipped, reason):
     print(reason, file=sys.stderr, flush=True)
 
 
-def _resolve(center, track, requested, utc, skipped=None):
+def _resolve(center, track, requested, utc, skipped=None, *, sat="himawari", scene=None):
     center = tuple(center) if center else track_center(track, utc)
     if not (-90 <= center[0] <= 90 and -180 <= center[1] <= 360
-            and inputs.hsd.on_disk(*center)):
-        raise ValueError("图心坐标无效或超出向日葵可视圆盘")
+            and _visible(center, utc, sat, scene)):
+        raise ValueError("图心或时刻超出所选卫星的可用范围")
     z = inputs.solar_zenith(*center, utc)
     usable = []
     for spec in specs.expand_presets(requested, z):
@@ -341,26 +380,30 @@ def _resolve(center, track, requested, utc, skipped=None):
     return center, z, usable
 
 
-def scene_plan(center, track, requested, utc):
+def scene_plan(center, track, requested, utc, *, sat="himawari"):
     """预估缓存和下载共用同一套图心、昼夜与画幅规则，实际渲染时才报告跳过项。"""
-    center, _, usable = _resolve(center, track, requested, utc)
+    center, _, usable = _resolve(center, track, requested, utc, sat=sat)
     bands = {b for s in usable for b in s.bands}
     band_widths = {b: max(s.width_km for s in usable if b in s.bands) for b in bands}
     return center, bands, band_widths
 
 
 def _local_jobs(scenes, plan):
-    """R301 与全圆盘同名时，完整覆盖且波段齐全的机动域优先。"""
-    for t, group in groupby(scenes, key=lambda s: s.utc):
+    """同星同帧的局部域和全圆盘并存时，优先选择完整覆盖且波段齐全的局部域。"""
+    for (t, sat), group in groupby(scenes, key=lambda s: (s.utc, s.satellite)):
         choices = {s.mode: s for s in group}
         if len(choices) == 1:
             yield t, next(iter(choices.values()))
             continue
         center, bands, width = plan(t)
-        target = choices["Target"]
-        full = choices["FLDK"]
-        if bands and bands.issubset(target.files):
-            header = inputs.read_hsd_header(target.files[min(bands)][0])
+        target, full = (choices["LA"], choices["FD"]) if sat == "GK2A" else (choices["Target"], choices["FLDK"])
+        channels = set(specs.channels(sat, bands).values())
+        if channels and channels.issubset(target.files):
+            if sat == "GK2A":
+                probe = min(channels, key=lambda c: (c == "VI006", c))
+                header = h5.validate_gk(target.files[probe][0])
+            else:
+                header = inputs.read_hsd_header(target.files[min(bands)][0])
             max_width = max(width.values(), default=0) if isinstance(width, dict) else width
             if inputs.target_covers(header, center, max_width):
                 yield t, target
@@ -370,84 +413,121 @@ def _local_jobs(scenes, plan):
 
 def render_scene(args, scene, track, requested):
     skipped = []
-    center, z, usable = _resolve(args.center, track, requested, scene.utc, skipped)
+    center, z, usable = _resolve(args.center, track, requested, scene.utc, skipped, scene=scene)
     storm = args.storm_name or (track or {}).get("storm", "")
     groups = {}
     paths = {}
     for spec in usable:
-        missing = sorted(set(spec.bands) - scene.files.keys())
+        mapping = specs.channels(scene.satellite, spec.bands, scene.files)
+        missing = sorted(set(mapping.values()) - scene.files.keys())
         if missing:
-            _skip(skipped, f"缺少本地波段 {'、'.join(f'B{b:02d}' for b in missing)}，跳过 {spec.kind}")
+            names = "、".join(f"B{b:02d}" if isinstance(b, int) else b for b in missing)
+            _skip(skipped, f"缺少本地波段 {names}，跳过 {spec.kind}")
             continue
-        groups.setdefault((spec.width_km, side_pixels(spec)), []).append(spec)
+        groups.setdefault((spec.width_km, side_pixels(spec)), []).append((spec, mapping))
         paths[spec] = output_path(args.out_dir, storm, scene.utc, spec.kind, scene.satellite, spec.width_km)
     repeated = Counter(paths.values())
     records = {}
     for (width, side), group in groups.items():
         lat, lon, dx = make_grid(center, width, side)
         bands = {}
+        actual = {}
+        band_info = {}
         sun = None
-        for spec in group:
-            for b in spec.bands:
+        for spec, mapping in group:
+            for b, channel in mapping.items():
                 if b not in bands:
-                    bands[b] = inputs.sample_band_bilinear(scene.files[b], lat, lon)
+                    if isinstance(channel, int):
+                        bands[b] = inputs.sample_band_bilinear(scene.files[b], lat, lon)
+                        actual[b] = channel
+                    else:
+                        meta = {}
+                        bands[b], actual[b] = h5.sample_band(scene, channel, lat, lon, info=meta)
+                        if meta:
+                            band_info[actual[b]] = meta
             if 3 in spec.bands and sun is None:
                 sun = inputs.solar_zenith_grid(lat, lon, scene.utc).astype("f4")
             valid = np.isfinite(bands[13 if 13 in spec.bands else spec.bands[0]])
             if spec.kind == "AWV":
-                valid |= np.isfinite(bands[9]) | np.isfinite(bands[10])
+                for b in mapping:
+                    valid |= np.isfinite(bands[b])
             if not valid.any():
                 _skip(skipped, f"窗口内无有效像素，跳过 {spec.kind}")
                 continue
-            subset = {b: bands[b] for b in spec.bands}
+            subset = {b: bands[b] for b in mapping}
+            channels = [actual[b] for b in mapping]
+            spec_modes = {c: band_info[c]["mode"] for c in channels if c in band_info and "mode" in band_info[c]}
+            spec_res = {c: band_info[c]["resolution_km"] for c in channels
+                        if c in band_info and band_info[c].get("resolution_km") is not None}
+            view = replace(scene, band_modes={**scene.band_modes, **spec_modes},
+                           resolution_km={**scene.resolution_km, **spec_res}) if (spec_modes or spec_res) else scene
             product = recipes.render_recipe(spec.kind, subset, dx_km=dx, lat=lat, lon=lon, zenith=sun)
             if not args.no_coast:
                 recipes.overlay_coast(product.rgb, lat, lon, valid)
             path = paths[spec]
             if repeated[path] > 1:
                 path = path.with_stem(f"{path.stem}_{width}km")
-            render_png(path, product, scene, spec, center, storm, z, lat, lon, show_grid=args.grid)
+            render_png(path, product, view, spec, center, storm, z, lat, lon,
+                       show_grid=args.grid, channels=channels)
             records[spec] = dict(kind=spec.kind, width_km=width, path=str(path),
                                  stats=product.stats, utc=_iso(scene.utc), satellite=scene.satellite,
-                                 mode=scene.mode)
+                                 mode=_mode(view, channels), channels=channels,
+                                 resolution_km={c: view.resolution(c) for c in channels})
             del product, subset
         del bands, lat, lon, sun
     outputs = [records[s] for s in usable if s in records]
-    return dict(utc=_iso(scene.utc), satellite=scene.satellite, mode=scene.mode, center=center,
+    used_modes = []
+    for r in outputs:
+        for part in r["mode"].split("/"):
+            if part and part not in used_modes:
+                used_modes.append(part)
+    frame_mode = "/".join(used_modes) if used_modes else scene.mode
+    return dict(utc=_iso(scene.utc), satellite=scene.satellite, mode=frame_mode, center=center,
                 solar_zenith_deg=z, storm=storm, outputs=outputs, skipped=skipped,
                 output_pngs=[r["path"] for r in outputs])
 
 
 def run(args):
     if args.list_storms:
-        return inputs.hsd.active_storms(disk_only=True)
+        if args.sat == "himawari":
+            return inputs.hsd.active_storms(disk_only=True)
+        data = inputs.hsd.active_storms(disk_only=False)
+        storms = [row for row in data["storms"] if h5.on_disk(row["center"], 128.2)
+                  or (args.sat == "auto" and inputs.hsd.on_disk(*row["center"]))]
+        # 保留源站读取失败等提示，并给出筛选后的数量。
+        label = "GK-2A" if args.sat == "gk2a" else "葵花或 GK-2A"
+        status = f"{data.get('status', '')}（{label} 可视范围内 {len(storms)} 条）"
+        return dict(data, storms=storms, status=status)
     track = load_track(args)
-    if args.inspect_track:
-        return inspect_track(track)
-    if not args.center and not track:
-        raise ValueError("请提供 --center LAT LON 或气旋路径")
     # argparse 的 --specs 可变参数可能收进紧随其后的拖入路径。
     words = []
     for value in args.specs:
-        if value.lower().endswith((".dat", ".dat.bz2")) or Path(value).expanduser().is_dir():
+        if value.lower().endswith((".dat", ".dat.bz2", ".nc", ".hdf")) or Path(value).expanduser().is_dir():
             args.paths.append(value)
         elif words and (words[-1].endswith((",", "，")) or value.startswith((",", "，"))
                         or re.fullmatch(r"(?:e|w|wide|全景|\d+)(?:[,，].*)?", value, re.I)):
             words[-1] += " " + value
         else:
             words.append(value)
-    requested = specs.parse_specs(words)
-    latest = (args.utc or "latest").strip().lower() == "latest"
-    times = specs.expand_times(args.utc or "latest")
-
-    def plan(t):
-        return scene_plan(args.center, track, requested, t)
-
+    scenes = []
     if args.paths:
         paths = []
         for item in args.paths:
             paths.extend([item] if Path(item).expanduser().exists() else inputs.split_dragged_paths(item))
-        scenes = [s for s in inputs.local_scenes(paths) if not args.no_target or s.mode != "Target"]
+        scenes = inputs.local_scenes(paths, target=not args.no_target)
+    if args.inspect_track:
+        return inspect_track(track, args.sat, scenes)
+    if not args.center and not track:
+        raise ValueError("请提供 --center LAT LON 或气旋路径")
+    requested = specs.parse_specs(words or ["all"])
+    latest = (args.utc or "latest").strip().lower() == "latest"
+    seconds = {"himawari": 150, "gk2a": 120, "auto": 30}[args.sat]
+    times = specs.expand_times(args.utc or "latest", latest_seconds=seconds)
+
+    def plan(t):
+        return scene_plan(args.center, track, requested, t, sat="auto" if args.paths else args.sat)
+
+    if args.paths:
         if args.utc:
             wanted = {scenes[-1].utc} if latest and scenes else set(times)
             scenes = [s for s in scenes if s.utc in wanted]
@@ -463,11 +543,12 @@ def run(args):
             print(f"[{i}/{len(jobs)}] 正在处理 {_iso(t)}…", file=sys.stderr, flush=True)
         try:
             if scene is None:
-                scene = inputs.fetch_scene(t, plan, args.cache, target=not args.no_target, latest=latest)
-            if scene.utc in seen:
+                scene = h5.fetch_scene(t, plan, args.cache, sat=args.sat, target=not args.no_target, latest=latest)
+            key = scene.utc, scene.satellite
+            if key in seen:
                 continue
             frames.append(render_scene(args, scene, track, requested))
-            seen.add(scene.utc)
+            seen.add(key)
         except FRAME_ERRORS as exc:
             if len(jobs) == 1:
                 raise
@@ -483,8 +564,9 @@ def run(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="向日葵 8/9 AHI 云图")
-    parser.add_argument("paths", nargs="*", help="本地 HSD 文件或目录")
+    parser = argparse.ArgumentParser(description="向日葵 AHI、GK-2A AMI 和风云 AGRI 云图")
+    parser.add_argument("paths", nargs="*", help="本地 HSD、.nc、.HDF 文件或目录")
+    parser.add_argument("--sat", choices=("himawari", "gk2a", "auto"), default="himawari")
     parser.add_argument("--center", nargs=2, type=float, metavar=("LAT", "LON"))
     parser.add_argument("--storm", metavar="ID_OR_TRACK")
     parser.add_argument("--storm-name")

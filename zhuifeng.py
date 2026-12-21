@@ -17,6 +17,7 @@ from 微波制图.mw_specs import is_preset, parse_band, parse_specs, parse_widt
 ROOT = Path(__file__).resolve().parent
 MICROWAVE = ROOT / "微波制图"
 CLOUD = ROOT / "云图制图"
+CLOUD_SATS = {"himawari": "葵花 8/9", "gk2a": "GK-2A", "auto": "自动择优"}
 SAMPLE = MICROWAVE / "示例数据" / "AMSR2_海上对流_20260126T0244Z_89GHz.h5"
 
 
@@ -411,14 +412,14 @@ def cloud_request(command, *, track=None):
 def confirm_cloud_times(times, requested, center, track, options):
     if len(times) <= 12:
         return True
-    from 云图制图 import cloud_hd, cloud_inputs
+    from 云图制图 import cloud_hd, cloud_h5
 
     uncached = 0
     for t in times:
         try:
-            point, bands, width = cloud_hd.scene_plan(center, track, requested, t)
-            cached = cloud_inputs.is_slot_cached(t, bands, CLOUD / "缓存", target=not options.no_target,
-                                                 center=point, width=width)
+            point, bands, width = cloud_hd.scene_plan(center, track, requested, t, sat=options.sat)
+            cached = cloud_h5.is_slot_cached(t, bands, CLOUD / "缓存", sat=options.sat,
+                                             target=not options.no_target, center=point, width=width)
         except ValueError:
             # 不让单个越界时次阻断整轮，子进程会逐帧报告原因。
             continue
@@ -476,11 +477,11 @@ def cloud_history(command, options, continuous):
     data = cloud_request([*command, "--storm", value, "--inspect-track"])
     print(f"{data['storm']}  路径 UTC {data['start_utc']} 至 {data['end_utc']}")
     if not data["disk_start_utc"]:
-        raise ValueError("路径在向日葵圆盘内没有可用时段。")
-    print(f"向日葵圆盘内可用 UTC {data['disk_start_utc']} 至 {data['disk_end_utc']}，"
+        raise ValueError("路径在所选卫星可视圆盘内没有可用时段。")
+    print(f"卫星可视圆盘内可用 UTC {data['disk_start_utc']} 至 {data['disk_end_utc']}，"
           f"中点示例 {data['example_utc']}")
     prompt = ("目标 UTC 或 起~止@步长 / 起..止@步长（如 2026-10-29T06:00Z~18:00Z@1h，"
-              "也可用 @30m、@10m、@2.5m）" + ("，b 返回，q 退出" if continuous else "") + "：")
+              "也可用 @30m、@10m、@2.5m、@2m）" + ("，b 返回，q 退出" if continuous else "") + "：")
     while True:
         utc = input(prompt).strip()
         if utc.lower() in ("b", "q"):
@@ -503,7 +504,7 @@ def cloud_round(command, options, entry):
         return render_cloud(command, options, center=center, name=name, utc="latest")
     if entry == "3":
         fields = input("纬度 经度 [UTC 或 起~止@步长 / 起..止@步长]，例如 15 135 2026-10-29T06:00Z~08:00Z@10m"
-                       "（省略时间取最新）：").split(maxsplit=2)
+                       "（也可用 @2m，省略时间取最新）：").split(maxsplit=2)
         if len(fields) < 2:
             raise ValueError("请依次填写纬度、经度和可选的 UTC 时间。")
         return render_cloud(command, options, center=fields[:2], utc=fields[2] if len(fields) == 3 else "latest")
@@ -514,27 +515,40 @@ def cloud_round(command, options, entry):
     except OSError:
         single = False
     paths = [path] if single else [Path(p) for p in split_dragged_paths(entry)]
-    if not paths or not all(p.is_dir() or (p.is_file() and p.name.lower().endswith((".dat", ".dat.bz2")))
+    suffixes = (".dat", ".dat.bz2", ".nc", ".hdf")
+    if not paths or not all(p.is_dir() or (p.is_file() and p.name.lower().endswith(suffixes))
                             for p in paths):
-        raise ValueError("请检查拖入的 .DAT / .DAT.bz2 文件或目录是否存在。")
+        raise ValueError("请检查拖入的 .DAT / .DAT.bz2 / .nc / .HDF 文件或目录是否存在。")
     return render_cloud(command, options, paths=[str(p.resolve()) for p in paths])
 
 
 def run_cloud(options):
-    command = [sys.executable, str(CLOUD / "cloud_hd.py")]
+    modes = tuple(CLOUD_SATS)
     continuous = sys.stdin.isatty()
     first = True
     while True:
         hint = "输入 q 退出" if first else "直接回车或输入 q 退出"
-        entry = input("\n葵花 8/9 云图制图\n"
-                      "1 选择葵花圆盘内活跃气旋，3 手填经纬度和可选时间。\n"
+        entry = input(f"\n云图制图　当前在线卫星：{options.sat}（{CLOUD_SATS[options.sat]}）\n"
+                      "输入 s 切换在线卫星（himawari / gk2a / auto），也可输入 s gk2a 直接切换。\n"
+                      "1 选择卫星可视圆盘内活跃气旋，3 手填经纬度和可选时间。\n"
                       "4 输入 JMA / JTWC / NHC 历史编号或路径文件。\n"
-                      "也可拖入一个或多个 .DAT / .DAT.bz2 分段或文件夹。\n"
+                      "也可拖入一个或多个 .DAT / .DAT.bz2 / .nc / .HDF 文件或文件夹。\n"
                       f"{hint}。文件或选项：").strip()
         if entry.lower() == "q" or (not first and not entry):
             return 0
         first = False
         try:
+            parts = entry.lower().split(maxsplit=1)
+            if parts and parts[0] == "s":
+                mode = parts[1] if len(parts) == 2 else modes[(modes.index(options.sat)+1) % len(modes)]
+                if mode not in CLOUD_SATS:
+                    raise ValueError("在线卫星请选择 himawari、gk2a 或 auto。")
+                options.sat = mode
+                print(f"已切换至 {mode}（{CLOUD_SATS[mode]}）。")
+                continue
+            command = [sys.executable, str(CLOUD / "cloud_hd.py")]
+            if entry in ("1", "3", "4"):
+                command.extend(["--sat", options.sat])
             if entry == "4":
                 status = cloud_history(command, options, continuous)
                 if status == "q" or (status == "b" and not continuous):
@@ -564,6 +578,7 @@ def main(argv=None):
     mw.add_argument("--sensor", default="auto", help="仪器类型")
     mw.add_argument("--center", nargs=2, metavar=("LAT", "LON"), help="本地文件裁图中心")
     cloud = parser.add_argument_group("云图制图")
+    cloud.add_argument("--sat", choices=tuple(CLOUD_SATS), default="himawari", help="在线云图卫星")
     cloud.add_argument("--no-coast", action="store_true", help="不叠加海岸线")
     cloud.add_argument("--no-target", action="store_true", help="只使用全圆盘扫描")
     options = parser.parse_args(argv)
