@@ -377,7 +377,7 @@ class NRT(unittest.TestCase):
             fixture(path, 0, 12, 0)
             with h5py.File(path, "r+") as f:
                 f.move("S1", group)
-                f[group]["Quality"] = np.array([[1]*5, [0]*5])
+                f[group]["Quality"] = np.array([[-1]*5, [118]*5], dtype="i1")
                 if sensor == "AMSR2":
                     f.copy(group, "S6")
                     f["S6/Quality"][...] = 0

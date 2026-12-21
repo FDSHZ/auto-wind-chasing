@@ -85,11 +85,11 @@ class ReadSceneTests(unittest.TestCase):
                     g = f.create_group(group)
                     g["Latitude"], g["Longitude"] = LAT, LON
                     g["Tc"] = np.broadcast_to(np.arange(9)+200., (*LAT.shape, 9))
-                    g["Quality"] = [[0, 1, 0], [0, 0, 0]]
+                    g["Quality"] = [[0, -1, 1], [118, 2, 3]]
                 scene = read_scene(path, "H", band=band)
                 self.assertEqual(scene.instrument.frequency, freq)
                 np.testing.assert_array_equal(scene.horns[""]["H"], 200+index)
-                self.assertFalse(scene.horns[""]["valid"][0, 1])
+                np.testing.assert_array_equal(scene.horns[""]["valid"], [[True, False, True], [True, False, False]])
                 if sensor == "SSMIS":
                     with self.assertRaisesRegex(ValueError, "SSMIS 无 10 GHz 通道，请改选 37 或 91 GHz"):
                         read_scene(path, "H", band=10)
@@ -380,7 +380,7 @@ class ReadSceneTests(unittest.TestCase):
                     if main == low:
                         label += " 3) 89 GHz V-Pol 4) 89 GHz H-Pol"
                     g["Tc"].attrs["LongName"] = label
-                    g["Quality"] = [[0, 1, 0], [0, 0, 0]]
+                    g["Quality"] = [[0, 3, 1], [117, 0, 0]]
                     clock = g.create_group("ScanTime")
                     for name, value in zip(("Year", "Month", "DayOfMonth", "Hour", "Minute", "Second"),
                                            (2026, 12, 15, 15, 5, 31)):
@@ -392,7 +392,7 @@ class ReadSceneTests(unittest.TestCase):
                 np.testing.assert_array_equal(fields["lat"], LAT if low == main else LAT+1)
                 np.testing.assert_array_equal(fields["H"], 180.)
                 np.testing.assert_array_equal(fields["V"], 235.)
-                self.assertFalse(fields["valid"][0, 1])
+                np.testing.assert_array_equal(fields["valid"], [[True, False, True], [True, True, True]])
                 self.assertEqual(fields["scan_utc"][1], np.datetime64("2026-12-15T15:05:31"))
                 self.assertEqual(next(iter(scene.horns.values()))["H"][0, 0], 240.)
                 with h5py.File(path, "r+") as f:
@@ -468,7 +468,7 @@ class ReadSceneTests(unittest.TestCase):
                 tb.attrs["LongName"] = np.bytes_(label)
                 if key != "mwi":
                     tb.attrs["long_name"] = np.bytes_(label)
-                g["Quality"] = np.array([[0, -99, 1], [0, 0, 0]], dtype="i1")
+                g["Quality"] = np.array([[0, -99, 2], [1, 118, 3]], dtype="i1")
                 g["Quality"].attrs["_FillValue"] = np.array([-99], dtype="i1")
                 clock = g.create_group("ScanTime")
                 clock.create_dataset("nscan" + group[1], (0,), dtype=">f4")
@@ -485,7 +485,7 @@ class ReadSceneTests(unittest.TestCase):
             np.testing.assert_array_equal(fields["V"], 260)
             np.testing.assert_array_equal(fields["H"][0], 240)
             self.assertTrue(np.isnan(fields["H"][1, 2]))
-            np.testing.assert_array_equal(fields["valid"], [[1, 0, 0], [1, 1, 1]])
+            np.testing.assert_array_equal(fields["valid"], [[1, 0, 0], [1, 1, 0]])
             self.assertEqual(fields["scan_utc"][0], np.datetime64(time[:-1]))
             self.assertTrue(np.isnat(fields["scan_utc"][1]))
 

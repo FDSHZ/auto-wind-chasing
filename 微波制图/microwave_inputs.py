@@ -484,7 +484,10 @@ def read_pps(file, channel, instrument, time_utc, band=89):
         if times is not None:
             fields["scan_utc"] = times
         if "Quality" in group and group["Quality"].shape == fields["lat"].shape:
-            fields["valid"] = hdf_array(group["Quality"]) == 0
+            # GPM L1C keeps calibrated Tc on >=0 cautionary/corrected flags (e.g. 1 sun glint,
+            # 4/117/118 warm-load or cold-mirror intrusion corrections); reject <0 errors, 2 RFI, 3 bad geo.
+            quality = hdf_array(group["Quality"])
+            fields["valid"] = (quality >= 0) & (quality != 2) & (quality != 3)
         if pair:
             # GMI shares S1 navigation and flags between the two bands.
             auxiliary = fields.copy()
