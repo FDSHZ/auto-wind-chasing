@@ -9,7 +9,7 @@ import re
 import sys
 from urllib.error import HTTPError
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 from xml.etree import ElementTree
 
 import h5py
@@ -189,7 +189,14 @@ def crop_path(item, cache):
     path = cache / item.name
     if not path.is_file() or not h5py.is_hdf5(path):
         cache.mkdir(parents=True, exist_ok=True)
-        pps.save_download(urlopen(S3 + item.key, timeout=60), path, validate=h5py.is_hdf5)
+
+        def open_crop(start=0):
+            if start > 0:
+                request = Request(S3 + item.key, headers={"Range": f"bytes={start}-"})
+                return urlopen(request, timeout=60)
+            return urlopen(S3 + item.key, timeout=60)
+
+        pps.save_download(None, path, validate=h5py.is_hdf5, opener=open_crop)
     return path
 
 
@@ -616,7 +623,12 @@ def research_overpass(center, sensor, band, channel, radius, ref, lower, upper, 
             break
         resource = f"/gpmdata/{item.start:%Y/%m/%d}/1C/{item.name}"
         try:
-            pps.save_download(pps.pps_open(resource, research=True), path, validate=h5py.is_hdf5)
+            pps.save_download(
+                None, path, validate=h5py.is_hdf5,
+                opener=lambda start=0, _r=resource: (
+                    pps.pps_open(_r, research=True, start=start) if start > 0
+                    else pps.pps_open(_r, research=True)),
+            )
             scene = read_scene(path, channel, item.platform, band=band)
             hit = pps.measured(scene, center, channel, lower, upper, center_at=center_at)
             if hit and hit[0] <= radius:
@@ -706,8 +718,12 @@ def selected_file(item, ref, band, cache):
             chosen = research[0]
             cache.mkdir(parents=True, exist_ok=True)
             resource = f"/gpmdata/{day:%Y/%m/%d}/1C/{chosen.name}"
-            path = pps.save_download(pps.pps_open(resource, research=True), cache/chosen.name,
-                                     validate=h5py.is_hdf5)
+            path = pps.save_download(
+                None, cache/chosen.name, validate=h5py.is_hdf5,
+                opener=lambda start=0, _r=resource: (
+                    pps.pps_open(_r, research=True, start=start) if start > 0
+                    else pps.pps_open(_r, research=True)),
+            )
             return chosen, path, "PPS Research", [], False
     raise ValueError(f"PPS 目录未找到与 {item.name} 同轨的文件，请改选相邻过境。")
 

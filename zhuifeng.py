@@ -284,6 +284,17 @@ def microwave_jobs(command, entry, options):
     return local_args(entry, options)
 
 
+def job_label(args):
+    utc = args[args.index("--utc") + 1] if "--utc" in args and args.index("--utc") + 1 < len(args) else ""
+    overpass = (args[args.index("--overpass") + 1]
+                if "--overpass" in args and args.index("--overpass") + 1 < len(args) else "")
+    if utc and overpass:
+        return f"{utc} ({overpass})"
+    if overpass or utc:
+        return overpass or utc
+    return Path(args[0]).name
+
+
 def render_jobs(command, jobs, options, *, track=None):
     layout = "comparison" if options.comparison else "native"
     out_dir = MICROWAVE / "出图"
@@ -296,6 +307,8 @@ def render_jobs(command, jobs, options, *, track=None):
     print("\n正在生成微波图…", flush=True)
     requested = getattr(options, "spec_count", 1)
     for i, args in enumerate(jobs, 1):
+        if len(jobs) > 1 or "--overpass" in args:
+            print(f"[{i}/{len(jobs)}] 正在处理 {job_label(args)}…", flush=True)
         try:
             result = subprocess.run(
                 [*command, *args, *flags, "--layout", layout, "--zh", "--out-dir", str(out_dir)],

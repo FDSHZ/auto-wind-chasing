@@ -271,10 +271,86 @@ class NRT(unittest.TestCase):
             self.assertFalse(list(self.cache.glob("*.part")))
         short = io.BytesIO(b"bad")
         short.headers = {"Content-Length": "9"}
-        with patch.object(p, "pps_open", return_value=short), self.assertRaises(OSError):
+        with patch.object(p, "pps_open", side_effect=[short, *(OSError("down") for _ in range(4))]) as get, \
+                self.assertRaisesRegex(OSError, "可重跑续传"):
             p.download(p.parse_granule(SECOND), self.cache)
+        self.assertEqual(get.call_count, 5)
         self.assertFalse((self.cache/SECOND).exists())
+        self.assertEqual((self.cache/(SECOND + ".part")).read_bytes(), b"bad")
+        self.assertEqual(get.call_args_list[1], call("/text/1C/GMI/" + SECOND, start=3))
+
+    def test_download_range_resume_persist_and_validation_cleanup(self):
+        from http.client import IncompleteRead
+
+        class BrokenStream:
+            def __init__(self, first, partial, status=200, headers=None):
+                self.chunks = [first]
+                self.partial = partial
+                self.status = status
+                self.headers = headers or {}
+
+            def read(self, size=-1):
+                if self.chunks:
+                    return self.chunks.pop(0)
+                raise IncompleteRead(self.partial, 4)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        item = p.parse_granule(FIRST)
+        resource = "/text/1C/GMI/" + FIRST
+        # 1. Mid-stream IncompleteRead resumes automatically via 206 in the same call.
+        tail = io.BytesIO(b"fghi")
+        tail.status = 206
+        tail.headers = {"Content-Range": "bytes 5-8/9", "Content-Length": "4"}
+        first_stream = BrokenStream(b"abc", b"de", headers={"Content-Length": "9"})
+        with patch.object(p, "pps_open", side_effect=[first_stream, tail]) as get:
+            path = p.download(item, self.cache)
+        self.assertEqual(get.call_args_list, [call(resource), call(resource, start=5)])
+        self.assertEqual(path.read_bytes(), b"abcdefghi")
         self.assertFalse(list(self.cache.glob("*.part")))
+
+        # 2. Retry exhaustion preserves .part, and next call resumes to completion.
+        item2 = p.parse_granule(SECOND)
+        resource2 = "/text/1C/GMI/" + SECOND
+        part2 = self.cache / (SECOND + ".part")
+        with patch.object(p, "pps_open", side_effect=[
+                BrokenStream(b"123", b"", headers={"Content-Length": "7"}),
+                OSError("net"), OSError("net"), OSError("net"), OSError("net")]) as get:
+            with self.assertRaisesRegex(OSError, "可重跑续传"):
+                p.download(item2, self.cache)
+        self.assertEqual(get.call_count, 5)
+        self.assertEqual(part2.read_bytes(), b"123")
+        resumed = io.BytesIO(b"4567")
+        resumed.status = 206
+        resumed.headers = {"Content-Range": "bytes 3-6/7", "Content-Length": "4"}
+        with patch.object(p, "pps_open", return_value=resumed) as get:
+            path2 = p.download(item2, self.cache)
+        get.assert_called_once_with(resource2, start=3)
+        self.assertEqual(path2.read_bytes(), b"1234567")
+        self.assertFalse(part2.exists())
+
+        # 3. Complete download failing validate removes .part immediately.
+        item3 = p.parse_granule(MISS)
+        bad_full = io.BytesIO(b"<html>error</html>")
+        bad_full.status = 200
+        bad_full.headers = {"Content-Length": str(len(b"<html>error</html>"))}
+        with patch.object(p, "pps_open", return_value=bad_full), \
+                self.assertRaisesRegex(OSError, "HDF5"):
+            p.download(item3, self.cache, validate=lambda _: False)
+        self.assertFalse((self.cache / MISS).exists())
+        self.assertFalse((self.cache / (MISS + ".part")).exists())
+
+        # 4. pps_open sets Range header only when start > 0.
+        with patch.object(p, "pps_email", return_value="u@example.invalid"), \
+                patch.object(p, "urlopen") as send:
+            p.pps_open(resource)
+            self.assertIsNone(send.call_args.args[0].get_header("Range"))
+            p.pps_open(resource, start=128)
+            self.assertEqual(send.call_args.args[0].get_header("Range"), "bytes=128-")
 
     def test_download_fallback_only_on_404(self):
         item = p.parse_granule(FIRST)

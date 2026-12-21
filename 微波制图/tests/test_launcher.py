@@ -381,6 +381,8 @@ class Menu(unittest.TestCase):
         ]
         with redirect_stdout(StringIO()) as body:
             self.invoke(["4", "2420", "", "3,1-2", "89H w"], "--microwave")
+        self.assertIn("[1/3] 正在处理", body.getvalue())
+        self.assertIn("[3/3] 正在处理", body.getvalue())
         self.assertIn(f"成功 2 张，跳过 1 项，保存目录 {self.folder / '出图' / 'Test'}", body.getvalue())
         self.assertIn("[跳过 2/3]", self.errors.getvalue())
         commands = [c.args[0] for c in self.run.call_args_list[1:]]

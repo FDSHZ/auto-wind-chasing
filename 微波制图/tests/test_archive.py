@@ -550,6 +550,25 @@ class Archive(unittest.TestCase):
             self.fetch()
         self.assertFalse(list(self.cache.iterdir()))
 
+    def test_crop_resume_from_partial_file(self):
+        payload = crop_data()
+        split = len(payload) // 2
+        item = archive.parse_crop(crop())
+        part = self.cache / (item.name + ".part")
+        part.write_bytes(payload[:split])
+        tail = response(payload[split:])
+        tail.status = 206
+        tail.headers = {
+            "Content-Range": f"bytes {split}-{len(payload)-1}/{len(payload)}",
+            "Content-Length": str(len(payload) - split),
+        }
+        with patch.object(archive, "urlopen", return_value=tail) as get:
+            path = archive.crop_path(item, self.cache)
+        req = get.call_args.args[0]
+        self.assertEqual(req.get_header("Range"), f"bytes={split}-")
+        self.assertEqual(path.read_bytes(), payload)
+        self.assertFalse(part.exists())
+
     def test_unmocked_research_auth_with_fake_netrc(self):
         with (patch.object(pps, "ROOT", self.cache/"app"), patch.dict(pps.os.environ, {}, clear=True),
               patch.object(pps.netrc, "netrc") as net, patch.object(pps, "urlopen") as send):

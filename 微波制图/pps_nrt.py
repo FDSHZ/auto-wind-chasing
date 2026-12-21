@@ -2,14 +2,14 @@
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 import netrc
 import os
 from pathlib import Path
 import re
 import shlex
-from shutil import copyfileobj
-from tempfile import NamedTemporaryFile
+import sys
+import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -50,11 +50,18 @@ def pps_email():
     return value.lower()
 
 
-def pps_open(path, *, research=False):
+CHUNK_SIZE = 256 * 1024
+MAX_DOWNLOAD_ATTEMPTS = 5
+_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+def pps_open(path, *, research=False, start=0):
     email = pps_email()
     token = base64.b64encode(f"{email}:{email}".encode()).decode("ascii")
     request = Request((RESEARCH_BASE if research else BASE) + path)
     request.add_unredirected_header("Authorization", "Basic " + token)
+    if start > 0:
+        request.add_header("Range", f"bytes={start}-")
     return urlopen(request, timeout=60)
 
 
@@ -307,31 +314,186 @@ def download(item, cache, *, validate=None):
     resource = f"/1C/{item.folder}/{item.name}"
     if item.name.upper().startswith("1C-R."):
         resource = f"/1CR/{item.name}"
-    try:
-        response = pps_open("/text" + resource)
-    except HTTPError as error:
-        if error.code != 404:
-            raise
-        response = pps_open(resource)
-    return save_download(response, path, validate=validate)
+    target = {"prefix": "/text"}
+
+    def open_file(start=0):
+        kwargs = {"start": start} if start > 0 else {}
+        if target["prefix"]:
+            try:
+                return pps_open(target["prefix"] + resource, **kwargs)
+            except HTTPError as error:
+                if error.code != 404:
+                    raise
+                target["prefix"] = ""
+        return pps_open(resource, **kwargs)
+
+    return save_download(None, path, validate=validate, opener=open_file)
 
 
-def save_download(response, path, *, validate=None):
-    with response:
-        output = NamedTemporaryFile(dir=path.parent, suffix=".part", delete=False)
-        part = Path(output.name)
-        try:
-            with output:
-                copyfileobj(response, output)
-                size = response.headers.get("Content-Length")
-                if not output.tell() or (size and output.tell() != int(size)):
-                    raise OSError("微波文件下载不完整。")
+def _download_progress(name, done, total, session_start, started, last_print, *, force=False, end=False):
+    if not sys.stderr.isatty():
+        return last_print
+    now = time.monotonic()
+    if not force and not end and now - last_print < 0.25:
+        return last_print
+    elapsed = max(now - started, 1e-6)
+    speed_kb = (done - session_start) / 1024 / elapsed
+    if total:
+        pct = min(100.0, 100.0 * done / total)
+        line = f"\r  正在下载 {name}: {done/1048576:.1f} / {total/1048576:.1f} MB ({pct:.0f}%, {speed_kb:.0f} KB/s)"
+    else:
+        line = f"\r  正在下载 {name}: {done/1048576:.1f} MB ({speed_kb:.0f} KB/s)"
+    sys.stderr.write(line + ("\n" if end else ""))
+    sys.stderr.flush()
+    return now
+
+
+def _stream_into_part(current, part, start, *, validate, opener, reset_416, session_start, started, progress):
+    headers = getattr(current, "headers", None) or {}
+    status = getattr(current, "status", None)
+    if status is None:
+        status = getattr(current, "code", None)
+    total = None
+    mode = "wb"
+    if start > 0:
+        if status == 416:
+            return "reset_416", start, total, OSError("服务器拒绝 Range 续传（416）。"), False
+        if status == 206:
+            match = _RANGE_RE.match(str(headers.get("Content-Range", "")).strip())
+            if not match or int(match[1]) != start:
+                return "reset_416", start, total, OSError("服务器返回的 Content-Range 与续传偏移不符。"), False
+            mode = "ab"
+            total = None if match[3] == "*" else int(match[3])
+        elif status == 200:
+            start = 0
+            session_start = 0
+            mode = "wb"
+            size = headers.get("Content-Length")
+            total = int(size) if size else None
+        elif opener is not None:
+            return "retry", start, total, OSError("服务器未返回有效的 206 续传响应。"), False
+        else:
+            mode = "wb"
+            start = 0
+    else:
+        size = headers.get("Content-Length")
+        total = int(size) if size else None
+
+    done = start
+    interrupted = False
+    last_error = None
+    with open(part, mode) as output:
+        while True:
+            try:
+                chunk = current.read(CHUNK_SIZE)
+            except (IncompleteRead, OSError, HTTPException) as error:
+                if isinstance(error, IncompleteRead) and error.partial:
+                    output.write(error.partial)
+                    done += len(error.partial)
+                output.flush()
+                last_error = error
+                interrupted = True
+                break
+            if not chunk:
+                break
+            output.write(chunk)
+            done += len(chunk)
+            progress["last"] = _download_progress(
+                part.name[:-5], done, total, session_start, started, progress["last"])
+            progress["shown"] = progress["shown"] or sys.stderr.isatty()
+        output.flush()
+
+    if not interrupted and (total is None or done == total) and done > 0:
+        if progress["shown"] or sys.stderr.isatty():
+            progress["last"] = _download_progress(
+                part.name[:-5], done, total, session_start, started, progress["last"], force=True, end=True)
+            progress["shown"] = False
+        return "done", done, total, None, False
+    if not interrupted and done == 0:
+        part.unlink(missing_ok=True)
+        return "empty", 0, total, OSError("微波文件下载不完整。"), False
+    if not interrupted and total is not None and done < total:
+        last_error = OSError("连接提前断开。")
+    if done == 0:
+        part.unlink(missing_ok=True)
+    return "retry", done, total, last_error, mode == "wb"
+
+
+def save_download(response, path, *, validate=None, opener=None, max_attempts=MAX_DOWNLOAD_ATTEMPTS):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + ".part")
+    start = part.stat().st_size if opener is not None and part.is_file() else 0
+    session_start = start
+    started = time.monotonic()
+    progress = {"last": started, "shown": False}
+    reset_416 = False
+    attempts = 0
+    limit = max(1, max_attempts) if opener is not None else 1
+    last_error = None
+    last_total = None
+
+    while attempts < limit:
+        current = response
+        if opener is not None:
+            try:
+                current = opener(start)
+            except HTTPError as error:
+                if start > 0 and error.code == 416 and not reset_416:
+                    reset_416 = True
+                    part.unlink(missing_ok=True)
+                    start = session_start = 0
+                    continue
+                if start == 0 and attempts == 0:
+                    raise
+                if error.code in (401, 403, 404):
+                    if progress["shown"]:
+                        sys.stderr.write("\n")
+                        sys.stderr.flush()
+                    raise
+                last_error = error
+                attempts += 1
+                continue
+            except (OSError, HTTPException) as error:
+                if start == 0 and attempts == 0:
+                    raise
+                last_error = error
+                attempts += 1
+                continue
+
+        with current:
+            outcome, done, last_total, error, reset_session = _stream_into_part(
+                current, part, start, validate=validate, opener=opener,
+                reset_416=reset_416, session_start=session_start, started=started, progress=progress)
+        if reset_session:
+            session_start = 0
+        if outcome == "done":
             if validate and not validate(part):
+                part.unlink(missing_ok=True)
                 raise OSError("下载内容不是有效的 HDF5 / NetCDF4 文件，请检查数据源和账号权限。")
             part.replace(path)
-        finally:
+            return path
+        if outcome == "reset_416" and opener is not None and not reset_416:
+            reset_416 = True
             part.unlink(missing_ok=True)
-    return path
+            start = session_start = 0
+            continue
+        start = done
+        last_error = error
+        attempts += 1
+        if outcome == "empty" and opener is None:
+            break
+
+    if progress["shown"]:
+        sys.stderr.write("\n")
+        sys.stderr.flush()
+    if part.is_file() and part.stat().st_size:
+        cached_mb = part.stat().st_size / 1048576
+        raise OSError(
+            f"微波文件下载不完整（已缓存 {cached_mb:.1f} MB 到 {part.name}，可重跑续传）：{last_error}"
+        ) from last_error
+    part.unlink(missing_ok=True)
+    raise OSError(f"微波文件下载不完整：{last_error}") from last_error
 
 
 def scan_stamp(when):
