@@ -5,6 +5,7 @@ from importlib import import_module
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -60,17 +61,28 @@ def manual_args():
 
 
 def microwave_band(options):
-    choice = input("波段 89/91、37 或 10 GHz（回车默认 89/91）：").strip()
+    raw = input("波段 89/91（可填 89H / 89V / PCT，回车默认 89/91）、37 或 10 GHz：")
+    choice = "".join(raw.split()).upper()
     if choice in ("", "89", "91", "89/91"):
-        return 89
-    if choice in ("36", "36.5", "36.64", "36.75", "37", "37.0"):
-        band = 37
-    elif choice in ("10", "10.65", "10.7", "10.85"):
-        band = 10
-    else:
-        raise ValueError("请选择 89/91、37 或 10 GHz。")
-    options.comparison = False
-    return band
+        return 89, None
+    high = re.fullmatch(r"(?:89|91|89/91)?(H|V|PCT)", choice)
+    if high:
+        return 89, high[1]
+    low = re.fullmatch(r"(\d+(?:\.\d+)?)(H|V|PCT)?", choice)
+    if low:
+        freq, pol = low.groups()
+        if freq in ("36", "36.5", "36.64", "36.75", "37", "37.0"):
+            band = 37
+        elif freq in ("10", "10.65", "10.7", "10.85"):
+            band = 10
+        else:
+            band = None
+        if band is not None:
+            if pol in ("V", "PCT"):
+                raise ValueError("10 / 37 GHz 仅支持 H 极化。")
+            options.comparison = False
+            return band, "H"
+    raise ValueError("请选择 89/91（可选 H / V / PCT）、37 或 10 GHz。")
 
 
 def historical_args(command, options):
@@ -110,10 +122,10 @@ def historical_args(command, options):
         if not utc:
             raise ValueError("必须填写目标 UTC。")
     args.extend(["--utc", utc, "--storm-name", data["storm"]])
-    band = microwave_band(options)
+    band, channel = microwave_band(options)
     args.extend(["--band", str(band)])
-    if band != 89:
-        args.extend(["--channel", "H"])
+    if channel is not None:
+        args.extend(["--channel", channel])
     return args
 
 
@@ -127,12 +139,13 @@ def local_args(entry, options):
     sensor = options.sensor
     if sensor == "auto":
         sensor = input("仪器（回车自动，也可填 AMSR2、AMSR3、GMI、F16、F17、F18 或 MWI）：").strip() or "auto"
-    band = microwave_band(options)
+    band, channel = microwave_band(options)
     if band == 89:
         if not options.comparison:
             options.comparison = input("版式（回车用单幅色块图，输入 2 用四联诊断图）：").strip() == "2"
-        channel, width = ("H", "220") if options.comparison else ("PCT", "100")
-        channel = input(f"通道 H、V 或 PCT（回车默认 {channel}）：").strip().upper() or channel
+        default_channel, width = ("H", "220") if options.comparison else ("PCT", "100")
+        if channel is None:
+            channel = input(f"通道 H、V 或 PCT（回车默认 {default_channel}）：").strip().upper() or default_channel
     else:
         channel, width = "H", "600" if band == 10 else "500"
     width = input(f"画面宽度，单位 km（回车默认 {width}）：").strip() or width
@@ -173,9 +186,11 @@ def run_microwave(options):
     if entry in ("1", "3"):
         args = ["--nrt", "--sensor", options.sensor]
         args.extend(storm_args(command) if entry == "1" else manual_args())
-        band = microwave_band(options)
+        band, channel = microwave_band(options)
         if band != 89:
             args.extend(["--band", str(band), "--channel", "H"])
+        elif channel is not None:
+            args.extend(["--band", "89", "--channel", channel])
         if entry == "3":
             storm_name = input("气旋名称（可直接回车跳过）：").strip()
             if storm_name:

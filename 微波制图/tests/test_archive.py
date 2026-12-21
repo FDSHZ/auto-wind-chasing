@@ -512,8 +512,14 @@ class Archive(unittest.TestCase):
                              "（AMSR3/MWI 未入公开索引，可直接填 UTC 检索）。"
                              "输入目标 UTC（如 2024-10-29T12:30Z），或直接回车按序号选择："),
         }
-        for source, band, expected in ((None, "10.85", "10"), ("NOAA TC PRIMED", "36.75", "37"),
-                                       ("PPS Research", "", "89")):
+        for source, band, expected, channel in (
+            (None, "10.85h", "10", "H"),
+            ("NOAA TC PRIMED", "36.75", "37", "H"),
+            ("PPS Research", "", "89", None),
+            ("PPS Research", "89h", "89", "H"),
+            ("NOAA TC PRIMED", "91 V", "89", "V"),
+            (None, "pct", "89", "PCT"),
+        ):
             selection = ["1"] if source else []
             row = dict(utc=archive.iso(REF), sensor="gmi", name=CMR_GMI if source == "PPS Research" else crop(),
                        source=source)
@@ -535,14 +541,24 @@ class Archive(unittest.TestCase):
                     self.assertEqual(cmd[cmd.index("--overpass")+1], row["name"])
                 self.assertIn("--auto-center", cmd)
                 self.assertEqual("--overpass" in cmd, bool(selection))
-                if expected == "89":
+                if channel is None:
                     self.assertNotIn("--channel", cmd)
                 else:
-                    self.assertEqual(cmd[cmd.index("--channel")+1], "H")
+                    self.assertEqual(cmd[cmd.index("--channel")+1], channel)
                 for key, value in (("--band", expected), ("--storm-name", "2420-Test"),
                                    ("--utc", row["utc"]), ("--out-dir", str(ROOT/"出图"))):
                     self.assertEqual(cmd[cmd.index(key)+1], value)
                 preview.assert_called_once_with(Path("demo.png"))
+
+        row = dict(utc=archive.iso(REF), sensor="gmi", name=crop(), source="NOAA TC PRIMED")
+        listing = dict(storm="2420-Test", start=archive.iso(REF-2*HOUR), end=archive.iso(REF+3*HOUR),
+                       overpasses=[row])
+        with (patch("builtins.input", side_effect=["4", "2420", "", "1", "10V"]),
+              patch.object(sys.stdin, "isatty", return_value=False),
+              redirect_stdout(StringIO()), redirect_stderr(StringIO()) as err,
+              patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, json.dumps(listing)))):
+            self.assertEqual(zhuifeng.main(["--microwave"]), 1)
+            self.assertIn("仅支持 H 极化", err.getvalue())
 
     def test_far_cache_prefers_closer_remote_tc_primed_and_pps(self):
         far_crop = crop(time="160000")

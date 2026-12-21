@@ -180,7 +180,7 @@ class Menu(unittest.TestCase):
         path = self.folder / "观测.h5"
         path.touch()
         row = dict(source="JMA", id="12", name="A", utc="00Z", center=[10, 130])
-        for choice in ("10", "10.65", "10.7", "36", "36.5", "36.64", "37"):
+        for choice in ("10", "10H", "10.65", "10.7", "10.85h", "36", "36H", "36.5", "36.64", "36.75H", "37", "37 h"):
             band, width = ("10", "600") if choice.startswith("10") else ("37", "500")
             for answers in ([str(path), "", choice, "", "", ""], ["1", "1", choice], ["3", "10 130", choice, ""]):
                 with self.subTest(answers=answers):
@@ -199,6 +199,54 @@ class Menu(unittest.TestCase):
                         self.assertEqual(cmd[cmd.index(flag)+1], value)
                     if "--nrt" not in cmd:
                         self.assertEqual(cmd[cmd.index("--width-km")+1], width)
+
+        for bad in ("37V", "37PCT", "10v", "10 pct", "36.75V", "10.85PCT"):
+            with self.subTest(bad=bad):
+                self.run.side_effect = None
+                self.run.reset_mock()
+                self.invoke(["3", "10 130", bad], "--microwave", status=1)
+                self.assertIn("仅支持 H 极化", self.errors.getvalue())
+                self.run.assert_not_called()
+
+    def test_high_band_polarization_menus(self):
+        path = self.folder / "高频.h5"
+        path.touch()
+        row = dict(source="JTWC", id="12W", name="A", utc="00Z", center=[10, 130])
+        cases = (
+            ("89H", "H"), ("91 h", "H"), ("89/91H", "H"), ("h", "H"),
+            ("89V", "V"), ("91V", "V"), ("89/91 v", "V"), ("V", "V"),
+            ("89PCT", "PCT"), ("91 pct", "PCT"), ("89/91PCT", "PCT"), ("pct", "PCT"),
+        )
+        for choice, channel in cases:
+            with self.subTest(choice=choice):
+                self.run.side_effect = [
+                    subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(status="ok", storms=[row]))),
+                    subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(output_png=str(self.rendered)))),
+                ]
+                cmd1 = self.invoke(["1", "1", choice], "--microwave")
+                self.assertEqual(cmd1[cmd1.index("--band")+1], "89")
+                self.assertEqual(cmd1[cmd1.index("--channel")+1], channel)
+
+                self.run.side_effect = None
+                self.run.return_value.stdout = json.dumps(dict(output_png=str(self.rendered)))
+                cmd3 = self.invoke(["3", "10 130", choice, ""], "--microwave")
+                self.assertEqual(cmd3[cmd3.index("--band")+1], "89")
+                self.assertEqual(cmd3[cmd3.index("--channel")+1], channel)
+
+        # Local drag with explicit high-band polarization keeps layout & width prompts, skips channel prompt.
+        for choice, layout_ans, layout, width, channel in (
+            ("89H", "", "native", "100", "H"),
+            ("91V", "2", "comparison", "220", "V"),
+            ("PCT", "", "native", "100", "PCT"),
+        ):
+            with self.subTest(local_choice=choice, layout=layout):
+                self.run.side_effect = None
+                self.run.return_value.stdout = json.dumps(dict(output_png=str(self.rendered)))
+                cmd = self.invoke([str(path), "", choice, layout_ans, "", "", ""], "--microwave")
+                self.assertEqual(cmd[cmd.index("--layout")+1], layout)
+                self.assertEqual(cmd[cmd.index("--width-km")+1], width)
+                self.assertEqual(cmd[cmd.index("--channel")+1], channel)
+                self.assertNotIn("--band", cmd)
 
     def test_failures_skip_preview(self):
         self.invoke(["3", "12"], "--microwave", status=1)
