@@ -19,6 +19,8 @@ __pycache__/
 # Exclude local literature and large observation datasets
 *.pdf
 *.h5
+*.HDF
+*.hdf
 *.npz
 !微波制图/示例数据/*.h5
 !微波制图/示例数据/*.npz

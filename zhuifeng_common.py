@@ -1,4 +1,4 @@
-"""Desktop integration shared by the launcher and both standalone scripts."""
+"""Desktop integration shared by the launcher and the three module scripts."""
 import os
 from pathlib import PureWindowsPath
 import shlex
