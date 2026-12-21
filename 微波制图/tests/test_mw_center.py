@@ -329,6 +329,11 @@ class Center(unittest.TestCase):
             (exposed, ["--channel", "PCT"], ("PCT", 160, hd.NATIVE_RANGE)),
             (exposed, ["--channel", "V"], ("V", 160, hd.NATIVE_RANGE)),
             (exposed, ["--width-km", "160"], ("PCT", 160, hd.NATIVE_RANGE)),
+            (exposed, ["--width-km", "120"], ("H", 300, (220, 285))),
+            (exposed, ["--width-km", "120", "--smooth"], ("PCT", 120, hd.NATIVE_RANGE)),
+            (exposed, ["--smooth"], ("PCT", 160, hd.NATIVE_RANGE)),
+            (exposed, ["--width-km", "240"], ("PCT", 240, hd.NATIVE_RANGE)),
+            (exposed, ["--width-km", "1000"], ("PCT", 1000, hd.NATIVE_RANGE)),
             (exposed, ["--range", "150", "290"], ("PCT", 160, (150, 290))),
             (synthetic(18, 1), ["--auto-center"], ("PCT", 160, hd.NATIVE_RANGE)),
             (deep, [], ("PCT", 160, hd.NATIVE_RANGE)),
@@ -341,7 +346,8 @@ class Center(unittest.TestCase):
                   patch.object(hd, "render_native", return_value={}) as render, redirect_stdout(StringIO()) as body):
                 hd.main()
                 stats = json.loads(body.getvalue())
-                self.assertEqual(fetch.call_args.kwargs["width_km"], 160)
+                requested = float(flags[flags.index("--width-km")+1]) if "--width-km" in flags else 160
+                self.assertEqual(fetch.call_args.kwargs["width_km"], requested)
                 args = render.call_args.args[5]
                 self.assertEqual((stats["channel"], render.call_args.args[1], tuple(args.range)), expected)
                 if "--auto-center" not in flags:

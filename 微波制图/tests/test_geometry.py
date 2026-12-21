@@ -1,5 +1,7 @@
 from pathlib import Path
+import platform
 import sys
+from time import perf_counter
 import unittest
 from unittest.mock import patch
 
@@ -8,12 +10,91 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from microwave_hd import (LOW_PALETTES, LOW_RANGES, NATIVE_RANGE, Swath, add_native_labels, degree_label,
-                          draw_scan_cells,
+                          draw_scan_cells, scan_cells, smooth_scan_tb,
                           draw_geo_grid, draw_native_blocks, native_colors, native_extent,
                           native_samples, tangent, tick_degrees)
 
 
 class GeometryTests(unittest.TestCase):
+    def test_scan_cells_match_per_cell_rasterizer(self):
+        size = w, h = 111, 95
+        extent = native_extent(81, size)
+        u, v = np.meshgrid(np.arange(-40., 41., 6.), np.arange(-30., 31., 8.))
+        x, y = u + .15*v, v + .004*u**2
+        tb = 200. + u
+        tb[2, 4] = np.nan
+        swaths = [Swath(x, y, tb, "A"), Swath(x[:, ::-1]+2, y[:, ::-1]-3, tb, "B"),
+                  Swath(x, y, tb+10, "tie"),
+                  Swath(np.array([[0., 42.]]), np.array([[0., 0.]]), np.array([[99., 100.]]), "isolated")]
+        centers, expected, corners = (np.concatenate(parts) for parts in
+                                      zip(*(scan_cells(s, extent) for s in swaths)))
+        step = extent[0] / w
+        xs = (np.arange(w) + .5 - w/2)*step
+        ys = (np.arange(h) + .5 - h/2)*step
+        owner = np.full((h, w), -1)
+        best = np.full((h, w), np.inf)
+        for idx, ((x, y), quad) in enumerate(zip(centers, corners)):
+            quad = centers[idx] + 1.01*(quad - centers[idx])
+            left, bottom = quad.min(axis=0)
+            right, top = quad.max(axis=0)
+            if left == right and bottom == top:
+                col, row = int(np.floor(w/2 + x/step)), int(np.floor(h/2 - y/step))
+                if 0 <= col < w and 0 <= row < h:
+                    distance = (xs[col]-x)**2 + (ys[row]+y)**2
+                    if distance < best[row, col]:
+                        best[row, col], owner[row, col] = distance, idx
+                continue
+            a, b = np.searchsorted(xs, (left, right))
+            c, d = np.searchsorted(ys, (-top, -bottom))
+            px, py = xs[None, a:b], -ys[c:d, None]
+            edges = np.roll(quad, -1, axis=0) - quad
+            cross = (edges[:, 0, None, None]*(py-quad[:, 1, None, None])
+                     - edges[:, 1, None, None]*(px-quad[:, 0, None, None]))
+            inside = (cross >= 0).all(axis=0) | (cross <= 0).all(axis=0)
+            distance = (px-x)**2 + (py-y)**2
+            section = best[c:d, a:b]
+            better = inside & (distance < section)
+            section[better] = distance[better]
+            owner[c:d, a:b][better] = idx
+        values, actual = draw_scan_cells(swaths, extent, size)
+        np.testing.assert_array_equal(values, expected)
+        np.testing.assert_array_equal(actual, owner)
+        self.assertEqual(values[actual[h//2, w//2]], 99)
+
+    def test_wide_dual_scan_full_coverage_and_speed(self):
+        size = (990, 860)
+        extent = native_extent(1200, size)
+        u, v = np.meshgrid(np.arange(-640., 641., 5.), np.arange(-700., 701., 10.))
+        swaths = [Swath(u, v + .00036*u**2 + offset, 220 + u/50, horn)
+                  for horn, offset in (("A", 0), ("B", 5))]
+        times = []
+        for _ in range(3):
+            start = perf_counter()
+            values, owner = draw_scan_cells(swaths, extent, size)
+            times.append(perf_counter() - start)
+            self.assertGreater(len(values), 50000)
+            self.assertTrue((owner >= 0).all())
+        if sys.platform == "darwin" and platform.machine() == "arm64":
+            self.assertLess(min(times), .3)
+
+    def test_mask_normalization_and_zero_spill(self):
+        owner = np.full((9, 11), -1)
+        owner[:7, :8] = 0
+        owner[3, 3] = -1
+        owner[2, 4] = 1
+        covered = owner >= 0
+        # The kernel exceeds both dimensions. Edges and the hole must stay exact.
+        constant = smooth_scan_tb(np.array([210., 210.]), owner, 3.)
+        np.testing.assert_allclose(constant[covered], 210.)
+        np.testing.assert_array_equal(constant[~covered], 0.)
+        result = smooth_scan_tb(np.array([200., 250.]), owner, 1.)
+        np.testing.assert_array_equal(result[~covered], 0.)
+        y, x = np.indices(owner.shape)
+        for i, j in zip(*np.nonzero(covered)):
+            valid = covered & (abs(y-i) <= 3) & (abs(x-j) <= 3)
+            weights = np.exp(-.5*((y-i)**2 + (x-j)**2))*valid
+            self.assertAlmostEqual(result[i, j], 200 + 50*weights[2, 4]/weights.sum())
+
     def test_low_curved_cells_gap_and_quality_hole(self):
         u, v = np.meshgrid(np.arange(-40., 41., 8.), [-40., -30., -20., -10., 0., 10., 50., 60.])
         x, y = u+.2*v, v+.003*u**2

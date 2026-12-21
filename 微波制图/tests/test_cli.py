@@ -27,6 +27,75 @@ def text_mask(text, size):
 
 
 class CliSmokeTests(unittest.TestCase):
+    def test_panorama_switches_and_missing_scan_background(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        path, output = folder/"wide.npz", folder/"chart.png"
+        lon, lat = np.meshgrid(np.arange(-5, 6)*.05, [-.15, -.10, np.nan, .10, .15])
+        np.savez(path, sensor="GMI", lat_A=lat, lon_A=lon, H_A=np.where(lon < 0, 200., 245.),
+                 chart_center_latlon=[0., 0.])
+        for width, flags, smooth, panorama in (
+            (349, [], False, False), (350, [], True, True), (1000, [], True, True),
+            (1000, ["--no-smooth"], False, True), (240, ["--smooth"], True, True),
+        ):
+            argv = ["hd", str(path), "--width-km", str(width), "--out", str(output), *flags]
+            with (self.subTest(width=width, flags=flags), patch.object(sys, "argv", argv),
+                  patch.object(hd, "draw_geo_grid", return_value=[]),
+                  patch.object(hd, "add_native_labels", wraps=hd.add_native_labels) as labels,
+                  patch.object(hd, "smooth_scan_tb", wraps=hd.smooth_scan_tb) as blur,
+                  patch.object(hd, "project_scene", wraps=hd.project_scene) as project,
+                  redirect_stdout(StringIO()) as body):
+                hd.main()
+                stats = json.loads(body.getvalue())
+                self.assertIs(stats["smooth"], smooth)
+                self.assertEqual(project.call_args.kwargs["keep_scan_gaps"], panorama)
+                self.assertEqual(labels.called, not panorama)
+                self.assertEqual(blur.called, smooth)
+                if not panorama:
+                    continue
+                self.assertEqual(stats["value_labels"], 0)
+                with Image.open(output) as image:
+                    plot = np.array(image)[52:912, 88:1078]
+                background = (232, 236, 242) if smooth else (255, 255, 255)
+                np.testing.assert_array_equal(plot[430, 495], background)
+                np.testing.assert_array_equal(plot[20, 20], background)
+                if smooth:
+                    _, owner, sigma = blur.call_args.args
+                    self.assertAlmostEqual(sigma, .35 * 7.7 * 990 / width)
+                    np.testing.assert_array_equal((plot[1:-1, 1:-1] == background).all(axis=2),
+                                                  owner[1:-1, 1:-1] < 0)
+                else:
+                    colors = set(map(tuple, plot[400:460, 450:540].reshape(-1, 3)))
+                    self.assertEqual(colors, {background, *map(tuple, hd.native_colors([200, 245], hd.NATIVE_RANGE))})
+
+    def test_91_ghz_smoothing_and_low_band_opt_out(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        path = folder/"ssmis.npz"
+        lon, lat = np.meshgrid([-.1, 0., .1], [-.1, 0., .1])
+        np.savez(path, sensor="F18", lat_A=lat, lon_A=lon, H_A=np.full_like(lat, 220.),
+                 chart_center_latlon=[0., 0.])
+        for band, flags in (("91", []), ("37", ["--no-smooth"])):
+            argv = ["hd", str(path), "--band", band, "--width-km", "1000", "--out", str(folder/"out.png"), *flags]
+            with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body,
+                  patch.object(hd, "smooth_scan_tb", wraps=hd.smooth_scan_tb) as blur):
+                hd.main()
+                stats = json.loads(body.getvalue())
+                self.assertIs(stats["smooth"], band == "91")
+                self.assertEqual(stats["value_labels"], 0)
+                if band == "91":
+                    self.assertAlmostEqual(blur.call_args.args[2], .35 * 14.4 * 990 / 1000)
+                else:
+                    blur.assert_not_called()
+
+    def test_smooth_requires_high_native(self):
+        for flags in (["--band", "10"], ["--band", "37"], ["--channel", "36H"],
+                      ["--layout", "comparison"]):
+            argv = ["hd", "missing.h5", "--smooth", "--out", "unused", *flags]
+            with (self.subTest(flags=flags), patch.object(sys, "argv", argv),
+                  redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as exc):
+                hd.main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("仅支持 89/91 GHz 单幅图", err.getvalue())
+
     def test_low_band_titles_ticks_and_single_band_fallback(self):
         tmp = Path(self.enterContext(TemporaryDirectory()))
         path, output = tmp/"low.npz", tmp/"chart.png"

@@ -3,6 +3,7 @@ import argparse
 from datetime import datetime
 from importlib import import_module
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -61,13 +62,19 @@ def manual_args():
 
 
 def microwave_band(options):
-    raw = input("波段 89/91（可填 89H / 89V / PCT，回车默认 89/91）、37 或 10 GHz：")
+    raw = input("波段 89/91（可填 89H / 89V / PCT，回车默认 89/91）、37 或 10 GHz，可空格连填宽度如 89H w：")
+    width = None
+    # Keep 89 / 91 and separated polarization names together before splitting off a width.
+    raw = re.sub(r"\s*/\s*", "/", raw)
+    parts = raw.rsplit(maxsplit=1)
+    if len(parts) == 2 and parts[1].upper() not in ("H", "V", "PCT"):
+        raw, width = parts
     choice = "".join(raw.split()).upper()
     if choice in ("", "89", "91", "89/91"):
-        return 89, None
+        return 89, None, width
     high = re.fullmatch(r"(?:89|91|89/91)?(H|V|PCT)", choice)
     if high:
-        return 89, high[1]
+        return 89, high[1], width
     low = re.fullmatch(r"(\d+(?:\.\d+)?)(H|V|PCT)?", choice)
     if low:
         freq, pol = low.groups()
@@ -81,8 +88,42 @@ def microwave_band(options):
             if pol in ("V", "PCT"):
                 raise ValueError("10 / 37 GHz 仅支持 H 极化。")
             options.comparison = False
-            return band, "H"
+            return band, "H", width
     raise ValueError("请选择 89/91（可选 H / V / PCT）、37 或 10 GHz。")
+
+
+def microwave_width(band, default_width, *, allow_smooth=True, raw=None):
+    high = band in (89, 91)
+    if raw is None:
+        if high and allow_smooth:
+            raw = input(f"画面宽度 km（回车默认 {default_width} 眼墙细看；填 w 或 1000 画平滑全景，也可填任意宽度如 240）：")
+        else:
+            raw = input(f"画面宽度 km（回车默认 {default_width}）：")
+    value = "".join(raw.split()).lower() or str(default_width)
+    if value in ("w", "wide", "全景"):
+        value = "1000s"
+    flags = []
+    if value.endswith(("s", "p")):
+        if not high or not allow_smooth:
+            raise ValueError("w / 全景及 s、p 后缀仅支持 89/91 GHz 单幅图，低频或四联请填数字宽度。")
+        flags.append("--smooth" if value.endswith("s") else "--no-smooth")
+        value = value[:-1]
+    try:
+        width = float(value)
+    except ValueError:
+        raise ValueError("画面宽度须为正数，单位 km。") from None
+    if not math.isfinite(width) or width <= 0:
+        raise ValueError("画面宽度须为正数，单位 km。")
+    return ["--width-km", value, *flags]
+
+
+def online_microwave_args(options):
+    band, channel, raw = microwave_band(options)
+    args = ["--band", str(band)]
+    if channel is not None:
+        args.extend(["--channel", channel])
+    default = {89: 120, 37: 500, 10: 600}[band]
+    return args + microwave_width(band, default, allow_smooth=not options.comparison, raw=raw)
 
 
 def historical_args(command, options):
@@ -122,10 +163,7 @@ def historical_args(command, options):
         if not utc:
             raise ValueError("必须填写目标 UTC。")
     args.extend(["--utc", utc, "--storm-name", data["storm"]])
-    band, channel = microwave_band(options)
-    args.extend(["--band", str(band)])
-    if channel is not None:
-        args.extend(["--channel", channel])
+    args.extend(online_microwave_args(options))
     return args
 
 
@@ -139,16 +177,16 @@ def local_args(entry, options):
     sensor = options.sensor
     if sensor == "auto":
         sensor = input("仪器（回车自动，也可填 AMSR2、AMSR3、GMI、F16、F17、F18 或 MWI）：").strip() or "auto"
-    band, channel = microwave_band(options)
+    band, channel, raw = microwave_band(options)
     if band == 89:
         if not options.comparison:
-            options.comparison = input("版式（回车用单幅色块图，输入 2 用四联诊断图）：").strip() == "2"
-        default_channel, width = ("H", "220") if options.comparison else ("PCT", "100")
+            options.comparison = input("版式（回车用单幅图，输入 2 用四联诊断图）：").strip() == "2"
+        default_channel, width = ("H", 220) if options.comparison else ("PCT", 100)
         if channel is None:
             channel = input(f"通道 H、V 或 PCT（回车默认 {default_channel}）：").strip().upper() or default_channel
     else:
-        channel, width = "H", "600" if band == 10 else "500"
-    width = input(f"画面宽度，单位 km（回车默认 {width}）：").strip() or width
+        width = 600 if band == 10 else 500
+    width_args = microwave_width(band, width, allow_smooth=not options.comparison, raw=raw)
     center = options.center
     if not center:
         if options.auto_center:
@@ -163,8 +201,7 @@ def local_args(entry, options):
         if center and len(center) != 2:
             raise ValueError("请填写纬度和经度，坐标后只能追加「固定」或 lock。")
     storm_name = input("气旋名称（可直接回车跳过）：").strip()
-    args = [str(path.resolve()), "--sensor", sensor, "--width-km", width,
-            "--channel", channel]
+    args = [str(path.resolve()), "--sensor", sensor, *width_args, "--channel", channel]
     if storm_name:
         args.extend(["--storm-name", storm_name])
     if band != 89:
@@ -186,11 +223,7 @@ def run_microwave(options):
     if entry in ("1", "3"):
         args = ["--nrt", "--sensor", options.sensor]
         args.extend(storm_args(command) if entry == "1" else manual_args())
-        band, channel = microwave_band(options)
-        if band != 89:
-            args.extend(["--band", str(band), "--channel", "H"])
-        elif channel is not None:
-            args.extend(["--band", "89", "--channel", channel])
+        args.extend(online_microwave_args(options))
         if entry == "3":
             storm_name = input("气旋名称（可直接回车跳过）：").strip()
             if storm_name:
@@ -209,7 +242,7 @@ def run_microwave(options):
         args = local_args(entry, options)
     if entry not in ("", "2") and options.auto_center:
         args.append("--auto-center")
-    layout, name = ("comparison", "四联诊断") if options.comparison else ("native", "单幅色块")
+    layout, name = ("comparison", "四联诊断") if options.comparison else ("native", "单幅")
     out_dir = MICROWAVE / "出图"
     print(f"\n正在生成{name}图…", flush=True)
     result = subprocess.run(

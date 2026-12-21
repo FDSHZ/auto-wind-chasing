@@ -129,10 +129,11 @@ class Menu(unittest.TestCase):
             subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(status="ok", storms=[row]))),
             subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(output_png=str(self.rendered)))),
         ]
-        cmd = self.invoke(["1", "1", ""], "--microwave", "--sensor", "GMI")
+        cmd = self.invoke(["1", "1", "", ""], "--microwave", "--sensor", "GMI")
         self.assertEqual(self.run.call_args_list[0].args[0][-1], "--list-storms")
-        self.assertEqual(cmd[2:11], ["--nrt", "--sensor", "GMI", "--center", "-12", "153.2",
-                                     "--storm-name", "12W 测试", "--auto-center"])
+        self.assertEqual(cmd[2:15], ["--nrt", "--sensor", "GMI", "--center", "-12", "153.2",
+                                     "--storm-name", "12W 测试", "--band", "89", "--width-km", "120", "--auto-center"])
+        self.assertNotIn("--channel", cmd)
         self.assertEqual(cmd[-2:], ["--out-dir", str(self.folder / "出图")])
         self.preview.assert_called_once_with(self.rendered)
 
@@ -147,16 +148,66 @@ class Menu(unittest.TestCase):
         self.preview.assert_not_called()
 
     def test_manual(self):
-        cmd = self.invoke(["3", "-12 150", "", ""], "--microwave", "--no-auto-center")
+        cmd = self.invoke(["3", "-12 150", "", "", ""], "--microwave", "--no-auto-center")
+        self.assertEqual(cmd[cmd.index("--width-km")+1], "120")
         self.assertIn("latest", cmd)
         self.assertNotIn("--auto-center", cmd)
         self.assertNotIn("--storm-name", cmd)
         self.assertEqual(cmd[-2:], ["--out-dir", str(self.folder / "出图")])
-        cmd = self.invoke(["3", "15 135 2026-01-26T02:44Z", "91", "In-fa"],
+        cmd = self.invoke(["3", "15 135 2026-01-26T02:44Z", "91", "240", "In-fa"],
                           "--microwave", "--no-auto-center", "--auto-center")
         self.assertIn("2026-01-26T02:44Z", cmd)
         self.assertIn("--auto-center", cmd)
+        self.assertEqual(cmd[cmd.index("--width-km")+1], "240")
         self.assertEqual(cmd[cmd.index("--storm-name")+1], "In-fa")
+
+    def test_inline_and_separate_widths(self):
+        path = self.folder / "宽图.h5"
+        path.touch()
+        for choice, extra, band, channel, width, flag in (
+            ("89 / 91", [" w "], "89", None, "1000", "--smooth"),
+            ("89 H", ["240"], "89", "H", "240", None),
+            ("89H w", [], "89", "H", "1000", "--smooth"),
+            ("91 V WIDE", [], "89", "V", "1000", "--smooth"),
+            ("89 1000p", [], "89", None, "1000", "--no-smooth"),
+            ("PCT 240S", [], "89", "PCT", "240", "--smooth"),
+            ("37H 800", [], "37", "H", "800", None),
+            ("10 600", [], "10", "H", "600", None),
+        ):
+            with self.subTest(choice=choice):
+                cmd = self.invoke(["3", "10 130", choice, *extra, "风暴"], "--microwave")
+                self.assertEqual(cmd[cmd.index("--band")+1], band)
+                self.assertEqual(cmd[cmd.index("--channel")+1] if "--channel" in cmd else None, channel)
+                self.assertEqual(cmd[cmd.index("--width-km")+1], width)
+                self.assertEqual(cmd[cmd.index("--storm-name")+1], "风暴")
+                for opt in ("--smooth", "--no-smooth"):
+                    self.assertEqual(opt in cmd, flag == opt)
+        for answers, width, flag in (
+            (["89H 全景", ""], "1000", "--smooth"),
+            (["PCT", "", "240s"], "240", "--smooth"),
+            (["91V 1000p", ""], "1000", "--no-smooth"),
+            (["37H 800"], "800", None),
+            (["89H 240", "2"], "240", None),
+        ):
+            cmd = self.invoke([str(path), "", *answers, "", "风暴"], "--microwave")
+            self.assertEqual(cmd[cmd.index("--width-km")+1], width)
+            self.assertEqual(cmd[cmd.index("--storm-name")+1], "风暴")
+            if flag:
+                self.assertIn(flag, cmd)
+
+    def test_invalid_widths_and_styles(self):
+        for raw in ("0", "-120", "0s", "NaN", "inf", "abc"):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "正数"):
+                launcher.microwave_width(89, 120, raw=raw)
+        for band in (10, 37, 89):
+            for raw in ("w", "全景", "240s", "1000p"):
+                with self.subTest(band=band, raw=raw), self.assertRaisesRegex(ValueError, "单幅"):
+                    launcher.microwave_width(band, 120, allow_smooth=band != 89, raw=raw)
+        path = self.folder / "四联.h5"
+        path.touch()
+        self.invoke([str(path), "", "89H w", "2"], "--microwave", status=1)
+        self.run.assert_not_called()
+        self.assertIn("四联", self.errors.getvalue())
 
     def test_local(self):
         path = self.folder / "一个 文件.h5"
@@ -182,7 +233,8 @@ class Menu(unittest.TestCase):
         row = dict(source="JMA", id="12", name="A", utc="00Z", center=[10, 130])
         for choice in ("10", "10H", "10.65", "10.7", "10.85h", "36", "36H", "36.5", "36.64", "36.75H", "37", "37 h"):
             band, width = ("10", "600") if choice.startswith("10") else ("37", "500")
-            for answers in ([str(path), "", choice, "", "", ""], ["1", "1", choice], ["3", "10 130", choice, ""]):
+            for answers in ([str(path), "", choice, "", "", ""], ["1", "1", choice, ""],
+                            ["3", "10 130", choice, "", ""]):
                 with self.subTest(answers=answers):
                     if answers[0] == "1":
                         self.run.side_effect = [
@@ -197,8 +249,7 @@ class Menu(unittest.TestCase):
                     self.assertEqual(cmd[-2:], ["--out-dir", str(self.folder / "出图")])
                     for flag, value in (("--band", band), ("--layout", "native"), ("--channel", "H")):
                         self.assertEqual(cmd[cmd.index(flag)+1], value)
-                    if "--nrt" not in cmd:
-                        self.assertEqual(cmd[cmd.index("--width-km")+1], width)
+                    self.assertEqual(cmd[cmd.index("--width-km")+1], width)
 
         for bad in ("37V", "37PCT", "10v", "10 pct", "36.75V", "10.85PCT"):
             with self.subTest(bad=bad):
@@ -223,13 +274,15 @@ class Menu(unittest.TestCase):
                     subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(status="ok", storms=[row]))),
                     subprocess.CompletedProcess([], 0, stdout=json.dumps(dict(output_png=str(self.rendered)))),
                 ]
-                cmd1 = self.invoke(["1", "1", choice], "--microwave")
+                cmd1 = self.invoke(["1", "1", choice, "w"], "--microwave")
+                self.assertEqual(cmd1[cmd1.index("--width-km")+1], "1000")
+                self.assertIn("--smooth", cmd1)
                 self.assertEqual(cmd1[cmd1.index("--band")+1], "89")
                 self.assertEqual(cmd1[cmd1.index("--channel")+1], channel)
 
                 self.run.side_effect = None
                 self.run.return_value.stdout = json.dumps(dict(output_png=str(self.rendered)))
-                cmd3 = self.invoke(["3", "10 130", choice, ""], "--microwave")
+                cmd3 = self.invoke(["3", "10 130", choice, "", ""], "--microwave")
                 self.assertEqual(cmd3[cmd3.index("--band")+1], "89")
                 self.assertEqual(cmd3[cmd3.index("--channel")+1], channel)
 

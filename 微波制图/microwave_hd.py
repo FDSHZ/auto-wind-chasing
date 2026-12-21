@@ -516,39 +516,60 @@ def draw_scan_cells(swaths, extent, size):
     centers, values, corners = (np.concatenate(parts) for parts in zip(*cells))
     w, h = size
     step = extent[0] / w
-    owner = np.full((h, w), -1, dtype=np.int32)
-    best = np.full((h, w), np.inf)
+    owner = np.full(h*w, len(values), dtype=np.int32)
+    best = np.full(h*w, np.inf)
     xs = (np.arange(w) + .5 - w/2)*step
     ys = (np.arange(h) + .5 - h/2)*step
     # Slight overlap at curved and extrapolated edges avoids subpixel cracks.
     corners = centers[:, None] + 1.01*(corners - centers[:, None])
-    for idx, ((x, y), quad) in enumerate(zip(centers, corners)):
-        left, bottom = quad.min(axis=0)
-        right, top = quad.max(axis=0)
-        if left == right and bottom == top:
-            # A fully isolated sample can only locate one display pixel.
-            col, row = math.floor(w/2 + x/step), math.floor(h/2 - y/step)
-            if 0 <= col < w and 0 <= row < h:
-                distance = (xs[col]-x)**2 + (ys[row]+y)**2
-                if distance < best[row, col]:
-                    best[row, col], owner[row, col] = distance, idx
+    left, bottom = corners.min(axis=1).T
+    right, top = corners.max(axis=1).T
+    a, b = np.searchsorted(xs, (left, right))
+    c, d = np.searchsorted(ys, (-top, -bottom))
+    edges = np.roll(corners, -1, axis=1) - corners
+    # A fully isolated sample has four zero edges and locates just one pixel.
+    isolated = (left == right) & (bottom == top)
+    x, y = centers[isolated].T
+    col, row = np.floor(w/2 + x/step).astype(int), np.floor(h/2 - y/step).astype(int)
+    a[isolated], b[isolated] = col.clip(0, w), (col+1).clip(0, w)
+    c[isolated], d[isolated] = row.clip(0, h), (row+1).clip(0, h)
+
+    # Batch equal-sized bounding boxes, keeping the cell axis contiguous.
+    shape = (d-c)*(w+1) + (b-a)
+    order = np.argsort(shape)
+    keys, starts = np.unique(shape[order], return_index=True)
+    for key, group in zip(keys, np.split(order, starts[1:])):
+        height, width = divmod(key, w+1)
+        if not height or not width:
             continue
-        a, b = np.searchsorted(xs, (left, right))
-        c, d = np.searchsorted(ys, (-top, -bottom))
-        if a == b or c == d:
-            continue
-        px, py = xs[None, a:b], -ys[c:d, None]
-        # Either winding is possible on ascending and descending passes.
-        edges = np.roll(quad, -1, axis=0) - quad
-        cross = (edges[:, 0, None, None]*(py-quad[:, 1, None, None])
-                 - edges[:, 1, None, None]*(px-quad[:, 0, None, None]))
-        inside = (cross >= 0).all(axis=0) | (cross <= 0).all(axis=0)
-        distance = (px-x)**2 + (py-y)**2
-        section = best[c:d, a:b]
-        better = inside & (distance < section)
-        section[better] = distance[better]
-        owner[c:d, a:b][better] = idx
-    return values, owner
+        batch = max(1, 131072 // (height*width))
+        for start in range(0, len(group), batch):
+            idx = group[start:start+batch]
+            cols = a[idx] + np.arange(width)[None, :, None]
+            rows = c[idx] + np.arange(height)[:, None, None]
+            px, py = xs[cols], -ys[rows]
+            # Either winding is possible on ascending and descending passes.
+            positive = np.ones((height, width, len(idx)), dtype=bool)
+            negative = positive.copy()
+            for edge in range(4):
+                dx, dy = edges[idx, edge].T
+                qx, qy = corners[idx, edge].T
+                cross = dx*(py-qy) - dy*(px-qx)
+                positive &= cross >= 0
+                negative &= cross <= 0
+            inside = positive | negative
+            x, y = centers[idx].T
+            distance = ((px-x)**2 + (py-y)**2)[inside]
+            pixel = (rows*w + cols)[inside]
+            candidates = np.broadcast_to(idx, inside.shape)[inside]
+            # Reducing twice preserves the first sample on exact distance ties,
+            # even for overlapping horns processed in different shape groups.
+            owner[pixel[distance < best[pixel]]] = len(values)
+            np.minimum.at(best, pixel, distance)
+            nearest = distance == best[pixel]
+            np.minimum.at(owner, pixel[nearest], candidates[nearest])
+    owner[owner == len(values)] = -1
+    return values, owner.reshape(h, w)
 
 
 def degree_label(value, longitude):
@@ -677,6 +698,26 @@ def add_native_labels(plot, owner, samples, width, colors, cutoff):
     return count
 
 
+def smooth_scan_tb(values, owner, sigma_px):
+    """Filter brightness and coverage identically, keeping missing pixels empty."""
+    covered = owner >= 0
+    tb = np.zeros(owner.shape, dtype=float)
+    tb[covered] = values[owner[covered]]
+    radius = math.ceil(3 * sigma_px)
+    kernel = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma_px)**2)
+    kernel /= kernel.sum()
+
+    def convolve(line):
+        return np.convolve(np.pad(line, radius), kernel, mode="valid")
+
+    def blur(field):
+        horizontal = np.apply_along_axis(convolve, 1, field)
+        return np.apply_along_axis(convolve, 0, horizontal)
+
+    np.divide(blur(tb), blur(covered.astype(float)), out=tb, where=covered)
+    return tb
+
+
 def render_native(swaths, width, center, path, annotation, args, instrument=None):
     size = (990, 860)
     plot_w, plot_h = size
@@ -684,7 +725,8 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
     right, bottom = plot_x + plot_w - 1, plot_y + plot_h - 1
     extent = native_extent(width, size)
     low_band = args.band in LOW_BANDS
-    if low_band and args.tile_width == "sample":
+    profile = instrument or INSTRUMENTS["amsr2"]
+    if args.panorama or (low_band and args.tile_width == "sample"):
         values, owner = draw_scan_cells(swaths, extent, size)
     else:
         samples = np.concatenate([native_samples(s, extent, args.tile_width == "sample", instrument)
@@ -695,18 +737,25 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
     if not np.any(covered):
         raise ValueError("No usable native sample intersects this map. Check the center and swath.")
     palette = LOW_PALETTES.get(args.band, EXPOSED_PALETTE if args.exposed else NATIVE_PALETTE)
-    colors = native_colors(values, args.range, palette)
-    rgb = np.full((*owner.shape, 3), 255, dtype=np.uint8)
-    rgb[covered] = colors[owner[covered]]
+    if args.smooth:
+        sigma_km = max(2.0, 0.35 * max(profile.footprint))
+        tb = smooth_scan_tb(values, owner, sigma_km / (extent[0] / plot_w))
+        rgb = np.full((*owner.shape, 3), (232, 236, 242), dtype=np.uint8)
+        rgb[covered] = native_colors(tb[covered], args.range, palette)
+    else:
+        colors = native_colors(values, args.range, palette)
+        rgb = np.full((*owner.shape, 3), 255, dtype=np.uint8)
+        rgb[covered] = colors[owner[covered]]
     plot = Image.fromarray(rgb)
     ticks = draw_geo_grid(plot, extent, center)
     cutoff = None if args.no_labels else args.label_max
-    count = 0 if low_band else add_native_labels(plot, owner, samples, extent, colors, cutoff)
+    count = 0
+    if not low_band and not args.panorama:
+        count = add_native_labels(plot, owner, samples, extent, colors, cutoff)
 
     page = Image.new("RGB", (1200, 960), "white")
     page.paste(plot, (plot_x, plot_y))
     draw = ImageDraw.Draw(page)
-    profile = instrument or INSTRUMENTS["amsr2"]
     horn_pair = "".join(s.horn for s in swaths) if not low_band and profile.key in ("amsr2", "amsr3") else ""
     band = profile.band(args.channel)
     title = " ".join(filter(None, (profile.title, horn_pair, band)))
@@ -926,6 +975,8 @@ def main():
     parser.add_argument("--center", nargs=2, type=float, metavar=("LAT", "LON"),
                         help="override the automatic map center")
     parser.add_argument("--width-km", type=float)
+    parser.add_argument("--smooth", action=argparse.BooleanOptionalAction, default=None,
+                        help="89/91 GHz 实测单幅图平滑亮温，画宽达到 350 km 时默认开启")
     parser.add_argument("--step-km", type=float, default=1.0)
     parser.add_argument("--band", type=int, choices=(89, 91, 37, 10), default=89,
                         help="默认 89/91 GHz（按仪器识别），10/37 GHz 仅支持 H 单幅")
@@ -979,25 +1030,30 @@ def main():
     if args.channel in aliases:
         args.band, args.channel = aliases[args.channel], "H"
     low_band = args.band in LOW_BANDS
+    args.layout = args.layout or ("comparison" if args.demo and not low_band else "native")
+    native = args.layout == "native"
+    if args.smooth is True and (low_band or not native):
+        parser.error("--smooth 仅支持 89/91 GHz 单幅图。")
     if low_band:
         if args.channel not in (None, "H"):
             parser.error("10 / 37 GHz 仅支持 H 极化，请使用 --channel H。")
         if args.layout == "comparison":
             parser.error("10 / 37 GHz 仅支持 native 单幅版式。")
-        args.channel, args.layout, args.no_labels = "H", "native", True
+        args.channel, args.no_labels = "H", True
         if args.width_km is None:
             args.width_km = 600 if args.band == 10 else 500
         if args.range is None:
             args.range = LOW_RANGES[args.band]
     online = args.nrt or bool(args.storm)
     adaptive = (not low_band and online and args.channel is None
-                and args.width_km is None and args.range is None)
+                and args.width_km in (None, 120) and not args.smooth and args.range is None)
     args.exposed = False
     args.channel = args.channel or ("PCT" if online else "H")
-    args.layout = args.layout or ("comparison" if args.demo else "native")
-    native = args.layout == "native"
     if args.width_km is None:
         args.width_km = (160 if online else 100) if native else 200
+    args.panorama = (native and not low_band and not args.demo
+                     and (args.smooth is True or args.width_km >= 350))
+    args.smooth = args.panorama and args.smooth is not False
     if args.range is None:
         args.range = NATIVE_RANGE if native else (155, 280)
     if not (math.isfinite(args.step_km) and 0.25 <= args.step_km <= 10
@@ -1069,7 +1125,8 @@ def main():
                 args.exposed = True
                 args.channel, args.range, args.width_km = "H", EXPOSED_RANGE, 300
             swaths, center, center_source = project_scene(
-                scene.horns, scene.center, plot_center, args.channel, args.pct_theta, keep_scan_gaps=low_band)
+                scene.horns, scene.center, plot_center, args.channel, args.pct_theta,
+                keep_scan_gaps=low_band or args.panorama)
             if refined:
                 center_source = "mw_fix"
             elif args.storm:
@@ -1094,6 +1151,7 @@ def main():
             "channel": "simulated TB" if args.demo else args.channel,
             "pct_theta": args.pct_theta if not args.demo and args.channel == "PCT" else None,
             "layout": args.layout,
+            "smooth": args.smooth,
             "sensor": instrument.key,
             "product": scene.product if scene else "simulation",
             "frequency_ghz": instrument.frequency,

@@ -394,6 +394,8 @@ def search_settings(center, sensor, band, channel, width_km):
     if band in LOW_BANDS:
         channel = "H"
         radius = min(100.0, radius)
+    else:
+        radius = min(150.0, radius)
     if sensor not in ("auto", "ssmis", *SATELLITES):
         raise ValueError("仅支持 GMI、AMSR2、AMSR3、MWI、SSMIS 或 F16/F17/F18。")
     if not (-90 <= center[0] <= 90 and -180 <= center[1] <= 180):

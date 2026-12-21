@@ -45,6 +45,16 @@ def fixture(path, lat, hour, minute):
 
 
 class NRT(unittest.TestCase):
+    def test_width_search_radius(self):
+        for band in (89, 91, 37, 10):
+            for width, high_radius in ((100, 75), (160, 75), (240, 108), (300, 135),
+                                       (350, 150), (1000, 150), (1400, 150)):
+                with self.subTest(band=band, width=width):
+                    _, channel, radius = p.search_settings((0, 0), "auto", band, "PCT", width)
+                    low = band in (10, 37)
+                    self.assertEqual(channel, "H" if low else "PCT")
+                    self.assertEqual(radius, min(100, high_radius) if low else high_radius)
+
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

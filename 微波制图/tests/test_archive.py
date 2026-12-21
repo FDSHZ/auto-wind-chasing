@@ -512,20 +512,20 @@ class Archive(unittest.TestCase):
                              "（AMSR3/MWI 未入公开索引，可直接填 UTC 检索）。"
                              "输入目标 UTC（如 2024-10-29T12:30Z），或直接回车按序号选择："),
         }
-        for source, band, expected, channel in (
-            (None, "10.85h", "10", "H"),
-            ("NOAA TC PRIMED", "36.75", "37", "H"),
-            ("PPS Research", "", "89", None),
-            ("PPS Research", "89h", "89", "H"),
-            ("NOAA TC PRIMED", "91 V", "89", "V"),
-            (None, "pct", "89", "PCT"),
+        for source, band, width_input, expected, channel, width in (
+            (None, "10.85h", [""], "10", "H", "600"),
+            ("NOAA TC PRIMED", "36.75", ["800"], "37", "H", "800"),
+            ("PPS Research", "", [""], "89", None, "120"),
+            ("PPS Research", "89h w", [], "89", "H", "1000"),
+            ("NOAA TC PRIMED", "91 V", ["240"], "89", "V", "240"),
+            (None, "pct", ["1000p"], "89", "PCT", "1000"),
         ):
             selection = ["1"] if source else []
             row = dict(utc=archive.iso(REF), sensor="gmi", name=CMR_GMI if source == "PPS Research" else crop(),
                        source=source)
             listing = dict(storm="2420-Test", start=archive.iso(REF-2*HOUR), end=archive.iso(REF+3*HOUR),
                            overpasses=[row] if selection else [])
-            answers = ["4", "2420", "" if selection else row["utc"], *selection, band]
+            answers = ["4", "2420", "" if selection else row["utc"], *selection, band, *width_input]
             with (patch("builtins.input", side_effect=answers) as ask, patch.object(sys.stdin, "isatty", return_value=False),
                   patch.object(zhuifeng, "open_preview") as preview, redirect_stdout(StringIO()) as buf,
                   patch.object(subprocess, "run", side_effect=[
@@ -540,6 +540,9 @@ class Archive(unittest.TestCase):
                     self.assertIn(f"1 {row['utc']} GMI {row['name']}", buf.getvalue())
                     self.assertEqual(cmd[cmd.index("--overpass")+1], row["name"])
                 self.assertIn("--auto-center", cmd)
+                self.assertEqual(cmd[cmd.index("--width-km")+1], width)
+                self.assertEqual("--smooth" in cmd, band == "89h w")
+                self.assertEqual("--no-smooth" in cmd, width_input == ["1000p"])
                 self.assertEqual("--overpass" in cmd, bool(selection))
                 if channel is None:
                     self.assertNotIn("--channel", cmd)
