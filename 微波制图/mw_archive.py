@@ -33,7 +33,7 @@ def iso(when):
     return when.isoformat().replace("+00:00", "Z")
 
 
-def load_track(value):
+def load_track(value, *, track=None):
     directory = str(Path(__file__).resolve().parents[1] / "自动德法")
     sys.path.insert(0, directory)
     try:
@@ -42,7 +42,7 @@ def load_track(value):
         sys.path.pop(0)
     # A file can have an ATCF-looking name or contain a b-deck. Neither is an online ID.
     number = None if Path(value).expanduser().is_file() else normalize_storm_number(value)
-    return replay_track(value), number
+    return (track if track is not None else replay_track(value)), number
 
 
 def bounds(track):
@@ -265,7 +265,23 @@ def list_overpasses(track, number, sensor="auto", band=89, cache=pps.CACHE):
     return list_pps(track, sensor, band, cache)
 
 
-def try_crops(items, track, number, cache, ref, lower, upper, channel, band, radius):
+def locked_channel(path, platform, center, lower, upper, choices, **timing):
+    """Try other requested channels on this file only. Never change orbit or relax distance limits."""
+    for band, channel, radius in choices:
+        try:
+            scene = read_scene(path, channel, platform, band=band)
+        except (KeyError, ValueError):
+            if (band, channel, radius) == choices[-1]:
+                raise
+            continue
+        hit = pps.measured(scene, center, channel, lower, upper, **timing)
+        if hit is not None:
+            return scene, hit, band, channel, radius
+        del scene
+    raise ValueError("所选过境在目标时段内无有效亮温像元或扫描时间，请改选相邻过境。")
+
+
+def try_crops(items, track, number, cache, ref, lower, upper, channel, band, radius, *, choices=None):
     verdict = {}
     for item in sorted(items, key=lambda c: (abs(c.when-ref), c.stage, c.name)):
         try:
@@ -278,8 +294,12 @@ def try_crops(items, track, number, cache, ref, lower, upper, channel, band, rad
             path = crop_path(item, cache)
             if not storm_id(number) and not matches_storm(path, center):
                 continue
-            scene = read_scene(path, channel, item.platform, band=band)
-            hit = pps.measured(scene, center, channel, lower, upper, overpass_time=item.when)
+            if choices:
+                scene, hit, _, _, radius = locked_channel(path, item.platform, center, lower, upper,
+                                                          choices, overpass_time=item.when)
+            else:
+                scene = read_scene(path, channel, item.platform, band=band)
+                hit = pps.measured(scene, center, channel, lower, upper, overpass_time=item.when)
             if hit and hit[0] <= radius:
                 return pps.Overpass(scene, [path], iso(item.when), hit[0], "NOAA TC PRIMED")
         except READ_ERRORS as error:
@@ -692,17 +712,22 @@ def selected_file(item, ref, band, cache):
     raise ValueError(f"PPS 目录未找到与 {item.name} 同轨的文件，请改选相邻过境。")
 
 
-def selected_pps(item, track, center, sensor, band, channel, radius, ref, lower, upper, cache, center_at):
+def selected_pps(item, track, center, sensor, band, channel, radius, ref, lower, upper, cache, center_at,
+                 *, choices=None):
     first, last = bounds(track)
     track_low, track_high = max(lower, first-GRACE), min(upper, last+GRACE)
     sel_low, sel_high = max(track_low, item.start), min(track_high, item.end)
     if not accepts(item.platform, sensor, band) or not sel_low <= ref <= sel_high:
         raise ValueError("指定的 PPS 过境与目标 UTC、路径、仪器或波段不符。")
     chosen, path, source, pool, remote = selected_file(item, ref, band, cache)
-    scene = read_scene(path, channel, item.platform, band=band)
-    hit = pps.measured(scene, center, channel, sel_low, sel_high, center_at=center_at)
-    if hit is None:
-        raise ValueError("所选 PPS 过境在目标时段内无有效亮温像元或扫描时间，请改选相邻过境。")
+    if choices:
+        scene, hit, band, channel, radius = locked_channel(path, item.platform, center, sel_low, sel_high,
+                                                           choices, center_at=center_at)
+    else:
+        scene = read_scene(path, channel, item.platform, band=band)
+        hit = pps.measured(scene, center, channel, sel_low, sel_high, center_at=center_at)
+        if hit is None:
+            raise ValueError("所选 PPS 过境在目标时段内无有效亮温像元或扫描时间，请改选相邻过境。")
     km, when = hit
     if km > radius:
         advice = "请改选相邻过境" if band in LOW_BANDS and radius >= 100 else "请改选相邻过境或调大 --width-km"
@@ -716,6 +741,7 @@ def selected_pps(item, track, center, sensor, band, channel, radius, ref, lower,
             ordered = sorted([chosen, *extra], key=lambda f: f.start)
             paths = [path if f == chosen else (pps.download(f, cache, validate=h5py.is_hdf5) if remote else cache/f.name)
                      for f in ordered]
+            del scene
             scene = concat_scenes([read_scene(p, channel, item.platform, band=band) for p in paths])
             joined_low = max(track_low, ordered[0].start)
             joined_high = min(track_high, ordered[-1].end)
@@ -730,7 +756,8 @@ def selected_pps(item, track, center, sensor, band, channel, radius, ref, lower,
 
 
 def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None, width_km=160.0,
-                   channel="PCT", cache=pps.CACHE, band=89, track=None, number=None, overpass=None):
+                   channel="PCT", cache=pps.CACHE, band=89, track=None, number=None, overpass=None,
+                   locked_specs=()):
     """Search cached observations, public crops, recent NRT and finally PPS Research."""
     cache = Path(cache)
     if overpass and (not track or utc == "latest"):
@@ -739,7 +766,21 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None, wi
         # Live mode needs a fresh listing to discover passes newer than the cached one.
         return pps.fetch_overpass(center, utc=utc, sensor=sensor, window_hours=window_hours,
                                   width_km=width_km, channel=channel, cache=cache, band=band)
-    sensor, channel, radius = pps.search_settings(center, sensor, band, channel, width_km)
+    choices = []
+    if overpass and locked_specs:
+        item = pps.parse_granule(overpass) or parse_crop(overpass)
+        if item:
+            for b, pol, width in [(band, channel, width_km), *locked_specs]:
+                if not accepts(item.platform, sensor_key(sensor), b):
+                    continue
+                _, pol, limit = pps.search_settings(center, sensor, b, pol, width)
+                if not any((b, pol) == c[:2] for c in choices):
+                    choices.append((b, pol, limit))
+    if choices:
+        sensor = sensor_key(sensor)
+        band, channel, radius = choices[0]
+    else:
+        sensor, channel, radius = pps.search_settings(center, sensor, band, channel, width_km)
     if track and window_hours is None:
         window_hours = 6
     ref, lower, upper = pps.time_window(utc, window_hours)
@@ -748,13 +789,14 @@ def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None, wi
         granule = pps.parse_granule(overpass)
         if granule:
             return selected_pps(granule, track, center, sensor, band, channel, radius, ref, lower,
-                                upper, cache, center_at)
+                                upper, cache, center_at, choices=choices)
         item = parse_crop(overpass)
         ident = storm_id(number)
         if (not item or item.when != ref or not accepts(item.platform, sensor, band)
                 or (ident and item.storm != ident) or (number and not ident and not item.storm.startswith("WP"))):
             raise ValueError("指定的 TC PRIMED 过境与气旋、时刻、仪器或波段不符。")
-        result = try_crops([item], track, number, cache, ref, lower, upper, channel, band, radius)
+        result = try_crops([item], track, number, cache, ref, lower, upper, channel, band, radius,
+                           choices=choices)
         if not result:
             raise ValueError("所选 TC PRIMED 过境未通过路径或亮温覆盖核验，请选择其他过境。")
         return result

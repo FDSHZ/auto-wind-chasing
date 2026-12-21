@@ -3,7 +3,7 @@ import argparse
 from datetime import datetime
 from importlib import import_module
 import json
-import math
+from copy import copy
 import os
 from pathlib import Path
 import re
@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 from zhuifeng_common import open_preview, split_dragged_paths
+from 微波制图.mw_specs import is_preset, parse_band, parse_specs, parse_width
 
 ROOT = Path(__file__).resolve().parent
 MICROWAVE = ROOT / "微波制图"
@@ -61,36 +62,19 @@ def manual_args():
     return ["--center", *fields[:2], "--utc", fields[2] if len(fields) == 3 else "latest"]
 
 
-def microwave_band(options):
-    raw = input("波段 89/91（默认，可填 89H / 89V / PCT）、37、37color / 37c 或 10 GHz，可连填宽度如 37c 500p：")
-    width = None
-    # Keep 89 / 91 and separated polarization names together before splitting off a width.
-    raw = re.sub(r"\s*/\s*", "/", raw)
-    parts = raw.rsplit(maxsplit=1)
-    if len(parts) == 2 and parts[1].upper() not in ("H", "V", "PCT", "COLOR", "C", "RGB"):
-        raw, width = parts
-    choice = "".join(raw.split()).upper()
-    if choice in ("", "89", "91", "89/91"):
-        return 89, None, width
-    high = re.fullmatch(r"(?:89|91|89/91)?(H|V|PCT)", choice)
-    if high:
-        return 89, high[1], width
-    low = re.fullmatch(r"(\d+(?:\.\d+)?)(H|V|PCT|COLOR|C|RGB)?", choice)
-    if low:
-        freq, pol = low.groups()
-        if freq in ("36", "36.5", "36.64", "36.75", "37", "37.0"):
-            band = 37
-        elif freq in ("10", "10.65", "10.7", "10.85"):
-            band = 10
-        else:
-            band = None
-        if band is not None:
-            color = band == 37 and pol in ("COLOR", "C", "RGB")
-            if pol not in (None, "H") and not color:
-                raise ValueError("10 GHz 仅支持 H 极化，37 GHz 仅支持 H 极化或 37COLOR。")
-            options.comparison = False
-            return band, "COLOR" if color else "H", width
-    raise ValueError("请选择 89/91（可选 H / V / PCT）、37、37color 或 10 GHz。")
+def microwave_band(options, *, online):
+    raw = input("波段 89/91（默认，可填 89H / 89V / PCT）、37、37c 或 10 GHz，"
+                "多图用逗号分隔如 89H w, 37c，或填 all / 套图 240：")
+    items = re.split("[,，]", raw)
+    if len(items) > 1 or is_preset(raw):
+        specs, anchor = parse_specs(items, online=online)
+        options.comparison = False
+        options.spec_count = len(specs)
+        return ["--anchor-band", str(anchor), "--specs", *map(str, specs)]
+    band, channel, width = parse_band(raw)
+    if band != 89:
+        options.comparison = False
+    return band, channel, width
 
 
 def microwave_width(band, default_width, *, channel=None, allow_smooth=True, raw=None):
@@ -103,26 +87,16 @@ def microwave_width(band, default_width, *, channel=None, allow_smooth=True, raw
             raw = input(f"画面宽度 km（回车默认 {default_width} 眼墙细看；填 w 或 1000 画平滑全景，也可填任意宽度如 240）：")
         else:
             raw = input(f"画面宽度 km（回车默认 {default_width}）：")
-    value = "".join(raw.split()).lower() or str(default_width)
-    if value in ("w", "wide", "全景"):
-        value = "1000s"
-    flags = []
-    if value.endswith(("s", "p")):
-        if not allow_smooth:
-            raise ValueError("w / 全景及 s、p 后缀仅支持 89/91 GHz 单幅图和 37COLOR，10H、37H 或四联请填数字宽度。")
-        flags.append("--smooth" if value.endswith("s") else "--no-smooth")
-        value = value[:-1]
-    try:
-        width = float(value)
-    except ValueError:
-        raise ValueError("画面宽度须为正数，单位 km。") from None
-    if not math.isfinite(width) or width <= 0:
-        raise ValueError("画面宽度须为正数，单位 km。")
-    return ["--width-km", value, *flags]
+    value, style = parse_width(raw, default_width, allow_smooth)
+    flags = {"s": ["--smooth"], "p": ["--no-smooth"], "": []}
+    return ["--width-km", value, *flags[style]]
 
 
 def online_microwave_args(options):
-    band, channel, raw = microwave_band(options)
+    selection = microwave_band(options, online=True)
+    if isinstance(selection, list):
+        return selection
+    band, channel, raw = selection
     args = ["--band", str(band)]
     if channel is not None:
         args.extend(["--channel", channel])
@@ -130,7 +104,33 @@ def online_microwave_args(options):
     return args + microwave_width(band, default, channel=channel, allow_smooth=not options.comparison, raw=raw)
 
 
-def historical_args(command, options):
+def overpass_indices(choice, count):
+    if choice.strip().lower() in ("all", "全部"):
+        return list(range(1, count + 1))
+    indices = set()
+    for part in re.split("[,，]", choice):
+        match = re.fullmatch(r"(\d+)(?:\s*-\s*(\d+))?", part.strip())
+        if not match:
+            raise ValueError("过境序号无效。")
+        start, end = int(match[1]), int(match[2] or match[1])
+        if not 1 <= start <= end <= count:
+            raise ValueError(f"过境序号须在 1–{count} 之间，范围须从小到大。")
+        indices.update(range(start, end + 1))
+    return sorted(indices)
+
+
+def selected_overpasses(rows, choice):
+    selected = [rows[i-1] for i in overpass_indices(choice, len(rows))]
+    if len(selected) > 6:
+        uncached = sum(row.get("source") != "NOAA TC PRIMED"
+                       and not (MICROWAVE / "缓存" / row["name"]).is_file() for row in selected)
+        if uncached > 6 and input(f"需下载 {uncached} 条未缓存 PPS 整轨，继续？[y/N] ").strip().lower() != "y":
+            print("已取消本轮。")
+            return []
+    return [["--overpass", row["name"], "--utc", row["utc"]] for row in selected]
+
+
+def historical_session(command, options, continuous):
     value = input("JMA / JTWC / NHC 编号或本地路径文件：").strip()
     if not Path(value).expanduser().is_file():
         parts = split_dragged_paths(value)
@@ -139,7 +139,7 @@ def historical_args(command, options):
         value = parts[0]
     print("正在查询路径与可用过境…", flush=True)
     args = ["--storm", value, "--sensor", options.sensor]
-    result = subprocess.run([*command, *args, "--list-overpasses"], check=True, stdout=subprocess.PIPE,
+    result = subprocess.run([*command, *args, "--with-track", "--list-overpasses"], check=True, stdout=subprocess.PIPE,
                             encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
     data = json.loads(result.stdout)
     print(f"{data['storm']}  路径 UTC {data['start']} 至 {data['end']}")
@@ -152,36 +152,59 @@ def historical_args(command, options):
         else:
             notice = (f"TC PRIMED 暂未收录该气旋，已检索到 {len(rows)} 条 NASA PPS 候选过境"
                       "（AMSR3/MWI 未入公开索引，可直接填 UTC 检索）。")
-        utc = input(f"{notice}输入目标 UTC（如 {example_utc}），或直接回车按序号选择：").strip()
-        if not utc:
-            for i, row in enumerate(rows, 1):
-                print(i, row["utc"], row["sensor"].upper(), row["name"])
-            choice = input("请选择过境序号：").strip()
-            if not choice.isdecimal() or not 1 <= int(choice) <= len(rows):
-                raise ValueError("过境序号无效。")
-            row = rows[int(choice)-1]
-            utc = row["utc"]
-            args.extend(["--overpass", row["name"]])
+        prompt = f"{notice}输入目标 UTC（如 {example_utc}），或直接回车按序号选择："
     else:
-        utc = input(f"未预列出公开过境索引，请填写目标 UTC 以直接检索 NASA PPS 历史归档（例如 {example_utc}）：").strip()
-        if not utc:
-            raise ValueError("必须填写目标 UTC。")
-    args.extend(["--utc", utc, "--storm-name", data["storm"]])
-    args.extend(online_microwave_args(options))
-    return args
+        prompt = f"未预列出公开过境索引，请填写目标 UTC 以直接检索 NASA PPS 历史归档（例如 {example_utc}）："
+    if continuous:
+        prompt = prompt[:-1] + (" 也可直接填序号，" if rows else " ") + "b 返回，q 退出："
+    while True:
+        try:
+            value = input(prompt).strip()
+            if rows and not value:
+                for i, row in enumerate(rows, 1):
+                    print(i, row["utc"], row["sensor"].upper(), row["name"])
+                value = input("请选择过境序号（如 1, 3-5 或 all / 全部）：").strip()
+                if not value and continuous:
+                    continue
+                by_number = True
+            else:
+                by_number = continuous and rows and (
+                    value.lower() in ("all", "全部") or re.fullmatch(r"[\d,，\s-]+", value)
+                    and not re.fullmatch(r"\d{4}-?\d{2}-?\d{2}", value))
+            if value.lower() in ("b", "q"):
+                return value.lower()
+            if by_number:
+                selections = selected_overpasses(rows, value)
+                if not selections:
+                    if continuous:
+                        continue
+                    return 0
+            else:
+                if not value:
+                    raise ValueError("必须填写目标 UTC。")
+                if continuous:
+                    try:
+                        datetime.fromisoformat(value.removesuffix("Z").removesuffix(" UTC"))
+                    except ValueError:
+                        raise ValueError("请填写有效的 UTC 或过境序号。") from None
+                selections = [["--utc", value]]
+            current = copy(options)
+            settings = online_microwave_args(current)
+            jobs = [[*args, *selection, "--storm-name", data["storm"], *settings] for selection in selections]
+            status = render_jobs(command, jobs, current, track=data.get("track"))
+            if not continuous:
+                return status
+        except ValueError as error:
+            if not continuous:
+                raise
+            print(error, file=sys.stderr)
 
 
-def local_args(entry, options):
-    path = Path(os.path.expanduser(entry))
-    if not path.is_file():
-        paths = split_dragged_paths(entry)
-        if len(paths) != 1 or not Path(paths[0]).is_file():
-            raise ValueError("请拖入一个可读取的微波数据文件。")
-        path = Path(paths[0])
-    sensor = options.sensor
-    if sensor == "auto":
-        sensor = input("仪器（回车自动，也可填 AMSR2、AMSR3、GMI、F16、F17、F18 或 MWI）：").strip() or "auto"
-    band, channel, raw = microwave_band(options)
+def local_settings(options):
+    selection = microwave_band(options, online=False)
+    if isinstance(selection, list):
+        return selection
+    band, channel, raw = selection
     if band == 89:
         style = "".join(raw.split()).lower() if raw is not None else ""
         single_style = style in ("w", "wide", "全景") or style.endswith(("s", "p"))
@@ -201,6 +224,21 @@ def local_args(entry, options):
     else:
         width = 600 if band == 10 else 500
     width_args = microwave_width(band, width, channel=channel, allow_smooth=not options.comparison, raw=raw)
+    args = [*width_args, "--channel", channel]
+    if band != 89:
+        args.extend(["--band", str(band)])
+    return args
+
+
+def local_args(entry, options):
+    path = Path(entry).expanduser()
+    paths = [path] if path.is_file() else [Path(p) for p in split_dragged_paths(entry)]
+    if not paths or not all(p.is_file() for p in paths):
+        raise ValueError("请拖入一个可读取的微波数据文件。" if len(paths) < 2 else "请检查所有拖入的文件路径。")
+    sensor = options.sensor
+    if sensor == "auto":
+        sensor = input("仪器（回车自动，也可填 AMSR2、AMSR3、GMI、F16、F17、F18 或 MWI）：").strip() or "auto"
+    settings = local_settings(options)
     center = options.center
     if not center:
         if options.auto_center:
@@ -215,25 +253,15 @@ def local_args(entry, options):
         if center and len(center) != 2:
             raise ValueError("请填写纬度和经度，坐标后只能追加「固定」或 lock。")
     storm_name = input("气旋名称（可直接回车跳过）：").strip()
-    args = [str(path.resolve()), "--sensor", sensor, *width_args, "--channel", channel]
+    args = ["--sensor", sensor, *settings]
     if storm_name:
         args.extend(["--storm-name", storm_name])
-    if band != 89:
-        args.extend(["--band", str(band)])
     if center:
         args.extend(["--center", *center])
-    return args
+    return [[str(path.resolve()), *args] for path in paths]
 
 
-def run_microwave(options):
-    command = [sys.executable, str(MICROWAVE / "microwave_hd.py")]
-    entry = "" if options.demo else input(
-        "\n89 / 91 GHz、37 GHz 与 10 GHz 微波制图\n"
-        "1 选择全球活跃气旋，3 手填经纬度，自动下载最近微波过境。\n"
-        "4 输入历史台风编号或路径文件，自动下载历史微波过境。\n"
-        "回车运行单幅色块示例，输入 2 运行四联诊断示例。\n"
-        "也可以拖入 .nc、.h5、.h5.gz、.npz 或 NOAA CLASS .NS 文件，再按回车。\n文件或选项："
-    ).strip()
+def microwave_jobs(command, entry, options):
     if entry in ("1", "3"):
         args = ["--nrt", "--sensor", options.sensor]
         args.extend(storm_args(command) if entry == "1" else manual_args())
@@ -242,35 +270,98 @@ def run_microwave(options):
             storm_name = input("气旋名称（可直接回车跳过）：").strip()
             if storm_name:
                 args.extend(["--storm-name", storm_name])
-    elif entry == "4":
-        args = historical_args(command, options)
-    elif entry in ("", "2"):
-        options.comparison = options.comparison or entry == "2"
+        return [args]
+    if entry in ("", "2", "d"):
+        options.auto_center = False
+        options.comparison = entry == "2" or (not entry and options.comparison)
         args = [str(SAMPLE), "--center", "-6.16", "-21.80", "--label",
                 "热带大西洋  /  2026-01-26 约 02:44 UTC"]
         if options.comparison:
             args.extend(["--width-km", "220", "--channel", "H", "--range", "125", "265"])
         else:
             args.extend(["--width-km", "93", "--channel", "PCT"])
-    else:
-        args = local_args(entry, options)
-    if entry not in ("", "2") and options.auto_center:
-        args.append("--auto-center")
-    layout, name = ("comparison", "四联诊断") if options.comparison else ("native", "单幅")
+        return [args]
+    return local_args(entry, options)
+
+
+def render_jobs(command, jobs, options, *, track=None):
+    layout = "comparison" if options.comparison else "native"
     out_dir = MICROWAVE / "出图"
-    print(f"\n正在生成{name}图…", flush=True)
-    result = subprocess.run(
-        [*command, *args, "--layout", layout, "--zh", "--out-dir", str(out_dir)],
-        stdout=subprocess.PIPE, encoding="utf-8",
-        env=dict(os.environ, PYTHONIOENCODING="utf-8"))
-    if result.returncode:
-        print("出图失败。请根据上面的提示核对文件和扫描范围。", file=sys.stderr)
-        return result.returncode
-    output = Path(json.loads(result.stdout)["output_png"])
-    print(f"\n已保存到：{output}")
-    if not options.no_preview:
-        open_preview(output)
-    return 0
+    flags = ["--auto-center"] if options.auto_center else []
+    if track is not None:
+        flags.append("--track-stdin")
+    outputs = []
+    skipped = 0
+    status = 1
+    print("\n正在生成微波图…", flush=True)
+    requested = getattr(options, "spec_count", 1)
+    for i, args in enumerate(jobs, 1):
+        try:
+            result = subprocess.run(
+                [*command, *args, *flags, "--layout", layout, "--zh", "--out-dir", str(out_dir)],
+                input=json.dumps(track) if track is not None else None,
+                stdout=subprocess.PIPE, encoding="utf-8",
+                env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+            if result.returncode:
+                status = result.returncode
+                skipped += requested
+                print(f"[跳过 {i}/{len(jobs)}] 出图失败。请核对文件和扫描范围。", file=sys.stderr)
+                continue
+            data = json.loads(result.stdout)
+            if "output_pngs" in data:
+                outputs.extend(map(Path, data["output_pngs"]))
+                skipped += len(data["skipped"])
+            else:
+                outputs.append(Path(data["output_png"]))
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as error:
+            print(f"[跳过 {i}/{len(jobs)}] {error}", file=sys.stderr)
+            skipped += requested
+    if len(outputs) == 1:
+        print(f"已保存到：{outputs[0]}")
+        if not options.no_preview:
+            open_preview(outputs[0])
+    if len(outputs) != 1 or skipped:
+        folder = outputs[0].parent if outputs else out_dir
+        print(f"成功 {len(outputs)} 张，跳过 {skipped} 项，保存目录 {folder}")
+    return 0 if outputs else status
+
+
+def run_microwave(options):
+    command = [sys.executable, str(MICROWAVE / "microwave_hd.py")]
+    continuous = not options.demo and sys.stdin.isatty()
+    first = True
+    while True:
+        hint = ("回车运行单幅色块示例，输入 q 退出" if first else
+                "直接回车或输入 q 退出（输入 d 运行单幅示例）")
+        entry = "" if options.demo else input(
+            "\n89 / 91 GHz、37 GHz 与 10 GHz 微波制图\n"
+            "1 选择全球活跃气旋，3 手填经纬度，自动下载最近微波过境。\n"
+            "4 输入历史台风编号或路径文件，自动下载历史微波过境。\n"
+            f"{hint}，输入 2 运行四联诊断示例。\n"
+            "也可以拖入一个或多个 .nc、.h5、.h5.gz、.npz 或 NOAA CLASS .NS 文件，再按回车。\n文件或选项："
+        ).strip()
+        if entry.lower() == "q" or (not first and not entry):
+            return 0
+        first = False
+        current = copy(options)
+        try:
+            if entry == "4":
+                status = historical_session(command, current, continuous)
+                if status == "q":
+                    return 0
+                if status == "b":
+                    if continuous:
+                        continue
+                    return 0
+            else:
+                jobs = microwave_jobs(command, "d" if entry.lower() == "d" else entry, current)
+                status = render_jobs(command, jobs, current)
+            if not continuous:
+                return status
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            if not continuous:
+                raise
+            print(error, file=sys.stderr)
 
 
 def main(argv=None):
@@ -309,7 +400,7 @@ def main(argv=None):
                     return 0
                 status = run_dvorak(options, entry)
             elif mode == "2":
-                status = run_microwave(options)
+                return run_microwave(options)
             else:
                 raise ValueError("请选择 1 或 2。")
         except EOFError:

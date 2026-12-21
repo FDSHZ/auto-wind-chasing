@@ -16,9 +16,11 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 from PIL import Image, ImageDraw, ImageFont
 
-from microwave_inputs import INSTRUMENTS, LOW_BANDS, concat_scenes, instrument_for, read_scene, sensor_key
+from microwave_inputs import (INSTRUMENTS, LOW_BANDS, as_text, concat_scenes, instrument_for,
+                              matches_frequency, needed_channels, read_scene, sensor_key)
 from mw_archive import bounds, fetch_overpass, iso, list_overpasses, load_track, track_center
 from pps_nrt import CACHE
+from mw_specs import is_preset, parse_specs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from zhuifeng_common import font
@@ -1028,69 +1030,7 @@ def resolve_output_path(args, instrument, time_tag):
     return path
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", nargs="?", type=Path,
-                        help="brightness temperature swath (.nc, .h5[.gz], .npz, CLASS SDR .NS)")
-    parser.add_argument("--sensor", type=sensor_key, default="auto",
-                        choices=["auto", *INSTRUMENTS],
-                        help="detect from data or select an instrument (WSF-M is an alias of MWI)")
-    parser.add_argument("--demo", action="store_true", help="simulate a known eyewall and missing scans")
-    parser.add_argument("--center", nargs=2, type=float, metavar=("LAT", "LON"),
-                        help="override the automatic map center")
-    parser.add_argument("--width-km", type=float)
-    parser.add_argument("--smooth", action=argparse.BooleanOptionalAction, default=None,
-                        help="89/91 GHz 实测单幅从 350 km 起默认平滑，37COLOR 单幅默认平滑")
-    parser.add_argument("--step-km", type=float, default=1.0)
-    parser.add_argument("--band", type=int, choices=(89, 91, 37, 10), default=89,
-                        help="默认 89/91 GHz（按仪器识别），低频单幅支持 10H、37H 和 37COLOR")
-    parser.add_argument("--channel", choices=["H", "V", "PCT", "10H", "37H", "36H",
-                                              "COLOR", "37COLOR", "36COLOR"])
-    parser.add_argument("--list-storms", action="store_true")
-    parser.add_argument("--nrt", action="store_true")
-    parser.add_argument("--storm", metavar="ID_OR_TRACK", help="历史气旋编号或路径文件，配合 --utc")
-    parser.add_argument("--list-overpasses", action="store_true", help="列出路径范围和 TC PRIMED 过境，缺失时列出 PPS 候选")
-    parser.add_argument("--overpass", metavar="NAME", help="用清单中的 TC PRIMED 或 PPS 1C 文件名及对应 --utc 锁定单轨")
-    parser.add_argument("--auto-center", action=argparse.BooleanOptionalAction, default=False,
-                        help="refine a supplied center or search the swath using PCT and H")
-    parser.add_argument("--utc", default="latest")
-    parser.add_argument("--lookback-hours", type=float, help="latest 回看 12 小时，指定 UTC ±3 小时，--storm ±6 小时")
-    parser.add_argument("--cache", type=Path, default=CACHE)
-    parser.add_argument("--storm-name")
-    parser.add_argument("--pct-theta", type=float, default=0.818,
-                        help="PCT=(1+theta)*V-theta*H, legacy 85 GHz coefficient by default")
-    parser.add_argument("--range", nargs=2, type=float, metavar=("MIN", "MAX"))
-    parser.add_argument("--layout", choices=["native", "comparison"],
-                        help="single native-sample chart or four-panel gridding comparison")
-    parser.add_argument("--tile-width", choices=["sample", "nominal"], default="sample",
-                        help="scan-matched width or nominal instrument footprint in native layout")
-    parser.add_argument("--label-max", type=float, default=225, help="maximum K to label in native layout")
-    parser.add_argument("--no-labels", action="store_true", help="hide values in native layout")
-    parser.add_argument("--label", default="", help="storm and observation time to show on the image")
-    output = parser.add_mutually_exclusive_group()
-    output.add_argument("--out", type=Path)
-    output.add_argument("--out-dir", type=Path)
-    parser.add_argument("--grid", type=Path, help="also save numerical results as a compressed NPZ")
-    parser.add_argument("--zh", action="store_true", help="Chinese chart labels (macOS STHeiti or Noto CJK)")
-    args = parser.parse_args()
-    if sum((args.demo, args.input is not None, args.nrt, args.list_storms, args.storm is not None)) != 1:
-        parser.error("请选择一个输入文件、--demo、--nrt、--storm 或 --list-storms。")
-    if (args.list_overpasses or args.overpass) and not args.storm:
-        parser.error("--list-overpasses 与 --overpass 需要 --storm。")
-    if args.storm is not None:
-        if not args.storm or args.center is not None or (args.list_overpasses and args.overpass):
-            parser.error("--storm 需要有效编号或路径，不能指定 --center 或同时列出和选择过境。")
-        if not args.list_overpasses and parse_utc_timestamp(args.utc) is None:
-            parser.error("--storm 需要 --utc，请填写路径时段内的 UTC 或使用 --list-overpasses 查询。")
-    if args.list_storms:
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "自动德法"))
-        from hsd_inputs import active_storms
-        print(json.dumps(active_storms(disk_only=False), ensure_ascii=False))
-        return
-    if args.nrt and args.center is None:
-        parser.error("--nrt 需要 --center LAT LON")
-    if not args.list_overpasses and not args.out and not args.out_dir:
-        parser.error("出图需要 --out 或 --out-dir")
+def configure_chart(parser, args):
     aliases = {"10H": 10, "37H": 37, "36H": 37}
     if args.channel in aliases:
         args.band, args.channel = aliases[args.channel], "H"
@@ -1137,16 +1077,279 @@ def main():
         parser.error("The PCT coefficient and annotation threshold must be finite.")
     if args.center is not None and not (-90 <= args.center[0] <= 90 and -180 <= args.center[1] <= 180):
         parser.error("--center latitude must be within ±90 and longitude within ±180 degrees.")
+    return adaptive
+
+
+def fetch_scene(args, channel, storm_options):
+    track_time = None
+    result = fetch_overpass(args.center, utc=args.utc, sensor=args.sensor,
+                            window_hours=args.lookback_hours, width_km=args.width_km,
+                            channel=channel, cache=args.cache, band=args.band, **storm_options)
+    if args.storm:
+        track_time = parse_utc_timestamp(result.overpass_utc)
+        if track_time is not None and track_time != parse_utc_timestamp(args.utc):
+            args.center = track_center(storm_options["track"], track_time)
+    if not args.label:
+        args.label = "  /  ".join(filter(None, [args.storm_name, result.overpass_utc]))
+    return result, track_time
+
+
+def write_chart(args, scene, instrument, swaths, center, center_source, fix, source, result, observation):
+    native = args.layout == "native"
+    low_band = args.band in LOW_BANDS
+    color = args.channel == "COLOR"
+    online = result is not None
+    band = instrument.band(args.channel)
+    time_tag, obs_label = observation
+    if not online and not args.label and args.storm_name:
+        args.label = "  /  ".join(filter(None, [args.storm_name, obs_label]))
+    out_path = resolve_output_path(args, instrument, time_tag)
+    if center_source == "scan_midpoint" and fix is not None:
+        print("整轨未检出达标热带气旋结构，已按扫描带中部出图", file=sys.stderr)
+    elif center_source == "scan_midpoint":
+        print("文件未带风暴中心，已按扫描带中部出图。完整轨道可用 --center 指定风暴附近。"
+              if args.zh else "No storm center in the file. Using the scan midpoint. Use --center to crop.",
+              file=sys.stderr)
+    stats = {
+        "source": "synthetic" if args.demo else source,
+        "center_latlon": None if args.demo else center,
+        "center_source": center_source,
+        "channel": "simulated TB" if args.demo and not color else args.channel,
+        "pct_theta": args.pct_theta if not args.demo and args.channel == "PCT" else None,
+        "layout": args.layout,
+        "smooth": args.smooth,
+        "width_km": args.width_km,
+        "range": args.range,
+        "sensor": instrument.key,
+        "product": scene.product if scene else "simulation",
+        "frequency_ghz": instrument.frequency,
+        "band": band,
+        "nominal_footprint_km": instrument.footprint,
+        "source_time_utc": scene.time_utc if scene else None,
+        "output_png": str(out_path),
+    }
+    if fix is not None:
+        stats["mw_fix"] = asdict(fix)
+    if low_band:
+        if (args.tile_width == "nominal" and not color) or args.grid:
+            spacing = sample_spacing(swaths, instrument.sample_gap)
+            stats["sample_spacing_km"] = spacing
+            instrument = replace(instrument, footprint=spacing)
+    if online:
+        stats.update(files=[p.name for p in result.paths], overpass_utc=result.overpass_utc,
+                     distance_km=result.distance_km, exposed_display=args.exposed)
+    if native:
+        subtitle = args.label.strip()
+        if args.demo and not subtitle:
+            subtitle = "合成亮温场  /  模拟过境"
+        stats.update(render_native(swaths, args.width_km, center, out_path, subtitle, args, instrument))
+    return stats, out_path, instrument
+
+
+def npz_display_band(path):
+    # A single H/V pair must never be relabelled as several frequencies.
+    with np.load(path, allow_pickle=False) as data:
+        if "frequency_ghz" not in data:
+            return 89
+        freq = float(as_text(data["frequency_ghz"]))
+    for band in (89, 91, 37, 10):
+        if matches_frequency(freq, band):
+            return 89 if band == 91 else band
+    raise ValueError(f"NPZ 频率 {freq:g} GHz 不受支持。")
+
+
+def can_reuse(scene, band, channel):
+    if scene is None:
+        return False
+    freq = scene.instrument.frequency
+    return (matches_frequency(freq, band) or (band == 89 and matches_frequency(freq, 91))) and all(
+        all(pol in fields for pol in needed_channels(channel)) for fields in scene.horns.values())
+
+
+def print_summary(outputs, skipped):
+    print(json.dumps(dict(outputs=outputs, output_pngs=[s["output_png"] for s in outputs],
+                          skipped=skipped), indent=2, ensure_ascii=False))
+
+
+def run_specs(args, specs, charts, anchor, storm_options):
+    result = scene = fix = observation = center_source = npz_band = None
+    if args.nrt or args.storm:
+        primary = next(c for c in charts if c.band == anchor)
+        args.band, args.width_km = anchor, primary.width_km
+        if args.overpass:
+            storm_options["locked_specs"] = [(c.band, c.channel, c.width_km) for c in charts]
+        result, when = fetch_scene(args, "PCT" if anchor == 89 else primary.channel, storm_options)
+        # Keep only overpass metadata in result, so switching bands releases the old scene.
+        scene, result.scene = result.scene, None
+        paths, sensor = result.paths, scene.instrument.key
+        source = getattr(result, "source", "PPS NRT")
+        if args.storm:
+            first, last = bounds(storm_options["track"])
+            center_source = "track" if first <= when <= last else "track_endpoint"
+    else:
+        paths, sensor, source = [args.input], args.sensor, args.input.name
+        if args.input.suffix.lower() == ".npz":
+            npz_band = npz_display_band(args.input)
+
+    center = args.center
+    if args.auto_center and npz_band in (None, 89):
+        from mw_center import find_mw_center
+        if not can_reuse(scene, 89, "PCT"):
+            scene = None
+            try:
+                scene = concat_scenes([read_scene(p, "PCT", sensor, band=89) for p in paths])
+            except (KeyError, ValueError, OSError) as error:
+                print(f"无法读取同轨高频 PCT，跳过自动定心（{error}）。", file=sys.stderr)
+        if scene is not None:
+            fix = find_mw_center(scene, center or scene.center,
+                                 overpass_utc=result.overpass_utc if result else None,
+                                 files=[p.name for p in paths])
+            if fix.confidence != "low":
+                center, center_source = fix.center, "mw_fix"
+
+    outputs, skipped = [], []
+    for spec, chart in zip(specs, charts):
+        chart.label, chart.storm_name = args.label, args.storm_name
+        swaths = None
+        try:
+            if npz_band is not None and chart.band != npz_band:
+                raise ValueError(f"单频 NPZ 仅提供 {npz_band} GHz 波段。")
+            if not can_reuse(scene, chart.band, chart.channel):
+                scene = None
+                scene = concat_scenes([read_scene(p, chart.channel, sensor, band=chart.band) for p in paths])
+            swaths, center, origin = project_scene(
+                scene.horns, scene.center, center, chart.channel, chart.pct_theta,
+                keep_scan_gaps=chart.band in LOW_BANDS or chart.panorama)
+            center_source = center_source or origin
+            if observation is None:
+                observation = observation_utc_text(args, scene, center, result.overpass_utc if result else None)
+            stats, _, _ = write_chart(chart, scene, scene.instrument, swaths, center, center_source,
+                                      fix, source, result, observation)
+            outputs.append(stats)
+        except (KeyError, ValueError, OSError) as error:
+            skipped.append(dict(spec=str(spec), reason=str(error)))
+            print(f"[跳过 {spec}] {error}", file=sys.stderr)
+        finally:
+            del swaths
+    print_summary(outputs, skipped)
+    if not outputs:
+        raise SystemExit(1)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", nargs="?", type=Path,
+                        help="brightness temperature swath (.nc, .h5[.gz], .npz, CLASS SDR .NS)")
+    parser.add_argument("--sensor", type=sensor_key, default="auto",
+                        choices=["auto", *INSTRUMENTS],
+                        help="detect from data or select an instrument (WSF-M is an alias of MWI)")
+    parser.add_argument("--demo", action="store_true", help="simulate a known eyewall and missing scans")
+    parser.add_argument("--center", nargs=2, type=float, metavar=("LAT", "LON"),
+                        help="override the automatic map center")
+    parser.add_argument("--width-km", type=float)
+    parser.add_argument("--smooth", action=argparse.BooleanOptionalAction, default=None,
+                        help="89/91 GHz 实测单幅从 350 km 起默认平滑，37COLOR 单幅默认平滑")
+    parser.add_argument("--step-km", type=float, default=1.0)
+    parser.add_argument("--band", type=int, choices=(89, 91, 37, 10), default=89,
+                        help="默认 89/91 GHz（按仪器识别），低频单幅支持 10H、37H 和 37COLOR")
+    parser.add_argument("--channel", choices=["H", "V", "PCT", "10H", "37H", "36H",
+                                              "COLOR", "37COLOR", "36COLOR"])
+    parser.add_argument("--list-storms", action="store_true")
+    parser.add_argument("--nrt", action="store_true")
+    parser.add_argument("--storm", metavar="ID_OR_TRACK", help="历史气旋编号或路径文件，配合 --utc")
+    parser.add_argument("--list-overpasses", action="store_true", help="列出路径范围和 TC PRIMED 过境，缺失时列出 PPS 候选")
+    parser.add_argument("--overpass", metavar="NAME", help="用清单中的 TC PRIMED 或 PPS 1C 文件名及对应 --utc 锁定单轨")
+    parser.add_argument("--auto-center", action=argparse.BooleanOptionalAction, default=False,
+                        help="refine a supplied center or search the swath using PCT and H")
+    parser.add_argument("--utc", default="latest")
+    parser.add_argument("--lookback-hours", type=float, help="latest 回看 12 小时，指定 UTC ±3 小时，--storm ±6 小时")
+    parser.add_argument("--cache", type=Path, default=CACHE)
+    parser.add_argument("--storm-name")
+    parser.add_argument("--pct-theta", type=float, default=0.818,
+                        help="PCT=(1+theta)*V-theta*H, legacy 85 GHz coefficient by default")
+    parser.add_argument("--range", nargs=2, type=float, metavar=("MIN", "MAX"))
+    parser.add_argument("--layout", choices=["native", "comparison"],
+                        help="single native-sample chart or four-panel gridding comparison")
+    parser.add_argument("--tile-width", choices=["sample", "nominal"], default="sample",
+                        help="scan-matched width or nominal instrument footprint in native layout")
+    parser.add_argument("--label-max", type=float, default=225, help="maximum K to label in native layout")
+    parser.add_argument("--no-labels", action="store_true", help="hide values in native layout")
+    parser.add_argument("--label", default="", help="storm and observation time to show on the image")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--out", type=Path)
+    output.add_argument("--out-dir", type=Path)
+    parser.add_argument("--grid", type=Path, help="also save numerical results as a compressed NPZ")
+    parser.add_argument("--zh", action="store_true", help="Chinese chart labels (macOS STHeiti or Noto CJK)")
+    parser.add_argument("--specs", nargs="+", metavar="SPEC",
+                        help="同轨多幅单图，如 89PCT:120 89H:w 37c 10H 或 all:240，须配合 --out-dir")
+    parser.add_argument("--anchor-band", type=int, choices=(89, 37, 10), help="批量搜轨波段")
+    parser.add_argument("--with-track", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--track-stdin", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.specs:
+        if args.demo or args.list_storms or args.list_overpasses or args.grid or args.layout == "comparison":
+            parser.error("--specs 不能与 --demo、--list-storms、--list-overpasses、--grid 或 --layout comparison 同用。")
+        if args.out or not args.out_dir:
+            parser.error("--specs 必须配合 --out-dir 使用，不能使用 --out。")
+    elif args.anchor_band:
+        parser.error("--anchor-band 需要 --specs。")
+    if sum((args.demo, args.input is not None, args.nrt, args.list_storms, args.storm is not None)) != 1:
+        parser.error("请选择一个输入文件、--demo、--nrt、--storm 或 --list-storms。")
+    if (args.list_overpasses or args.overpass) and not args.storm:
+        parser.error("--list-overpasses 与 --overpass 需要 --storm。")
+    if args.storm is not None:
+        if not args.storm or args.center is not None or (args.list_overpasses and args.overpass):
+            parser.error("--storm 需要有效编号或路径，不能指定 --center 或同时列出和选择过境。")
+        if not args.list_overpasses and parse_utc_timestamp(args.utc) is None:
+            parser.error("--storm 需要 --utc，请填写路径时段内的 UTC 或使用 --list-overpasses 查询。")
+    if args.list_storms:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "自动德法"))
+        from hsd_inputs import active_storms
+        print(json.dumps(active_storms(disk_only=False), ensure_ascii=False))
+        return
+    if args.nrt and args.center is None:
+        parser.error("--nrt 需要 --center LAT LON")
+    if not args.list_overpasses and not args.out and not args.out_dir:
+        parser.error("出图需要 --out 或 --out-dir")
+    online = args.nrt or bool(args.storm)
+    if args.specs:
+        if (len(args.specs) == 2 and is_preset(args.specs[0])
+                and re.fullmatch(r"\+?\d+(?:\.\d*)?(?:[Ee][+-]?\d+)?", args.specs[1])):
+            args.specs = [" ".join(args.specs)]
+        try:
+            specs, anchor = parse_specs(args.specs, online=online)
+        except ValueError as error:
+            parser.error(f"--specs: {error}")
+        anchor = args.anchor_band or anchor
+        if not any(s.band == anchor for s in specs):
+            parser.error("--anchor-band 必须是 --specs 中的波段。")
+        charts = []
+        for spec in specs:
+            chart = argparse.Namespace(**vars(args))
+            chart.band, chart.channel, chart.width_km = spec.band, spec.channel, float(spec.width)
+            chart.smooth = {"s": True, "p": False}.get(spec.style, args.smooth)
+            configure_chart(parser, chart)
+            charts.append(chart)
+    else:
+        adaptive = configure_chart(parser, args)
+        native = args.layout == "native"
+        color = args.channel == "COLOR"
+        low_band = args.band in LOW_BANDS
     try:
         scene = fix = diagnostic = None
         storm_options = {}
         if args.storm:
-            track, number = load_track(args.storm)
+            if args.track_stdin:
+                track, number = load_track(args.storm, track=json.load(sys.stdin))
+            else:
+                track, number = load_track(args.storm)
             first, last = bounds(track)
             if args.list_overpasses:
                 rows = list_overpasses(track, number, args.sensor, args.band, args.cache)
-                print(json.dumps(dict(storm=track["storm"], start=iso(first), end=iso(last),
-                                      overpasses=rows), ensure_ascii=False))
+                listing = dict(storm=track["storm"], start=iso(first), end=iso(last), overpasses=rows)
+                if args.with_track:
+                    listing["track"] = track
+                print(json.dumps(listing, ensure_ascii=False))
                 return
             track_time = parse_utc_timestamp(args.utc)
             args.utc = iso(track_time)
@@ -1156,6 +1359,10 @@ def main():
             if args.storm_name is None:
                 args.storm_name = track["storm"]
             storm_options = dict(track=track, number=number, overpass=args.overpass)
+        if args.specs:
+            run_specs(args, specs, charts, anchor, storm_options)
+            return
+        result = source = None
         if args.demo:
             instrument = instrument_for("amsr2", "auto", band=args.band)
             swaths, center, center_source = simulate(), (0, 0), "simulation"
@@ -1166,17 +1373,9 @@ def main():
         else:
             read_channel = "PCT" if args.auto_center and not low_band else args.channel
             if online:
-                result = fetch_overpass(args.center, utc=args.utc, sensor=args.sensor,
-                                        window_hours=args.lookback_hours, width_km=args.width_km,
-                                        channel=read_channel, cache=args.cache, band=args.band, **storm_options)
+                result, track_time = fetch_scene(args, read_channel, storm_options)
                 scene = result.scene
                 source = getattr(result, "source", "PPS NRT")
-                if args.storm:
-                    track_time = parse_utc_timestamp(result.overpass_utc)
-                    if track_time is not None:
-                        args.center = track_center(track, track_time)
-                if not args.label:
-                    args.label = "  /  ".join(filter(None, [args.storm_name, result.overpass_utc]))
             else:
                 source = args.input.name
                 scene = read_scene(args.input, read_channel, args.sensor, band=args.band)
@@ -1207,55 +1406,14 @@ def main():
                 center_source = "mw_fix"
             elif args.storm:
                 center_source = "track" if first <= track_time <= last else "track_endpoint"
-        band = instrument.band(args.channel)
-        instrument_label = f"{instrument.title} {band}"
-        time_tag, obs_label = observation_utc_text(
+        observation = observation_utc_text(
             args, scene, None if args.demo else center, result.overpass_utc if online else None)
-        if not online and not args.label and args.storm_name:
-            args.label = "  /  ".join(filter(None, [args.storm_name, obs_label]))
-        out_path = resolve_output_path(args, instrument, time_tag)
-        if center_source == "scan_midpoint" and fix is not None:
-            print("整轨未检出达标热带气旋结构，已按扫描带中部出图", file=sys.stderr)
-        elif center_source == "scan_midpoint":
-            print("文件未带风暴中心，已按扫描带中部出图。完整轨道可用 --center 指定风暴附近。"
-                  if args.zh else "No storm center in the file. Using the scan midpoint. Use --center to crop.",
-                  file=sys.stderr)
-        stats = {
-            "source": "synthetic" if args.demo else source,
-            "center_latlon": None if args.demo else center,
-            "center_source": center_source,
-            "channel": "simulated TB" if args.demo and not color else args.channel,
-            "pct_theta": args.pct_theta if not args.demo and args.channel == "PCT" else None,
-            "layout": args.layout,
-            "smooth": args.smooth,
-            "width_km": args.width_km,
-            "range": args.range,
-            "sensor": instrument.key,
-            "product": scene.product if scene else "simulation",
-            "frequency_ghz": instrument.frequency,
-            "band": band,
-            "nominal_footprint_km": instrument.footprint,
-            "source_time_utc": scene.time_utc if scene else None,
-            "output_png": str(out_path),
-        }
-        if fix is not None:
-            stats["mw_fix"] = asdict(fix)
-        if low_band:
-            if (args.tile_width == "nominal" and not color) or args.grid:
-                spacing = sample_spacing(swaths, instrument.sample_gap)
-                stats["sample_spacing_km"] = spacing
-                instrument = replace(instrument, footprint=spacing)
-        if online:
-            stats.update(files=[p.name for p in result.paths], overpass_utc=result.overpass_utc,
-                         distance_km=result.distance_km, exposed_display=args.exposed)
-        if native:
-            subtitle = args.label.strip()
-            if args.demo and not subtitle:
-                subtitle = "合成亮温场  /  模拟过境"
-            stats.update(render_native(swaths, args.width_km, center, out_path, subtitle, args, instrument))
-            if not args.grid:
-                print(json.dumps(stats, indent=2, ensure_ascii=False))
-                return
+        stats, out_path, instrument = write_chart(
+            args, scene, instrument, swaths, center, center_source, fix, source, result, observation)
+        if native and not args.grid:
+            print(json.dumps(stats, indent=2, ensure_ascii=False))
+            return
+        instrument_label = f"{instrument.title} {stats['band']}"
         radius = max(6, instrument.footprint[1] / 2)
         both = regrid(swaths, args.width_km, args.step_km, radius, instrument)
         one = regrid(swaths[:1], args.width_km, args.step_km, radius, instrument) if len(swaths) > 1 else both
@@ -1347,6 +1505,8 @@ def main():
             np.savez_compressed(args.grid, **arrays)
         print(json.dumps(stats, indent=2, ensure_ascii=False))
     except (OSError, HTTPException, ValueError, KeyError) as error:
+        if args.specs:
+            print_summary([], [dict(spec=str(s), reason=str(error)) for s in specs])
         parser.exit(1, f"Error: {error}\n")
 
 

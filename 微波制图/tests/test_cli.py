@@ -6,6 +6,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
+import weakref
 from unittest.mock import patch
 
 import h5py
@@ -24,6 +25,100 @@ def text_mask(text, size):
     mask = Image.new("L", (1200, 60))
     ImageDraw.Draw(mask).text((0, 0), text, font=chart_font(text, size), fill=255, anchor="lt")
     return mask.crop(mask.getbbox())
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = Path(self.enterContext(TemporaryDirectory()))
+        self.path = self.folder / "F18.nc"
+        with h5py.File(self.path, "w") as file:
+            header = file.create_group("overpass_metadata")
+            header["instrument_name"], header["platform_name"] = b"SSMIS", b"DMSP F18"
+            scan = file.create_group("passive_microwave/S1")
+            scan["latitude"], scan["longitude"] = np.mgrid[-.1:.11:.05, 129.9:130.11:.05]
+            for name in ("91.665H", "91.665V", "37.0H", "37.0V"):
+                scan["TB_" + name] = np.full((5, 5), 235.)
+
+    def test_ssmis_one_fix_real_pngs(self):
+        import mw_center
+        args = ["hd", str(self.path), "--center", "0", "130", "--auto-center", "--specs", "套图",
+                "240", "--out-dir", str(self.folder)]
+        with (patch.object(sys, "argv", args), redirect_stdout(StringIO()) as body,
+              redirect_stderr(StringIO()) as err,
+              patch.object(mw_center, "find_mw_center", wraps=mw_center.find_mw_center) as fix):
+            self.assertEqual(hd.main() or 0, 0)
+            self.assertEqual(fix.call_count, 1)
+            self.assertIsNotNone(fix.call_args.args[0].low_horns)
+        summary = json.loads(body.getvalue())
+        outputs = summary["outputs"]
+        self.assertEqual([s["band"] for s in outputs], ["91PCT", "91H", "91PCT", "91H", "37COLOR"])
+        self.assertEqual([s["width_km"] for s in outputs], [240, 240, 1000, 1000, 500])
+        self.assertEqual([s["smooth"] for s in outputs], [False, False, True, True, True])
+        for key in ("mw_fix", "center_latlon", "center_source"):
+            self.assertTrue(all(s[key] == outputs[0][key] for s in outputs))
+        self.assertEqual(summary["output_pngs"], [s["output_png"] for s in outputs])
+        self.assertEqual(len(set(summary["output_pngs"])), 5)
+        for path in summary["output_pngs"]:
+            with Image.open(path) as image:
+                image.verify()
+        self.assertEqual([s["spec"] for s in summary["skipped"]], ["10H:600"])
+        self.assertIn("SSMIS", err.getvalue())
+
+    def test_streaming_releases_old_band_and_swaths(self):
+        import pps_nrt
+        previous = []
+        reads = []
+
+        def read(path, channel, sensor, *, band):
+            self.assertTrue(all(ref() is None for ref in previous))
+            scene = original(path, channel, sensor, band=band)
+            previous.append(weakref.ref(scene))
+            reads.append((band, channel))
+            return scene
+
+        def fetch(*args, **kwargs):
+            scene = read(self.path, kwargs["channel"], "auto", band=kwargs["band"])
+            return pps_nrt.Overpass(scene, [self.path], "2024-10-29T12:00:00Z", 0)
+
+        def render(swaths, *args):
+            previous.append(weakref.ref(swaths[0].tb))
+            return {}
+
+        original = hd.read_scene
+        args = ["hd", "--nrt", "--center", "0", "130", "--auto-center", "--specs", "89PCT", "89H:w",
+                "37c:500p", "91V", "--out-dir", str(self.folder)]
+        with (patch.object(sys, "argv", args), patch.object(hd, "fetch_overpass", fetch),
+              patch.object(hd, "read_scene", read), patch.object(hd, "render_native", render),
+              redirect_stdout(StringIO()) as body):
+            hd.main()
+        self.assertEqual(reads, [(89, "PCT"), (37, "COLOR"), (89, "V")])
+        self.assertTrue(all(ref() is None for ref in previous))
+        self.assertEqual([s["width_km"] for s in json.loads(body.getvalue())["outputs"]], [120, 1000, 500, 120])
+
+    def test_single_frequency_and_no_usable_specs(self):
+        path = self.folder / "single.npz"
+        lat, lon = np.mgrid[-.1:.11:.05, 129.9:130.11:.05]
+        np.savez(path, lat_A=lat, lon_A=lon, H_A=lat+240, V_A=lat+250, chart_center_latlon=[0, 130])
+        for specs, status in ((["all:240"], 0), (["37c", "10H"], 1)):
+            result = subprocess.run([sys.executable, str(PROJECT/"microwave_hd.py"), str(path),
+                                     "--specs", *specs, "--out-dir", str(self.folder)],
+                                    capture_output=True, encoding="utf-8")
+            self.assertEqual(result.returncode, status, result.stderr)
+            summary = json.loads(result.stdout)
+            self.assertEqual(len(summary["outputs"]), 0 if status else 4)
+            self.assertEqual(len(summary["skipped"]), 2)
+
+    def test_specs_validation_before_reading(self):
+        out = ["--out-dir", str(self.folder)]
+        for flags in ([], ["--out", "bad.png"], [*out, "--layout", "comparison"], [*out, "--grid", "bad.npz"],
+                      [*out, "--demo"], [*out, "--list-storms"], [*out, "--list-overpasses"],
+                      ["37H:500p", *out], ["10H:w", *out], ["89H:19", *out], ["all:inf", *out],
+                      ["套图 1401", *out], ["37c:nan", *out]):
+            with (self.subTest(flags=flags), patch.object(sys, "argv", ["hd", "bad.nc", "--specs", "89H", *flags]),
+                  redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as raised):
+                hd.main()
+            self.assertEqual(raised.exception.code, 2)
+            self.assertIn("--specs", err.getvalue())
 
 
 class CliSmokeTests(unittest.TestCase):

@@ -327,6 +327,115 @@ class Menu(unittest.TestCase):
                 self.run.assert_not_called()
                 self.assertIn("通道请选择 H、V 或 PCT。", self.errors.getvalue())
 
+    def listing(self, count=3, source="NOAA TC PRIMED"):
+        start, end = "2024-10-29T00:00:00Z", "2024-10-30T00:00:00Z"
+        rows = [dict(utc=start, sensor="gmi", name=f"{i}.nc", source=source) for i in range(1, count+1)]
+        data = dict(storm="Test", start=start, end=end, overpasses=rows, track={"storm": "Test"})
+        return subprocess.CompletedProcess([], 0, json.dumps(data))
+
+    def test_multi_specs_online_and_preset_widths(self):
+        for raw, eye in ((" ALL ", "120"), ("套图", "120"), ("all 240", "240"), ("套图 240", "240")):
+            cmd = self.invoke(["3", "12 130", raw, ""], "--microwave", "--comparison")
+            self.assertEqual(cmd[cmd.index("--specs")+1:cmd.index("--auto-center")], [
+                f"89PCT:{eye}", f"89H:{eye}", "89PCT:1000s", "89H:1000s", "37COLOR:500", "10H:600"])
+            self.assertEqual(cmd[cmd.index("--anchor-band")+1], "89")
+            self.assertIn("native", cmd)
+        cmd = self.invoke(["3", "12 130", "89H 240，PCT w, 89/91, 37c 600, 10H", ""], "--microwave")
+        self.assertEqual(cmd[cmd.index("--specs")+1:cmd.index("--auto-center")],
+                         ["89H:240", "89PCT:1000s", "89PCT:120", "37COLOR:600", "10H:600"])
+        self.assertEqual(cmd[cmd.index("--anchor-band")+1], "10")
+        self.run.reset_mock()
+        for raw in ("all 0", "套图 nan", "all inf", "套图 1401", "all 240p", "89, 10H w", "89H,,37c"):
+            self.invoke(["3", "12 130", raw], "--microwave", status=1)
+        self.run.assert_not_called()
+
+    def test_ranges_dedup_and_confirmation(self):
+        for raw, expected in (("1-2", [1, 2]), ("1, 3", [1, 3]), ("3，1-2, 1", [1, 2, 3]),
+                              ("ALL", [1, 2, 3]), ("全部", [1, 2, 3])):
+            self.assertEqual(launcher.overpass_indices(raw, 3), expected)
+        for raw in ("0", "1,4", "2-1", "1-", "1,,2"):
+            with self.assertRaises(ValueError):
+                launcher.overpass_indices(raw, 3)
+        self.run.return_value.stdout = self.listing(7, "PPS Research").stdout
+        with patch("builtins.input", side_effect=["4", "2420", "", "all", ""]) as ask:
+            self.assertEqual(launcher.main(["--microwave"]), 0)
+            self.assertIn("y/N", ask.call_args.args[0])
+        self.run.assert_called_once()
+        rows = json.loads(self.run.return_value.stdout)["overpasses"]
+        with patch("builtins.input", return_value="Y") as ask:
+            self.assertEqual(len(launcher.selected_overpasses(rows, "all")), 7)
+            ask.assert_called_once()
+        with patch.object(Path, "is_file", side_effect=[True] + [False]*6), patch("builtins.input") as ask:
+            self.assertEqual(len(launcher.selected_overpasses(rows, "all")), 7)
+            self.assertEqual(len(launcher.selected_overpasses(json.loads(self.listing(7).stdout)["overpasses"], "all")), 7)
+            ask.assert_not_called()
+
+    def test_multiple_orbits_continue_without_preview(self):
+        ok = self.run.return_value
+        self.run.side_effect = [self.listing(), ok, subprocess.CompletedProcess([], 1), ok]
+        with redirect_stdout(StringIO()) as body:
+            self.invoke(["4", "2420", "", "3,1-2", "89H w"], "--microwave")
+        self.assertIn("成功 2 张，跳过 1 项", body.getvalue())
+        self.assertIn("[跳过 2/3]", self.errors.getvalue())
+        commands = [c.args[0] for c in self.run.call_args_list[1:]]
+        self.assertEqual([c[c.index("--overpass")+1] for c in commands], ["1.nc", "2.nc", "3.nc"])
+        self.preview.assert_not_called()
+
+    def test_drag_many_once_and_preview_by_final_count(self):
+        paths = [self.folder/"A 1.h5", self.folder/"B 2.h5"]
+        entry = " ".join(f'"{p}"' for p in paths)
+        paths[0].touch()
+        self.invoke([entry], "--microwave", status=1)
+        self.run.assert_not_called()
+        paths[1].touch()
+        self.invoke([entry, "", "套图", "12 130 固定", "A"], "--microwave")
+        self.assertEqual(self.run.call_count, 2)
+        for path, call in zip(paths, self.run.call_args_list):
+            cmd = call.args[0]
+            self.assertEqual(cmd[2], str(path.resolve()))
+            self.assertIn("89PCT:100", cmd)
+            self.assertNotIn("--auto-center", cmd)
+            self.assertIn("native", cmd)
+        self.preview.assert_not_called()
+        self.run.side_effect = [OSError("broken"), self.run.return_value]
+        self.invoke([entry, "", "89,37c", "", ""], "--microwave")
+        self.assertIn("[跳过 1/2]", self.errors.getvalue())
+        self.preview.assert_called_once_with(self.rendered)
+
+    def test_same_orbit_preview_count(self):
+        for count in (2, 1):
+            self.run.return_value.stdout = json.dumps(dict(outputs=[], output_pngs=["one", "two"][:count],
+                                                           skipped=[{"spec": "10H"}]))
+            self.invoke(["3", "10 130", "89H, 37c, 10H", ""], "--microwave")
+            self.assertEqual(self.preview.call_count, int(count == 1))
+
+    def test_tty_history_reuses_listing_and_track(self):
+        ok = self.run.return_value
+        self.run.side_effect = [self.listing(), ok, ok, ok]
+        answers = ["4", "2420", "", "", "", "0", "", "1", "89H w", "2", "37c 500",
+                   "2024-10-29T01:00Z", "all", "B", ""]
+        with (patch.object(sys.stdin, "isatty", return_value=True),
+              patch("builtins.input", side_effect=answers) as ask):
+            self.assertEqual(launcher.main(["--microwave"]), 0)
+            self.assertIn("直接回车或输入 q 退出", ask.call_args.args[0])
+        self.assertEqual(sum("--list-overpasses" in c.args[0] for c in self.run.call_args_list), 1)
+        self.assertEqual(self.run.call_count, 4)
+        for call in self.run.call_args_list[1:]:
+            self.assertIn("--track-stdin", call.args[0])
+            self.assertEqual(json.loads(call.kwargs["input"]), {"storm": "Test"})
+        self.assertIn("过境序号", self.errors.getvalue())
+
+    def test_tty_quit_and_demo_rounds(self):
+        with patch.object(sys.stdin, "isatty", return_value=True):
+            self.invoke(["q"], "--microwave")
+            self.run.assert_not_called()
+            self.invoke(["", "2", "D", "Q"], "--microwave")
+            self.assertEqual([c.args[0][c.args[0].index("--layout")+1] for c in self.run.call_args_list],
+                             ["native", "comparison", "native"])
+            self.run.side_effect = [self.listing()]
+            self.invoke(["4", "2420", "", "Q"], "--microwave")
+            self.invoke([EOFError()], "--microwave")
+
     def test_failures_skip_preview(self):
         self.invoke(["3", "12"], "--microwave", status=1)
         self.invoke(["missing.h5"], "--microwave", status=1)

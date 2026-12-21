@@ -105,6 +105,37 @@ class Archive(unittest.TestCase):
             hd.main()
         return json.loads(buf.getvalue())
 
+    def test_batch_anchor_and_locked_channel_fallback(self):
+        path = self.cache / crop()
+        path.write_bytes(crop_data())
+        for specs, anchor in ((["all"], (89, "PCT")), (["89H:w", "10H"], (10, "H")),
+                              (["37c", "37H"], (37, "COLOR")), (["37H", "89H"], (89, "PCT"))):
+            with (self.subTest(specs=specs), patch.object(hd, "fetch_overpass", wraps=hd.fetch_overpass) as fetch,
+                  patch.object(archive, "crop_path", wraps=archive.crop_path) as resolve):
+                data = self.cli("--storm", "WP222024", "--overpass", path.name, "--utc", archive.iso(REF),
+                                "--specs", *specs, "--out-dir", str(self.cache))
+                self.assertEqual(fetch.call_count, 1)
+                self.assertEqual(resolve.call_count, 1)
+                self.assertEqual((fetch.call_args.kwargs["band"], fetch.call_args.kwargs["channel"]), anchor)
+                self.assertTrue(data["outputs"])
+                for output in data["outputs"]:
+                    self.assertFalse(output["exposed_display"])
+                    self.assertEqual(output["center_source"], "track")
+                    self.assertEqual(output["files"], [path.name])
+                if specs == ["37c", "37H"]:
+                    self.assertEqual([s["band"] for s in data["outputs"]], ["37H"])
+
+    def test_batch_pps_and_track_reuse(self):
+        (self.cache / GMI).write_bytes(orbit_data(0))
+        with (patch.object(hsd, "replay_track", side_effect=AssertionError("duplicate lookup")),
+              patch.object(sys, "stdin", StringIO(json.dumps(TRACK))),
+              patch.object(archive, "selected_file", wraps=archive.selected_file) as resolve):
+            data = self.cli("--storm", "2420", "--track-stdin", "--overpass", GMI, "--utc", archive.iso(REF),
+                            "--specs", "89H:1000p", "37H", "--out-dir", str(self.cache))
+            self.assertEqual(resolve.call_count, 1)
+            self.assertEqual([s["band"] for s in data["outputs"]], ["89H", "37H"])
+            self.assertEqual([s["smooth"] for s in data["outputs"]], [False, False])
+
     def test_dateline_slerp_and_grace(self):
         track = hsd.make_track("local", "x", "", [
             hsd.track_point(REF-HOUR, 50, 170), hsd.track_point(REF+HOUR, 50, -170)])
