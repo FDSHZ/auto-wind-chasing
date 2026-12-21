@@ -10,12 +10,50 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from microwave_hd import (LOW_PALETTES, LOW_RANGES, NATIVE_RANGE, Swath, add_native_labels, degree_label,
+                          color37_pixels, color37_rgb, color37_sigma_km, project_scene,
                           draw_scan_cells, scan_cells, smooth_scan_tb,
                           draw_geo_grid, draw_native_blocks, native_colors, native_extent,
                           native_samples, tangent, tick_degrees)
 
 
 class GeometryTests(unittest.TestCase):
+    def test_color37_formula(self):
+        colors = color37_rgb([215, 278, 262, 220], [165, 270, 255, 215])
+        self.assertEqual(colors.dtype, np.uint8)
+        # PCT(215, 165) = 274 K, so red is 0.30 rather than zero.
+        np.testing.assert_array_equal(colors, [[76, 100, 0], [0, 215, 177],
+                                               [124, 186, 147], [255, 109, 69]])
+
+    def test_color37_smooths_temperature_before_clipping(self):
+        pairs = np.array([[215., 165.], [220., 215.]])
+        owner = np.array([[-1, 0, 1, -1], [-1, -1, 0, -1]])
+        y, x = np.nonzero(owner >= 0)
+        for sigma, background in ((1., [232, 236, 242]), (None, [255, 255, 255])):
+            rgb = color37_pixels(pairs, owner, sigma)
+            self.assertTrue((rgb[owner < 0] == background).all())
+            for row, col in zip(y, x):
+                expected = pairs[owner[row, col]]
+                if sigma:
+                    weights = np.exp(-.5*((y-row)**2 + (x-col)**2))
+                    expected = np.average(pairs[owner[y, x]], axis=0, weights=weights)
+                np.testing.assert_array_equal(rgb[row, col], color37_rgb(*expected))
+
+    def test_color37_shared_mask_gap_and_spacing(self):
+        lon, lat = np.meshgrid(np.arange(4)*.1, [-.1, np.nan, .1])
+        fields = dict(lat=lat, lon=lon, V=np.full_like(lat, 220.), H=np.full_like(lat, 215.),
+                      valid=np.ones_like(lat, dtype=bool))
+        fields["V"][0, 0], fields["H"][0, 1], fields["valid"][0, 2] = np.nan, np.nan, False
+        swaths, _, _ = project_scene({"A": fields}, None, (0., 0.), "COLOR", .818)
+        self.assertEqual(swaths[0].tb.shape, (3, 4))
+        values, owner = draw_scan_cells(swaths, (100, 100), (200, 200))
+        np.testing.assert_array_equal(values, [[220., 215.]]*5)
+        self.assertTrue((owner[100] == -1).all())
+        self.assertAlmostEqual(color37_sigma_km(swaths), 11.12*.45, places=2)
+        for gap, sigma in ((4, 3.5), (29, 12.), (31, 4.5)):
+            x = np.array([[0., gap]])
+            s = Swath(x, x*0, x+200, "", x+180)
+            self.assertEqual(color37_sigma_km([s]), sigma)
+
     def test_scan_cells_match_per_cell_rasterizer(self):
         size = w, h = 111, 95
         extent = native_extent(81, size)

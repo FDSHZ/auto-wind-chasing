@@ -392,7 +392,8 @@ def search_settings(center, sensor, band, channel, width_km):
         raise ValueError(NO_SSMIS_10)
     radius = max(75.0, width_km * 0.45)
     if band in LOW_BANDS:
-        channel = "H"
+        if band != 37 or channel != "COLOR":
+            channel = "H"
         radius = min(100.0, radius)
     else:
         radius = min(150.0, radius)

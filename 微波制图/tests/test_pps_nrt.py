@@ -45,6 +45,41 @@ def fixture(path, lat, hour, minute):
 
 
 class NRT(unittest.TestCase):
+    def test_color_search_requires_coincident_finite_channels(self):
+        for width, expected in ((100, 75), (200, 90), (500, 100)):
+            _, channel, radius = p.search_settings((0, 0), "auto", 37, "COLOR", width)
+            self.assertEqual((channel, radius), ("COLOR", expected))
+        path = self.cache / SECOND
+        fixture(path, 0., 12, 0)
+        scene = microwave_hd.read_scene(path, "COLOR", "gmi", band=37)
+        fields = scene.horns[""]
+        fields["V"][0], fields["H"][1] = np.nan, np.nan
+        upper = REF + timedelta(minutes=1)
+        self.assertIsNone(p.measured(scene, (0, 0), channel, REF, upper))
+        fields["V"][0, 2] = 255.
+        self.assertEqual(p.measured(scene, (0, 0), channel, REF, upper)[0], 0.)
+
+    def test_color_online_center_reopens_high_band(self):
+        fixture(self.cache/SECOND, 0., 12, 0)
+        with h5py.File(self.cache/SECOND, "r+") as f:
+            f["S1/Tc"][...] = np.arange(9)+180.
+        argv = ["hd", "--nrt", "--utc", REF.isoformat(), "--center", "0", "0", "--auto-center",
+                "--cache", str(self.cache), "--channel", "37COLOR", "--out", str(self.cache/"chart.png")]
+        with (patch.object(sys, "argv", argv), patch.object(p, "listing", return_value=[SECOND]),
+              patch.object(p, "load_tles", return_value={}), patch.object(p, "pps_open", side_effect=AssertionError),
+              patch("mw_center.find_mw_center", return_value=None) as find,
+              patch.object(microwave_hd, "render_native", return_value={}) as render,
+              redirect_stdout(io.StringIO()) as output):
+            microwave_hd.main()
+        high = find.call_args.args[0]
+        self.assertEqual(high.instrument.frequency, 89.)
+        np.testing.assert_array_equal(high.horns[""]["V"], 187.)
+        np.testing.assert_array_equal(high.low_horns[""]["H"], 186.)
+        swath = render.call_args.args[0][0]
+        np.testing.assert_array_equal(swath.tb, 185.)
+        np.testing.assert_array_equal(swath.tb_h, 186.)
+        self.assertIsNone(json.loads(output.getvalue())["range"])
+
     def test_width_search_radius(self):
         for band in (89, 91, 37, 10):
             for width, high_radius in ((100, 75), (160, 75), (240, 108), (300, 135),

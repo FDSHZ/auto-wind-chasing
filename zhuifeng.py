@@ -62,12 +62,12 @@ def manual_args():
 
 
 def microwave_band(options):
-    raw = input("波段 89/91（可填 89H / 89V / PCT，回车默认 89/91）、37 或 10 GHz，可空格连填宽度如 89H w：")
+    raw = input("波段 89/91（默认，可填 89H / 89V / PCT）、37、37color / 37c 或 10 GHz，可连填宽度如 37c 500p：")
     width = None
     # Keep 89 / 91 and separated polarization names together before splitting off a width.
     raw = re.sub(r"\s*/\s*", "/", raw)
     parts = raw.rsplit(maxsplit=1)
-    if len(parts) == 2 and parts[1].upper() not in ("H", "V", "PCT"):
+    if len(parts) == 2 and parts[1].upper() not in ("H", "V", "PCT", "COLOR", "C", "RGB"):
         raw, width = parts
     choice = "".join(raw.split()).upper()
     if choice in ("", "89", "91", "89/91"):
@@ -75,7 +75,7 @@ def microwave_band(options):
     high = re.fullmatch(r"(?:89|91|89/91)?(H|V|PCT)", choice)
     if high:
         return 89, high[1], width
-    low = re.fullmatch(r"(\d+(?:\.\d+)?)(H|V|PCT)?", choice)
+    low = re.fullmatch(r"(\d+(?:\.\d+)?)(H|V|PCT|COLOR|C|RGB)?", choice)
     if low:
         freq, pol = low.groups()
         if freq in ("36", "36.5", "36.64", "36.75", "37", "37.0"):
@@ -85,17 +85,21 @@ def microwave_band(options):
         else:
             band = None
         if band is not None:
-            if pol in ("V", "PCT"):
-                raise ValueError("10 / 37 GHz 仅支持 H 极化。")
+            color = band == 37 and pol in ("COLOR", "C", "RGB")
+            if pol not in (None, "H") and not color:
+                raise ValueError("10 GHz 仅支持 H 极化，37 GHz 仅支持 H 极化或 37COLOR。")
             options.comparison = False
-            return band, "H", width
-    raise ValueError("请选择 89/91（可选 H / V / PCT）、37 或 10 GHz。")
+            return band, "COLOR" if color else "H", width
+    raise ValueError("请选择 89/91（可选 H / V / PCT）、37、37color 或 10 GHz。")
 
 
-def microwave_width(band, default_width, *, allow_smooth=True, raw=None):
-    high = band in (89, 91)
+def microwave_width(band, default_width, *, channel=None, allow_smooth=True, raw=None):
+    color = band == 37 and channel == "COLOR"
+    allow_smooth = allow_smooth and (band in (89, 91) or color)
     if raw is None:
-        if high and allow_smooth:
+        if color:
+            raw = input("画面宽度 km（回车默认 500 平滑合成，填 w 画 1000 全景，加 p 如 500p 切像素风格）：")
+        elif allow_smooth:
             raw = input(f"画面宽度 km（回车默认 {default_width} 眼墙细看；填 w 或 1000 画平滑全景，也可填任意宽度如 240）：")
         else:
             raw = input(f"画面宽度 km（回车默认 {default_width}）：")
@@ -104,8 +108,8 @@ def microwave_width(band, default_width, *, allow_smooth=True, raw=None):
         value = "1000s"
     flags = []
     if value.endswith(("s", "p")):
-        if not high or not allow_smooth:
-            raise ValueError("w / 全景及 s、p 后缀仅支持 89/91 GHz 单幅图，低频或四联请填数字宽度。")
+        if not allow_smooth:
+            raise ValueError("w / 全景及 s、p 后缀仅支持 89/91 GHz 单幅图和 37COLOR，10H、37H 或四联请填数字宽度。")
         flags.append("--smooth" if value.endswith("s") else "--no-smooth")
         value = value[:-1]
     try:
@@ -123,7 +127,7 @@ def online_microwave_args(options):
     if channel is not None:
         args.extend(["--channel", channel])
     default = {89: 120, 37: 500, 10: 600}[band]
-    return args + microwave_width(band, default, allow_smooth=not options.comparison, raw=raw)
+    return args + microwave_width(band, default, channel=channel, allow_smooth=not options.comparison, raw=raw)
 
 
 def historical_args(command, options):
@@ -186,7 +190,7 @@ def local_args(entry, options):
             channel = input(f"通道 H、V 或 PCT（回车默认 {default_channel}）：").strip().upper() or default_channel
     else:
         width = 600 if band == 10 else 500
-    width_args = microwave_width(band, width, allow_smooth=not options.comparison, raw=raw)
+    width_args = microwave_width(band, width, channel=channel, allow_smooth=not options.comparison, raw=raw)
     center = options.center
     if not center:
         if options.auto_center:

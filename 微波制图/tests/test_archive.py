@@ -515,6 +515,7 @@ class Archive(unittest.TestCase):
         for source, band, width_input, expected, channel, width in (
             (None, "10.85h", [""], "10", "H", "600"),
             ("NOAA TC PRIMED", "36.75", ["800"], "37", "H", "800"),
+            ("NOAA TC PRIMED", "37 color", ["1000p"], "37", "COLOR", "1000"),
             ("PPS Research", "", [""], "89", None, "120"),
             ("PPS Research", "89h w", [], "89", "H", "1000"),
             ("NOAA TC PRIMED", "91 V", ["240"], "89", "V", "240"),

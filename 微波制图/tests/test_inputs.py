@@ -20,6 +20,59 @@ class ReadSceneTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
 
+    def test_color_npz_requires_both_polarizations(self):
+        path = self.root / "pair.npz"
+        arrays = dict(lat_A=LAT, lon_A=LON, V_A=LAT+220, H_A=LAT+180, frequency_ghz=36.5)
+        np.savez(path, **arrays)
+        fields = read_scene(path, "COLOR", band=37).horns["A"]
+        for key in ("V_A", "H_A"):
+            np.testing.assert_array_equal(fields[key[0]], arrays[key])
+            np.savez(path, **{k: v for k, v in arrays.items() if k != key})
+            with self.assertRaisesRegex(ValueError, key):
+                read_scene(path, "COLOR", band=37)
+        with self.assertRaisesRegex(ValueError, "仅支持 91 GHz"):
+            read_scene(self.root/"test.NS", "COLOR", band=37)
+
+    def test_color_uses_complete_pair_in_one_scan_group(self):
+        path = self.root / "pair.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["FileHeader"] = "InstrumentName=GMI"
+            g = f.create_group("S1")
+            g["Latitude"], g["Longitude"] = LAT, LON
+            g["Tc"] = np.broadcast_to([211., 180., 235.], (*LAT.shape, 3))
+            g["Tc"].attrs["LongName"] = "1) 36.64H 2) 36.5H 3) 36.5V"
+        scene = read_scene(path, "COLOR", band=37)
+        self.assertEqual(scene.instrument.frequency, 36.5)
+        np.testing.assert_array_equal(scene.horns[""]["V"], 235.)
+        np.testing.assert_array_equal(scene.horns[""]["H"], 180.)
+        with h5py.File(path, "w") as f:
+            f["overpass_metadata/instrument_name"] = b"GMI"
+            for pol in "VH":
+                g = f.create_group("passive_microwave/S"+pol)
+                g["latitude"], g["longitude"], g["TB_36.64"+pol] = LAT, LON, LAT+200
+        with self.assertRaisesRegex(ValueError, "37COLOR"):
+            read_scene(path, "COLOR", band=37)
+        with h5py.File(path, "r+") as f:
+            g = f["passive_microwave/SH"]
+            g["TB_36.5V"], g["TB_36.5H"] = LAT+230, LAT+170
+        fields = read_scene(path, "COLOR", band=37).horns[""]
+        np.testing.assert_array_equal(fields["V"], LAT+230)
+        np.testing.assert_array_equal(fields["H"], LAT+170)
+
+    def test_color_amsr2_single_scan_and_89a_registration(self):
+        path = self.root / "amsr2.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["CoRegistrationParameterA1"] = "36G-0.0"
+            f.attrs["CoRegistrationParameterA2"] = "36G-0.0"
+            for key, data in (("Latitude", LAT), ("Longitude", LON)):
+                f[key+" of Observation Point for 89A"] = np.repeat(data[:1], 2, axis=1)
+            f["Brightness Temperature (36.5GHz,V)"] = LAT[:1]+220
+            f["Brightness Temperature (36.5GHz,H)"] = LAT[:1]+190
+        fields = read_scene(path, "COLOR", band=37).horns[""]
+        np.testing.assert_allclose(fields["lat"], LAT[:1])
+        np.testing.assert_array_equal(fields["V"], LAT[:1]+220)
+        np.testing.assert_array_equal(fields["H"], LAT[:1]+190)
+
     def test_low_pps_indexes_and_navigation(self):
         for sensor, band, group, index, freq in (
                 ("GMI", 10, "S1", 1, 10.65), ("GMI", 37, "S1", 6, 36.64),
@@ -190,6 +243,10 @@ class ReadSceneTests(unittest.TestCase):
         self.assertEqual(s37.instrument.band("H"), "37H")
         np.testing.assert_array_equal(s37.horns[""]["H"], LAT+103)
         np.testing.assert_array_equal(s37.horns[""]["lat"], LAT+1)
+        pair = read_scene(mwi_sdr, "COLOR", band=37).horns[""]
+        np.testing.assert_array_equal(pair["lat"], LAT+1)
+        np.testing.assert_array_equal(pair["V"], LAT+102)
+        np.testing.assert_array_equal(pair["H"], LAT+103)
 
         # Tied minimum frequency delta in MWI SDR raises ValueError.
         with h5py.File(mwi_sdr, "w") as f:
@@ -383,6 +440,9 @@ class ReadSceneTests(unittest.TestCase):
         np.testing.assert_array_equal(low["lat"], LAT+1)
         np.testing.assert_array_equal(low["V"], LAT+210)
         self.assertFalse(low["valid"][0, 1])
+        pair = read_scene(path, "COLOR", band=37).horns[""]
+        for key in ("lat", "lon", "V", "H", "valid"):
+            np.testing.assert_array_equal(pair[key], low[key])
 
     def test_pps_v08_rt_nc(self):
         for satellite, sensor, key, group, count, freq in (

@@ -22,6 +22,8 @@ class Instrument:
     sample_gap: float
 
     def band(self, channel):
+        if channel == "COLOR":
+            return "37COLOR"
         if 10 <= self.frequency <= 11:
             return f"{self.frequency:g}{channel}"
         if 36 <= self.frequency <= 37.5:
@@ -131,7 +133,7 @@ def metadata_center(metadata):
 
 
 def needed_channels(channel):
-    return ("V", "H") if channel == "PCT" else (channel,)
+    return ("V", "H") if channel in ("PCT", "COLOR") else (channel,)
 
 
 def cleaned_tb(values):
@@ -158,6 +160,9 @@ def read_npz_scene(path, channel, requested, band=89):
         for horn in ("A", "B"):
             if f"lat_{horn}" not in data:
                 continue
+            missing = [f"{key}_{horn}" for key in ("lon", *channels) if f"{key}_{horn}" not in data]
+            if missing:
+                raise ValueError(f"NPZ 缺少 {instrument.band(channel)} 所需数组：{'、'.join(missing)}。")
             fields = {key: data[f"{key}_{horn}"] for key in ("lat", "lon", *channels)}
             for key in channels:
                 fields[key] = cleaned_tb(fields[key])
@@ -220,10 +225,10 @@ def amsr2_low(file, datasets, horns, band=37, channel="PCT", freq="36.5"):
         return None
 
     def scan(array):
-        return array if channel == "H" and array.ndim == 2 else array.squeeze()
+        return array if channel in ("H", "COLOR") and array.ndim == 2 else array.squeeze()
 
     fields = {pol: scan(jaxa_tb(file[datasets[name]])) for pol, name in names.items()}
-    shape = fields["V" if channel == "PCT" else "H"].shape
+    shape = next(iter(fields.values())).shape
     for suffix in (freq, freq.split(".")[0], freq+"GHz"):
         keys = [f"{axis} of Observation Point for {suffix}" for axis in ("Latitude", "Longitude")]
         if all(k in datasets for k in keys):
@@ -231,7 +236,7 @@ def amsr2_low(file, datasets, horns, band=37, channel="PCT", freq="36.5"):
                            for k, name in zip(("lat", "lon"), keys)})
             break
     else:
-        if channel == "H":
+        if channel in ("H", "COLOR"):
             keys = ("Latitude of Observation Point for 89A", "Longitude of Observation Point for 89A")
             if not all(k in datasets for k in keys):
                 return None
@@ -258,7 +263,7 @@ def read_jaxa(file, datasets, channel, instrument, band=89):
             if horns:
                 return Scene(horns, metadata_center(file.attrs), replace(instrument, frequency=float(freq)),
                              "JAXA AMSR2 L1B", time_utc)
-        raise ValueError(f"AMSR2 缺少 {band} GHz H 亮温、定位或配准系数。")
+        raise ValueError(f"AMSR2 缺少 {instrument.band(channel)} 亮温、定位或配准系数。")
     horns = {}
     quality_key = datasets.get("Pixel Data Quality 89")
     quality = file[quality_key][...].squeeze() if quality_key else None
@@ -405,7 +410,7 @@ def concat_fields(fields):
     return {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]}
 
 
-def pps_low_pair(key, name, declared):
+def pps_low_pair(key, name, declared, nominal_freq=None):
     if not declared:
         if key in PPS_LOW_CHANNELS:
             group, v, h = PPS_LOW_CHANNELS[key]
@@ -413,10 +418,15 @@ def pps_low_pair(key, name, declared):
                 return {"V": v, "H": h}
         return {}
     pairs = {}
+    lower, upper = (36.5, 37.0) if nominal_freq is None else LOW_BANDS[37]
     for i, freq, pol in declared:
-        if 36.5 <= float(freq) <= 37.0:
+        if lower <= float(freq) <= upper:
             pairs.setdefault(float(freq), {})[pol.upper()] = int(i)-1
-    return next((p for p in pairs.values() if len(set(p.values())) == 2), {})
+    complete = [freq for freq, p in pairs.items() if len(set(p.values())) == 2]
+    if not complete:
+        return {}
+    freq = complete[0] if nominal_freq is None else min(complete, key=lambda f: abs(f - nominal_freq))
+    return pairs[freq]
 
 
 def read_pps(file, channel, instrument, time_utc, band=89):
@@ -440,6 +450,8 @@ def read_pps(file, channel, instrument, time_utc, band=89):
             continue
         tb = group["Tc"]
         declared, indexes = pps_band_labels(tb, target, nominal_freq if band in LOW_BANDS else None)
+        if channel == "COLOR" and declared:
+            indexes = pps_low_pair(key, name, declared, nominal_freq)
         if name in fallback and not declared:
             _, v, h = fallback[name]
             indexes = {"V": v, "H": h}
@@ -512,10 +524,15 @@ def read_tc_primed(file, channel, instrument, time_utc, band=89):
             for name in group:
                 match = re.fullmatch(r"TB_(\d+(?:\.\d+)?)H", name)
                 if match and matches_frequency(float(match[1]), band):
+                    names = {pol: name[:-1] + pol for pol in selectors}
+                    if channel == "COLOR" and not all(
+                            k in group and group[k].shape == group[name].shape
+                            for k in ("latitude", "longitude", *names.values())):
+                        continue
                     freq = float(match[1])
                     delta = abs(freq - nominal_freq)
                     if best_low is None or delta < best_low[0]:
-                        best_low = (delta, freq, group, name)
+                        best_low = (delta, freq, group, names)
             continue
         if channel == "PCT" and {"latitude", "longitude"}.issubset(group):
             for name in group:
@@ -538,9 +555,9 @@ def read_tc_primed(file, channel, instrument, time_utc, band=89):
             fields.update({pol: cleaned_tb(hdf_array(group[name])) for pol, name in names.items()})
             horns[horn] = fields
     if best_low is not None:
-        _, freq, group, name = best_low
+        _, freq, group, names = best_low
         fields = fields_at(group, "latitude", "longitude")
-        fields["H"] = cleaned_tb(hdf_array(group[name]))
+        fields.update({pol: cleaned_tb(hdf_array(group[name])) for pol, name in names.items()})
         horns[""] = fields
         instrument = replace(instrument, frequency=freq)
     if not horns:
@@ -578,11 +595,20 @@ def find_mwi_channel(frequencies, band, polarizations=None, pol=None):
 
 def read_mwi_sdr(file, channel, instrument):
     nominal_freq = instrument.frequency
-    position = find_mwi_channel(file["BandFrequency"][...], nominal_freq)
-    fields = {name: hdf_array(file[key], position)
-              for name, key in (("lat", "Latitude"), ("lon", "Longitude"))}
+    bands = file["BandFrequency"][...]
     frequencies = file["ChanFrequency"][...]
     polarizations = np.array([as_text(v).upper() for v in file["ChanPolarization"][...]])
+    if channel == "COLOR":
+        paired = np.intersect1d(frequencies[polarizations == "V"], frequencies[polarizations == "H"])
+        frequencies = np.where(np.isin(frequencies, paired), frequencies, np.nan)
+        # Some SDRs round the navigation frequency. Prefer an exact pair when available.
+        if any(matches_frequency(f, 37) for f in np.intersect1d(bands, paired)):
+            bands = np.where(np.isin(bands, paired), bands, np.nan)
+    position = find_mwi_channel(bands, nominal_freq)
+    fields = {name: hdf_array(file[key], position)
+              for name, key in (("lat", "Latitude"), ("lon", "Longitude"))}
+    if channel == "COLOR" and bands[position] in paired:
+        frequencies = np.where(frequencies == bands[position], frequencies, np.nan)
     is_low = any(matches_frequency(nominal_freq, key) for key in LOW_BANDS)
     for pol in needed_channels(channel):
         index = find_mwi_channel(frequencies, nominal_freq, polarizations, pol)
@@ -737,8 +763,10 @@ def read_scene(path, channel, requested="auto", *, band=89):
         requested = sensor_key(requested)
         if band == 10 and requested in SSMIS_KEYS:
             raise ValueError(NO_SSMIS_10)
-        if channel != "H":
-            raise ValueError("10 / 37 GHz 仅支持 H 极化。")
+        if channel != "H" and not (band == 37 and channel == "COLOR"):
+            raise ValueError("10 GHz 仅支持 H 极化，37 GHz 仅支持 H 极化或 37COLOR。")
+    elif channel == "COLOR":
+        raise ValueError("COLOR 仅支持 37 GHz。")
     if path.suffix.lower() == ".ns":
         return read_class_sdr(path.read_bytes(), path.name, channel, requested)
     if path.name.lower().endswith(".ns.gz"):

@@ -33,6 +33,7 @@ class Swath:
     y: np.ndarray
     tb: np.ndarray
     horn: str
+    tb_h: np.ndarray | None = None  # 37COLOR stores V in tb and the paired H here.
 
 
 @dataclass
@@ -177,8 +178,15 @@ def channel_bt(fields, channel, pct_theta):
 
 def horn_coordinates_and_brightness(fields, horn, channel, pct_theta):
     lat, lon = fields["lat"], fields["lon"]
-    tb = channel_bt(fields, channel, pct_theta)
-    if lat.ndim != 2 or lat.shape[1] < 2 or lon.shape != lat.shape or tb.shape != lat.shape:
+    if channel == "COLOR":
+        if fields["H"].shape != fields["V"].shape:
+            raise ValueError("37COLOR 的 V、H 亮温必须共用同一扫描网格。")
+        paired = np.isfinite(fields["V"]) & np.isfinite(fields["H"])
+        tb = np.where(paired, fields["V"], np.nan)
+    else:
+        tb = channel_bt(fields, channel, pct_theta)
+    min_samples = 1 if channel == "COLOR" else 2
+    if lat.ndim != 2 or lat.shape[1] < min_samples or lon.shape != lat.shape or tb.shape != lat.shape:
         raise ValueError(f"Horn {horn}: latitude, longitude and brightness must share (scan, sample) shape.")
     geo_valid = (abs(lat) <= 90) & (lon >= -180) & (lon <= 360)
     if "valid" in fields:
@@ -216,11 +224,15 @@ def project_scene(horns, stored_center, center, channel, pct_theta, *, keep_scan
         # Keep complete scans for along-scan tangents. Even the largest map
         # (1400 km square) fits within 15 degrees of latitude at any longitude.
         rows = (np.abs(lat-center[0]) <= 15).any(axis=1)
-        if keep_scan_gaps and rows.any():
+        if (keep_scan_gaps or channel == "COLOR") and rows.any():
             # Retain missing rows between scans so their neighbors remain separated.
             indices = np.flatnonzero(rows)
             rows = slice(indices[0], indices[-1]+1)
-        swaths.append(Swath(*local_xy(lat[rows], lon[rows], *center), tb[rows], horn))
+        values = tb[rows]
+        horizontal = None
+        if channel == "COLOR":
+            horizontal = np.where(np.isfinite(values), horns[horn]["H"][rows], np.nan)
+        swaths.append(Swath(*local_xy(lat[rows], lon[rows], *center), values, horn, horizontal))
     return swaths, center, source
 
 
@@ -386,6 +398,22 @@ def native_colors(values, scale, palette=NATIVE_PALETTE):
                     axis=-1).round().astype(np.uint8)
 
 
+COLOR37_STATES = ((215, 165), (278, 270), (262, 255), (220, 215))
+
+
+def color37_rgb(v, h):
+    """NRL 37 GHz Color, with the fixed 37 GHz PCT coefficient."""
+    v, h = np.asarray(v, dtype=float), np.asarray(h, dtype=float)
+    pct = 2.18 * v - 1.18 * h
+    rgb = np.stack(((280 - pct) / 20, (v - 160) / 140, (h - 180) / 130), axis=-1)
+    return np.rint(np.clip(rgb, 0, 1) * 255).astype(np.uint8)
+
+
+def color37_track(position):
+    """Interpolate V and H from ocean (0) to deep convection (3)."""
+    return tuple(np.interp(position, range(4), values) for values in zip(*COLOR37_STATES))
+
+
 def native_extent(width, size=None):
     """Return map spans in km. A scalar width always specifies the horizontal span."""
     aspect = 1.0 if size is None or np.isscalar(size) else size[1] / size[0]
@@ -457,11 +485,17 @@ def draw_native_blocks(samples, width, size, instrument=None):
 
 
 def sample_spacing(swaths, max_gap):
-    """Estimate rectangle axes for optional nominal/grid output from native spacing."""
+    """Median native steps along both axes, using valid pairs for 37COLOR."""
     steps = []
     for axis in (1, 0):
-        distances = np.concatenate([np.hypot(np.diff(s.x, axis=axis), np.diff(s.y, axis=axis)).ravel()
-                                    for s in swaths])
+        distances = []
+        for s in swaths:
+            step = np.hypot(np.diff(s.x, axis=axis), np.diff(s.y, axis=axis))
+            if s.tb_h is not None:
+                valid = np.isfinite(s.tb) & np.isfinite(s.tb_h)
+                step = step[(valid[:, 1:] & valid[:, :-1]) if axis else (valid[1:] & valid[:-1])]
+            distances.append(step.ravel())
+        distances = np.concatenate(distances)
         valid = distances[(distances > 0) & (distances <= max_gap)]
         steps.append(float(np.median(valid)) if valid.size else None)
     along, across = steps
@@ -473,8 +507,11 @@ def sample_spacing(swaths, max_gap):
 def scan_cells(swath, extent, max_gap=30.0):
     """Return visible centers, TB and four corners from the two native scan axes."""
     x, y, tb = swath.x, swath.y, swath.tb
+    valid = np.isfinite(tb)
+    if swath.tb_h is not None:
+        valid &= np.isfinite(swath.tb_h)
     rows, cols = np.nonzero((abs(x) <= extent[0]/2 + max_gap)
-                            & (abs(y) <= extent[1]/2 + max_gap) & np.isfinite(tb))
+                            & (abs(y) <= extent[1]/2 + max_gap) & valid)
     centers = np.column_stack((x[rows, cols], y[rows, cols]))
 
     def offset(dr, dc):
@@ -507,7 +544,10 @@ def scan_cells(swath, extent, max_gap=30.0):
         # All four neighboring cells agree on the mean of their four centers.
         diagonal = np.where(shared[:, None], diagonal, u+v)
         corners.append(centers + (u + v + diagonal)/4)
-    return centers, tb[rows, cols], np.stack(corners, axis=1)
+    values = tb[rows, cols]
+    if swath.tb_h is not None:
+        values = np.column_stack((values, swath.tb_h[rows, cols]))
+    return centers, values, np.stack(corners, axis=1)
 
 
 def draw_scan_cells(swaths, extent, size):
@@ -591,7 +631,7 @@ def tick_degrees(center, span):
     return np.arange(start, stop + 1) * step
 
 
-def draw_geo_grid(plot, width, center):
+def draw_geo_grid(plot, width, center, *, color_coverage=None):
     """Draw graticules in the same projection used for the samples."""
     plot_w, plot_h = plot.size
     width_x, width_y = native_extent(width, plot.size)
@@ -603,6 +643,7 @@ def draw_geo_grid(plot, width, center):
     lats, lons = np.linspace(*bounds_lat, 97), np.linspace(longitude - lon_pad, longitude + lon_pad, 97)
     overlay = Image.new("RGBA", plot.size)
     grid = ImageDraw.Draw(overlay)
+    ink = (222, 228, 234, 150) if color_coverage is not None else (100, 100, 100, 135)
     labels = []
     for is_lon, values in [(True, tick_degrees(longitude, lon_pad)), (False, tick_degrees(latitude, lat_pad))]:
         for value in values:
@@ -623,8 +664,11 @@ def draw_geo_grid(plot, width, center):
             # Pillow includes both endpoints and clips each dash to the overlay.
             dashes = np.arange(0, distance[-1], 10)[:, None] + [0, 5]
             for xs, ys in zip(np.interp(dashes, distance, px), np.interp(dashes, distance, py)):
-                grid.line((xs[0], ys[0], xs[1], ys[1]), fill=(100, 100, 100, 135))
-    plot.paste(overlay, mask=overlay.getchannel("A"))
+                grid.line((xs[0], ys[0], xs[1], ys[1]), fill=ink)
+    alpha = overlay.getchannel("A")
+    if color_coverage is not None:
+        alpha.paste(0, mask=Image.fromarray(~color_coverage))
+    plot.paste(overlay, mask=alpha)
     return labels
 
 
@@ -718,6 +762,50 @@ def smooth_scan_tb(values, owner, sigma_px):
     return tb
 
 
+def color37_sigma_km(swaths):
+    try:
+        spacing = sample_spacing(swaths, 30.0)
+    except ValueError:  # Isolated samples have no measurable spacing.
+        return 4.5
+    return min(12.0, max(3.5, 0.45 * max(spacing)))
+
+
+def color37_pixels(values, owner, sigma_px):
+    covered = owner >= 0
+    if sigma_px is None:
+        rgb = np.full((*owner.shape, 3), 255, dtype=np.uint8)
+        rgb[covered] = color37_rgb(*values.T)[owner[covered]]
+    else:
+        v, h = (smooth_scan_tb(tb, owner, sigma_px)[covered] for tb in values.T)
+        rgb = np.full((*owner.shape, 3), (232, 236, 242), dtype=np.uint8)
+        rgb[covered] = color37_rgb(v, h)
+    return rgb
+
+
+def native_legend(args, palette, height):
+    if args.channel == "COLOR":
+        labels = ("海面", "暖雨", "层云", "深对流") if args.zh else ("Ocean", "Rain", "Strat.", "Ice")
+        rows = np.rint(np.linspace(height - 1, 0, 4)).astype(int)
+        positions = np.interp(np.arange(height), rows[::-1], [3, 2, 1, 0])
+        legend = color37_rgb(*color37_track(positions))
+        return legend, list(zip(rows, labels)), "NRL 37 GHz Color (PCT / V / H)"
+
+    low, high = args.range
+    legend = native_colors(np.linspace(high, low, height), args.range, palette)
+    if args.band in LOW_BANDS and (low, high) == LOW_RANGES[args.band]:
+        color_ticks = LOW_TICKS[args.band]
+    elif args.exposed:
+        color_ticks = [value for value, _ in palette]
+    elif (low, high) == NATIVE_RANGE:
+        color_ticks = np.arange(low, high, 25)
+    elif 60 <= high - low <= 220:
+        color_ticks = np.arange(math.ceil(low / 20) * 20, high + 0.01, 20)
+    else:
+        color_ticks = np.linspace(low, high, 5)
+    ticks = [(round((height - 1) * (high - value) / (high - low)), f"{value:g}") for value in color_ticks]
+    return legend, ticks, "Brightness Temperature (K)"
+
+
 def render_native(swaths, width, center, path, annotation, args, instrument=None):
     size = (990, 860)
     plot_w, plot_h = size
@@ -725,8 +813,9 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
     right, bottom = plot_x + plot_w - 1, plot_y + plot_h - 1
     extent = native_extent(width, size)
     low_band = args.band in LOW_BANDS
+    color = args.channel == "COLOR"
     profile = instrument or INSTRUMENTS["amsr2"]
-    if args.panorama or (low_band and args.tile_width == "sample"):
+    if color or args.panorama or (low_band and args.tile_width == "sample"):
         values, owner = draw_scan_cells(swaths, extent, size)
     else:
         samples = np.concatenate([native_samples(s, extent, args.tile_width == "sample", instrument)
@@ -737,7 +826,10 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
     if not np.any(covered):
         raise ValueError("No usable native sample intersects this map. Check the center and swath.")
     palette = LOW_PALETTES.get(args.band, EXPOSED_PALETTE if args.exposed else NATIVE_PALETTE)
-    if args.smooth:
+    if color:
+        sigma_px = color37_sigma_km(swaths) / (extent[0] / plot_w) if args.smooth else None
+        rgb = color37_pixels(values, owner, sigma_px)
+    elif args.smooth:
         sigma_km = max(2.0, 0.35 * max(profile.footprint))
         tb = smooth_scan_tb(values, owner, sigma_km / (extent[0] / plot_w))
         rgb = np.full((*owner.shape, 3), (232, 236, 242), dtype=np.uint8)
@@ -747,7 +839,7 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
         rgb = np.full((*owner.shape, 3), 255, dtype=np.uint8)
         rgb[covered] = colors[owner[covered]]
     plot = Image.fromarray(rgb)
-    ticks = draw_geo_grid(plot, extent, center)
+    ticks = draw_geo_grid(plot, extent, center, color_coverage=covered if color else None)
     cutoff = None if args.no_labels else args.label_max
     count = 0
     if not low_band and not args.panorama:
@@ -760,7 +852,7 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
     band = profile.band(args.channel)
     title = " ".join(filter(None, (profile.title, horn_pair, band)))
     if args.demo:
-        title = "模拟眼墙  /  原始扫描色块"
+        title = "模拟眼墙  /  双极化合成" if color else "模拟眼墙  /  原始扫描色块"
         if low_band:
             title += "  " + band
     if annotation:
@@ -783,27 +875,17 @@ def render_native(swaths, width, center, path, annotation, args, instrument=None
             draw.line((plot_x - 6, y, plot_x, y), fill="black")
             draw.text((plot_x - 10, y), label, font=tick_font, fill="black", anchor="rm")
 
-    low, high = args.range
     legend_x, legend_w = right + 17, 26
     legend_right = legend_x + legend_w - 1
-    legend = native_colors(np.linspace(high, low, plot_h), args.range, palette)
+    legend, color_ticks, axis_title = native_legend(args, palette, plot_h)
     page.paste(Image.fromarray(np.repeat(legend[:, None, :], legend_w, axis=1)), (legend_x, plot_y))
     draw.rectangle((legend_x, plot_y, legend_right, bottom), outline="black")
-    if low_band and (low, high) == LOW_RANGES[args.band]:
-        color_ticks = LOW_TICKS[args.band]
-    elif args.exposed:
-        color_ticks = [value for value, _ in palette]
-    elif (low, high) == NATIVE_RANGE:
-        color_ticks = np.arange(low, high, 25)
-    elif 60 <= high - low <= 220:
-        color_ticks = np.arange(math.ceil(low / 20) * 20, high + 0.01, 20)
-    else:
-        color_ticks = np.linspace(low, high, 5)
-    for value in color_ticks:
-        y = plot_y + round((plot_h - 1) * (high - value) / (high - low))
+    if color:
+        tick_font = chart_font("深对流" if args.zh else "Ocean", 15)
+    for offset, label in color_ticks:
+        y = plot_y + int(offset)
         draw.line((legend_right, y, legend_right + 6, y), fill="black")
-        draw.text((legend_right + 10, y), f"{value:g}", font=tick_font, fill="black", anchor="lm")
-    axis_title = "Brightness Temperature (K)"
+        draw.text((legend_right + 10, y), label, font=tick_font, fill="black", anchor="lm")
     axis_font = chart_font(axis_title, 22)
     x0, y0, x1, y1 = axis_font.getbbox(axis_title)
     mask = Image.new("L", (x1 - x0, y1 - y0))
@@ -976,11 +1058,12 @@ def main():
                         help="override the automatic map center")
     parser.add_argument("--width-km", type=float)
     parser.add_argument("--smooth", action=argparse.BooleanOptionalAction, default=None,
-                        help="89/91 GHz 实测单幅图平滑亮温，画宽达到 350 km 时默认开启")
+                        help="89/91 GHz 实测单幅从 350 km 起默认平滑，37COLOR 单幅默认平滑")
     parser.add_argument("--step-km", type=float, default=1.0)
     parser.add_argument("--band", type=int, choices=(89, 91, 37, 10), default=89,
-                        help="默认 89/91 GHz（按仪器识别），10/37 GHz 仅支持 H 单幅")
-    parser.add_argument("--channel", choices=["H", "V", "PCT", "10H", "37H", "36H"])
+                        help="默认 89/91 GHz（按仪器识别），低频单幅支持 10H、37H 和 37COLOR")
+    parser.add_argument("--channel", choices=["H", "V", "PCT", "10H", "37H", "36H",
+                                              "COLOR", "37COLOR", "36COLOR"])
     parser.add_argument("--list-storms", action="store_true")
     parser.add_argument("--nrt", action="store_true")
     parser.add_argument("--storm", metavar="ID_OR_TRACK", help="历史气旋编号或路径文件，配合 --utc")
@@ -1029,20 +1112,27 @@ def main():
     aliases = {"10H": 10, "37H": 37, "36H": 37}
     if args.channel in aliases:
         args.band, args.channel = aliases[args.channel], "H"
+    elif args.channel in ("37COLOR", "36COLOR"):
+        args.band, args.channel = 37, "COLOR"
+    color = args.channel == "COLOR"
+    if color and args.band != 37:
+        parser.error("COLOR 仅支持 37 GHz，请使用 --channel 37COLOR 或 --band 37 --channel COLOR。")
     low_band = args.band in LOW_BANDS
     args.layout = args.layout or ("comparison" if args.demo and not low_band else "native")
     native = args.layout == "native"
-    if args.smooth is True and (low_band or not native):
-        parser.error("--smooth 仅支持 89/91 GHz 单幅图。")
+    if args.smooth is True and ((low_band and not color) or not native):
+        parser.error("--smooth 仅支持 89/91 GHz 单幅图和 37COLOR 单幅图。")
     if low_band:
-        if args.channel not in (None, "H"):
-            parser.error("10 / 37 GHz 仅支持 H 极化，请使用 --channel H。")
+        if args.channel not in (None, "H", "COLOR"):
+            parser.error("10 GHz 仅支持 H 极化，37 GHz 仅支持 H 极化或 37COLOR。")
         if args.layout == "comparison":
             parser.error("10 / 37 GHz 仅支持 native 单幅版式。")
-        args.channel, args.no_labels = "H", True
+        args.channel, args.no_labels = args.channel or "H", True
         if args.width_km is None:
             args.width_km = 600 if args.band == 10 else 500
-        if args.range is None:
+        if color:
+            args.range = None
+        elif args.range is None:
             args.range = LOW_RANGES[args.band]
     online = args.nrt or bool(args.storm)
     adaptive = (not low_band and online and args.channel is None
@@ -1053,13 +1143,13 @@ def main():
         args.width_km = (160 if online else 100) if native else 200
     args.panorama = (native and not low_band and not args.demo
                      and (args.smooth is True or args.width_km >= 350))
-    args.smooth = args.panorama and args.smooth is not False
-    if args.range is None:
+    args.smooth = (color or args.panorama) and args.smooth is not False
+    if args.range is None and not color:
         args.range = NATIVE_RANGE if native else (155, 280)
     if not (math.isfinite(args.step_km) and 0.25 <= args.step_km <= 10
             and math.isfinite(args.width_km) and 20 <= args.width_km <= 1400):
         parser.error("Choose a width of 20–1400 km and a grid step of 0.25–10 km.")
-    if not all(map(math.isfinite, args.range)) or args.range[0] >= args.range[1]:
+    if not color and (not all(map(math.isfinite, args.range)) or args.range[0] >= args.range[1]):
         parser.error("The plot range must be finite and increasing.")
     if not all(map(math.isfinite, (args.pct_theta, args.label_max))):
         parser.error("The PCT coefficient and annotation threshold must be finite.")
@@ -1087,6 +1177,10 @@ def main():
         if args.demo:
             instrument = instrument_for("amsr2", "auto", band=args.band)
             swaths, center, center_source = simulate(), (0, 0), "simulation"
+            if color:
+                # Map the synthetic cold ring onto the four illustrative V/H states.
+                for swath in swaths:
+                    swath.tb, swath.tb_h = color37_track((263 - swath.tb) / 25)
         else:
             read_channel = "PCT" if args.auto_center and not low_band else args.channel
             if online:
@@ -1148,7 +1242,7 @@ def main():
             "source": "synthetic" if args.demo else source,
             "center_latlon": None if args.demo else center,
             "center_source": center_source,
-            "channel": "simulated TB" if args.demo else args.channel,
+            "channel": "simulated TB" if args.demo and not color else args.channel,
             "pct_theta": args.pct_theta if not args.demo and args.channel == "PCT" else None,
             "layout": args.layout,
             "smooth": args.smooth,
@@ -1164,7 +1258,7 @@ def main():
             stats["mw_fix"] = asdict(fix)
         if low_band:
             stats.update(width_km=args.width_km, range=args.range)
-            if args.tile_width == "nominal" or args.grid:
+            if (args.tile_width == "nominal" and not color) or args.grid:
                 spacing = sample_spacing(swaths, instrument.sample_gap)
                 stats["sample_spacing_km"] = spacing
                 instrument = replace(instrument, footprint=spacing)
@@ -1243,7 +1337,7 @@ def main():
             "estimated_only": float(estimated / 100),
             "nearest_without_nominal_footprint": float(np.mean(np.isfinite(both.nearest) & (both.coverage == 0))),
         })
-        if args.demo:
+        if args.demo and not color:
             both_covered = np.isfinite(both.brightness)
             common = one.coverage > 0
             stats["combined_rmse_k_on_combined_coverage"] = float(np.sqrt(np.mean(
@@ -1262,7 +1356,11 @@ def main():
                           display_tb=both.display, quality=quality,
                           first_horn_tb=one.brightness, first_horn_coverage=one.coverage,
                           nearest_tb=both.nearest, metadata=json.dumps(stats))
-            if args.demo:
+            if color:
+                horizontal = [replace(s, tb=s.tb_h, tb_h=None) for s in swaths]
+                h_grid = regrid(horizontal, args.width_km, args.step_km, radius, instrument)
+                arrays.update(tb_v=both.brightness, tb_h=h_grid.brightness)
+            elif args.demo:
                 arrays["truth"] = first
             np.savez_compressed(args.grid, **arrays)
         print(json.dumps(stats, indent=2, ensure_ascii=False))

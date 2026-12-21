@@ -172,6 +172,12 @@ class Menu(unittest.TestCase):
             ("89 1000p", [], "89", None, "1000", "--no-smooth"),
             ("PCT 240S", [], "89", "PCT", "240", "--smooth"),
             ("37H 800", [], "37", "H", "800", None),
+            ("37color", [""], "37", "COLOR", "500", None),
+            ("37c", ["wide"], "37", "COLOR", "1000", "--smooth"),
+            ("37c 500p", [], "37", "COLOR", "500", "--no-smooth"),
+            ("37c w", [], "37", "COLOR", "1000", "--smooth"),
+            ("37 color", ["600"], "37", "COLOR", "600", None),
+            ("36RGB 全景", [], "37", "COLOR", "1000", "--smooth"),
             ("10 600", [], "10", "H", "600", None),
         ):
             with self.subTest(choice=choice):
@@ -187,6 +193,8 @@ class Menu(unittest.TestCase):
             (["PCT", "", "240s"], "240", "--smooth"),
             (["91V 1000p", ""], "1000", "--no-smooth"),
             (["37H 800"], "800", None),
+            (["37 color 500p"], "500", "--no-smooth"),
+            (["36c", "w"], "1000", "--smooth"),
             (["89H 240", "2"], "240", None),
         ):
             cmd = self.invoke([str(path), "", *answers, "", "风暴"], "--microwave")
@@ -231,8 +239,10 @@ class Menu(unittest.TestCase):
         path = self.folder / "观测.h5"
         path.touch()
         row = dict(source="JMA", id="12", name="A", utc="00Z", center=[10, 130])
-        for choice in ("10", "10H", "10.65", "10.7", "10.85h", "36", "36H", "36.5", "36.64", "36.75H", "37", "37 h"):
+        colors = ("37color", "37 c", "37rgb", "36COLOR", "36c")
+        for choice in ("10", "10H", "10.65", "10.7", "10.85h", "36", "36H", "36.5", "36.64", "36.75H", "37", "37 h", *colors):
             band, width = ("10", "600") if choice.startswith("10") else ("37", "500")
+            channel = "COLOR" if choice in colors else "H"
             for answers in ([str(path), "", choice, "", "", ""], ["1", "1", choice, ""],
                             ["3", "10 130", choice, "", ""]):
                 with self.subTest(answers=answers):
@@ -247,7 +257,7 @@ class Menu(unittest.TestCase):
                     cmd = self.invoke(answers, "--microwave", "--comparison")
                     self.assertIn("--auto-center", cmd)
                     self.assertEqual(cmd[-2:], ["--out-dir", str(self.folder / "出图")])
-                    for flag, value in (("--band", band), ("--layout", "native"), ("--channel", "H")):
+                    for flag, value in (("--band", band), ("--layout", "native"), ("--channel", channel)):
                         self.assertEqual(cmd[cmd.index(flag)+1], value)
                     self.assertEqual(cmd[cmd.index("--width-km")+1], width)
 

@@ -27,6 +27,82 @@ def text_mask(text, size):
 
 
 class CliSmokeTests(unittest.TestCase):
+    def test_color_isolated_pixel_keeps_exact_background(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        path, output = folder/"isolated.npz", folder/"map.png"
+        np.savez(path, lat_A=[[0.]], lon_A=[[0.]], V_A=[[220.]], H_A=[[215.]],
+                 chart_center_latlon=[0., 0.])
+        for flags, background in (([], [232, 236, 242]), (["--no-smooth"], [255, 255, 255])):
+            argv = ["hd", str(path), "--channel", "37COLOR", "--out", str(output), *flags]
+            with (patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body,
+                  patch.object(hd, "smooth_scan_tb", wraps=hd.smooth_scan_tb) as blur):
+                hd.main()
+                self.assertEqual(json.loads(body.getvalue())["native_samples"], 1)
+                if not flags:
+                    self.assertAlmostEqual(blur.call_args.args[2], 4.5*990/500)
+            with Image.open(output) as image:
+                plot = np.array(image)[53:911, 89:1077]
+            self.assertEqual(np.any(plot != background, axis=2).sum(), 1)
+
+    def test_color_aliases_legend_and_native_style(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        path = folder/"color.npz"
+        lon, lat = np.meshgrid([-.1, 0., .1], [-.1, 0., .1])
+        np.savez(path, lat_A=lat, lon_A=lon, V_A=lat+260, H_A=lon+250,
+                 chart_center_latlon=[0., 0.], overpass_utc="2026-12-15T15:12:00Z")
+        for flags, smooth, labels in (
+            (["--channel", "37COLOR"], True, ["Ocean", "Rain", "Strat.", "Ice"]),
+            (["--channel", "36COLOR", "--zh", "--no-smooth"], False, ["海面", "暖雨", "层云", "深对流"]),
+            (["--band", "37", "--channel", "COLOR", "--smooth"], True, ["Ocean", "Rain", "Strat.", "Ice"]),
+        ):
+            argv = ["hd", str(path), "--out-dir", str(folder), *flags]
+            with (self.subTest(flags=flags), patch.object(sys, "argv", argv),
+                  patch.object(hd, "smooth_scan_tb", wraps=hd.smooth_scan_tb) as blur,
+                  patch.object(hd, "native_colors", side_effect=AssertionError),
+                  patch.object(ImageDraw.ImageDraw, "text", autospec=True,
+                               side_effect=ImageDraw.ImageDraw.text) as draw_text,
+                  redirect_stdout(StringIO()) as body):
+                hd.main()
+                stats = json.loads(body.getvalue())
+                self.assertEqual((stats["band"], stats["channel"], stats["layout"]), ("37COLOR", "COLOR", "native"))
+                self.assertEqual((stats["width_km"], stats["range"], stats["value_labels"]), (500, None, 0))
+                self.assertIs(stats["smooth"], smooth)
+                self.assertEqual(blur.call_count, 2 if smooth else 0)
+                if smooth:
+                    self.assertIs(blur.call_args_list[0].args[1], blur.call_args_list[1].args[1])
+                    self.assertAlmostEqual(blur.call_args.args[2], .45*11.12*990/500, places=2)
+                texts = [call.args[2] for call in draw_text.call_args_list]
+                self.assertIn("NRL 37 GHz Color (PCT / V / H)", texts)
+                self.assertEqual([t for t in texts if t in labels], labels)
+                self.assertIn("37COLOR_AMSR2", stats["output_png"])
+                with Image.open(stats["output_png"]) as image:
+                    legend = np.array(image)[52:912, 1100]
+                # The black frame covers the two endpoints. Check one row inside.
+                np.testing.assert_array_equal(legend[[858, 573, 286, 1]],
+                                              [[76, 101, 0], [0, 215, 177], [124, 186, 147], [255, 110, 69]])
+                np.testing.assert_array_equal(legend[143], hd.color37_rgb(241., 235.))
+
+    def test_color_requires_37_native(self):
+        for flags in (["--channel", "COLOR"], ["--band", "10", "--channel", "COLOR"],
+                      ["--channel", "37COLOR", "--layout", "comparison"]):
+            argv = ["hd", "missing.h5", "--out", "unused", *flags]
+            with patch.object(sys, "argv", argv), redirect_stderr(StringIO()) as err, self.assertRaises(SystemExit) as exc:
+                hd.main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn("单幅" if "comparison" in flags else "37 GHz", err.getvalue())
+
+    def test_color_demo_grid_contains_both_polarizations(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        grid = folder/"grid.npz"
+        argv = ["hd", "--demo", "--channel", "37COLOR", "--width-km", "100", "--no-smooth",
+                "--out", str(folder/"demo.png"), "--grid", str(grid)]
+        with patch.object(sys, "argv", argv), redirect_stdout(StringIO()):
+            hd.main()
+        with np.load(grid) as data:
+            v, h = data["tb_v"], data["tb_h"]
+            np.testing.assert_array_equal(np.isfinite(v), np.isfinite(h))
+            self.assertTrue(np.any(v > h))
+
     def test_panorama_switches_and_missing_scan_background(self):
         folder = Path(self.enterContext(TemporaryDirectory()))
         path, output = folder/"wide.npz", folder/"chart.png"
