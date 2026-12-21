@@ -15,7 +15,7 @@ from xml.etree import ElementTree
 import h5py
 import numpy as np
 
-from microwave_inputs import LOW_BANDS, SSMIS_KEYS, hdf_array, read_scene, sensor_key
+from microwave_inputs import LOW_BANDS, SEGMENTED, SSMIS_KEYS, concat_scenes, hdf_array, read_scene, sensor_key
 import pps_nrt as pps
 
 UTC = timezone.utc
@@ -640,57 +640,93 @@ def cached_pps(cache, center, sensor, band, channel, radius, ref, lower, upper, 
 def selected_file(item, ref, band, cache):
     """Resolve one orbit against actual filenames without starting a proximity search."""
     key = orbit_key(item)
+    margin = timedelta(minutes=11)
 
-    def matches(files):
-        return deduplicate(f for f in files if orbit_key(f) == key and f.start <= ref <= f.end)
+    def resolve(files):
+        same = [f for f in files if orbit_key(f) == key]
+        segments = [f for f in same if pps.short_segment(f)]
+        whole = deduplicate(f for f in same if not pps.short_segment(f) and f.start <= ref <= f.end)
+        covering = [f for f in segments if f.start <= ref <= f.end] + whole
+        pool = [f for f in files if pps.short_segment(f)]
+        return covering, pool
 
     # The listing may have measured several local versions and picked the closest.
-    local = list(cached_granules(cache, item.platform, band, ref, ref))
-    cached = [item] if item in local else matches(local)
+    local = list(cached_granules(cache, item.platform, band,
+                                 min(item.start, ref) - margin, max(item.end, ref) + margin))
+    if item in local:
+        chosen = item
+        source = "PPS NRT" if ".RT-" in chosen.name.upper() else "PPS Research"
+        pool = [f for f in local if pps.short_segment(f)]
+        return chosen, cache/chosen.name, source, pool, False
+    cached, pool = resolve(local)
     if cached:
         chosen = cached[0]
         source = "PPS NRT" if ".RT-" in chosen.name.upper() else "PPS Research"
-        return cache/chosen.name, source
+        return chosen, cache/chosen.name, source, pool, False
 
     pps.pps_email()
     if ref >= datetime.now(UTC) - timedelta(days=7):
         try:
-            recent = matches(pps.find_granules(item.platform, item.start, item.end, band=band))
+            nrt_files = pps.find_granules(item.platform,
+                                          min(item.start, ref) - margin, max(item.end, ref) + margin,
+                                          band=band)
         except (OSError, HTTPException, ValueError) as error:
             print(f"PPS NRT 目录查询失败，转查同轨 Research：{error}", file=sys.stderr)
         else:
+            recent, pool = resolve(nrt_files)
             if recent:
+                chosen = recent[0]
                 cache.mkdir(parents=True, exist_ok=True)
-                return pps.download(recent[0], cache, validate=h5py.is_hdf5), "PPS NRT"
+                return chosen, pps.download(chosen, cache, validate=h5py.is_hdf5), "PPS NRT", pool, True
 
     for offset in (0, -1, 1):
         day = item.start.date() + timedelta(days=offset)
-        research = matches(research_day(day))
+        research, _ = resolve(research_day(day))
         if research:
             chosen = research[0]
             cache.mkdir(parents=True, exist_ok=True)
             resource = f"/gpmdata/{day:%Y/%m/%d}/1C/{chosen.name}"
             path = pps.save_download(pps.pps_open(resource, research=True), cache/chosen.name,
                                      validate=h5py.is_hdf5)
-            return path, "PPS Research"
+            return chosen, path, "PPS Research", [], False
     raise ValueError(f"PPS 目录未找到与 {item.name} 同轨的文件，请改选相邻过境。")
 
 
 def selected_pps(item, track, center, sensor, band, channel, radius, ref, lower, upper, cache, center_at):
     first, last = bounds(track)
-    lower, upper = max(lower, first-GRACE, item.start), min(upper, last+GRACE, item.end)
-    if not accepts(item.platform, sensor, band) or not lower <= ref <= upper:
+    track_low, track_high = max(lower, first-GRACE), min(upper, last+GRACE)
+    sel_low, sel_high = max(track_low, item.start), min(track_high, item.end)
+    if not accepts(item.platform, sensor, band) or not sel_low <= ref <= sel_high:
         raise ValueError("指定的 PPS 过境与目标 UTC、路径、仪器或波段不符。")
-    path, source = selected_file(item, ref, band, cache)
+    chosen, path, source, pool, remote = selected_file(item, ref, band, cache)
     scene = read_scene(path, channel, item.platform, band=band)
-    hit = pps.measured(scene, center, channel, lower, upper, center_at=center_at)
+    hit = pps.measured(scene, center, channel, sel_low, sel_high, center_at=center_at)
     if hit is None:
         raise ValueError("所选 PPS 过境在目标时段内无有效亮温像元或扫描时间，请改选相邻过境。")
     km, when = hit
     if km > radius:
         advice = "请改选相邻过境" if band in LOW_BANDS and radius >= 100 else "请改选相邻过境或调大 --width-km"
         raise ValueError(f"实测最近有效像元距台风中心 {km:.1f} km，超出当前覆盖阈值 {radius:g} km，{advice}。")
-    return pps.Overpass(scene, [path], pps.scan_stamp(when), km, source)
+    paths = [path]
+    if item.platform in SEGMENTED and pps.short_segment(chosen):
+        extra = [f for f in pool if
+                 (pps.adjacent(f, chosen) and (hit[1] - chosen.start).total_seconds() <= 120)
+                 or (pps.adjacent(chosen, f) and (chosen.end - hit[1]).total_seconds() <= 120)]
+        if extra:
+            ordered = sorted([chosen, *extra], key=lambda f: f.start)
+            paths = [path if f == chosen else (pps.download(f, cache, validate=h5py.is_hdf5) if remote else cache/f.name)
+                     for f in ordered]
+            scene = concat_scenes([read_scene(p, channel, item.platform, band=band) for p in paths])
+            joined_low = max(track_low, ordered[0].start)
+            joined_high = min(track_high, ordered[-1].end)
+            hit = pps.measured(scene, center, channel, joined_low, joined_high, center_at=center_at)
+            if hit is None:
+                raise ValueError("所选 PPS 过境在目标时段内无有效亮温像元或扫描时间，请改选相邻过境。")
+            km, when = hit
+            if km > radius:
+                advice = "请改选相邻过境" if band in LOW_BANDS and radius >= 100 else "请改选相邻过境或调大 --width-km"
+                raise ValueError(f"实测最近有效像元距台风中心 {km:.1f} km，超出当前覆盖阈值 {radius:g} km，{advice}。")
+    return pps.Overpass(scene, paths, pps.scan_stamp(when), km, source)
 
 
 def fetch_overpass(center, *, utc="latest", sensor="auto", window_hours=None, width_km=160.0,

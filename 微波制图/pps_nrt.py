@@ -277,9 +277,9 @@ def candidates(files, orbits, center, ref, lower, upper):
     expanded = set(selected)
     for left, right in zip(segments, segments[1:]):
         if adjacent(left, right):
-            if left in selected and (left.end-selected[left][1]).total_seconds() <= 90:
+            if left in selected and (left.end-selected[left][1]).total_seconds() <= 120:
                 expanded.add(right)
-            if right in selected and (selected[right][1]-right.start).total_seconds() <= 90:
+            if right in selected and (selected[right][1]-right.start).total_seconds() <= 120:
                 expanded.add(left)
     chunks = []
     for item in segments:
@@ -441,8 +441,8 @@ def try_groups(attempts, files, cache, center, channel, band, lower, upper, radi
             if group[0].platform in SEGMENTED and len(group) == 1:
                 item = group[0]
                 extra = [f for f in files if
-                         (adjacent(f, item) and (hit[1]-item.start).total_seconds() <= 90)
-                         or (adjacent(item, f) and (item.end-hit[1]).total_seconds() <= 90)]
+                         (adjacent(f, item) and (hit[1]-item.start).total_seconds() <= 120)
+                         or (adjacent(item, f) and (item.end-hit[1]).total_seconds() <= 120)]
                 if extra:
                     ordered = sorted([item, *extra], key=lambda f: f.start)
                     paths = paths_for(ordered)

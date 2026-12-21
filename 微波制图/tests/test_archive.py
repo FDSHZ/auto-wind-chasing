@@ -378,6 +378,31 @@ class Archive(unittest.TestCase):
         self.assertEqual(hit.source, "PPS NRT")
         self.assertEqual(hit.paths, [self.cache/rt])
 
+    def test_selected_recent_gmi_short_segment_joins_across_seam(self):
+        base = (datetime.now(UTC)-24*HOUR).replace(hour=12, minute=0, second=0, microsecond=0)
+        day = base.strftime("%Y%m%d")
+        left_name = f"1C.GPM.GMI.XCAL2016-V.{day}-S115500-E120000.000003.V08A.RT-NC"
+        main_name = f"1C.GPM.GMI.XCAL2016-V.{day}-S120000-E120500.000003.V08A.RT-NC"
+        left_time = base - timedelta(seconds=5)
+        main_time = base + timedelta(seconds=105)
+        track = hsd.make_track("local", "x", "", [hsd.track_point(main_time, 0, 130)])
+        directory = "/text/1C/GMI/"
+        listing = "\n".join((left_name, main_name))
+        with patch.object(pps, "pps_open", side_effect=[
+                response(listing), response(orbit_data(0.2, main_time)), response(orbit_data(0, left_time))]) as get:
+            hit = self.fetch(track=track, utc=archive.iso(main_time), overpass=main_name)
+        self.assertEqual(get.call_args_list, [
+            call(directory), call(directory+main_name), call(directory+left_name)])
+        self.assertEqual(hit.source, "PPS NRT")
+        self.assertEqual(hit.paths, [self.cache/left_name, self.cache/main_name])
+        self.assertEqual(hit.overpass_utc, pps.scan_stamp(left_time))
+        self.assertAlmostEqual(hit.distance_km, 0)
+        pps.pps_email.reset_mock()
+        cached = self.fetch(track=track, utc=archive.iso(main_time), overpass=main_name)
+        self.assertEqual(cached.paths, [self.cache/left_name, self.cache/main_name])
+        self.assertEqual(cached.overpass_utc, pps.scan_stamp(left_time))
+        pps.pps_email.assert_not_called()
+
     def test_directory_midnight_hdf5_orbit_dedup_and_cmr(self):
         old = "1C.F17.SSMIS.XCAL2016-V.20241028-S230000-E004000.000003.V07A.HDF5"
         new = GMI.replace("S110000-E123000", "S001000-E014000")

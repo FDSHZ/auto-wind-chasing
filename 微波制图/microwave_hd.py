@@ -13,6 +13,7 @@ from http.client import HTTPException
 from pathlib import Path
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 from PIL import Image, ImageDraw, ImageFont
 
 from microwave_inputs import INSTRUMENTS, LOW_BANDS, concat_scenes, instrument_for, read_scene, sensor_key
@@ -236,24 +237,6 @@ def project_scene(horns, stored_center, center, channel, pct_theta, *, keep_scan
     return swaths, center, source
 
 
-def read_npz_fields(path, channel):
-    scene = read_scene(path, channel)
-    return scene.horns, scene.center
-
-
-def read_npz(path, center, channel, pct_theta):
-    return project_scene(*read_npz_fields(path, channel), center, channel, pct_theta)[0]
-
-
-def read_h5_fields(path, channel):
-    scene = read_scene(path, channel)
-    return scene.horns, scene.center
-
-
-def read_h5(path, center, channel, pct_theta):
-    return project_scene(*read_h5_fields(path, channel), center, channel, pct_theta)[0]
-
-
 def simulated_truth(x, y):
     radius = np.hypot(x + 7, y - 3)
     azimuth = np.arctan2(y - 3, x + 7)
@@ -398,7 +381,7 @@ def native_colors(values, scale, palette=NATIVE_PALETTE):
                     axis=-1).round().astype(np.uint8)
 
 
-COLOR37_STATES = ((215, 165), (278, 270), (262, 255), (220, 215))
+COLOR37_STATES = ((220, 165), (278, 270), (262, 255), (220, 215))
 
 
 def color37_rgb(v, h):
@@ -751,12 +734,11 @@ def smooth_scan_tb(values, owner, sigma_px):
     kernel = np.exp(-0.5 * (np.arange(-radius, radius + 1) / sigma_px)**2)
     kernel /= kernel.sum()
 
-    def convolve(line):
-        return np.convolve(np.pad(line, radius), kernel, mode="valid")
-
     def blur(field):
-        horizontal = np.apply_along_axis(convolve, 1, field)
-        return np.apply_along_axis(convolve, 0, horizontal)
+        padded = np.pad(field, ((0, 0), (radius, radius)))
+        horizontal = sliding_window_view(padded, kernel.size, axis=1) @ kernel
+        padded = np.pad(horizontal, ((radius, radius), (0, 0)))
+        return sliding_window_view(padded, kernel.size, axis=0) @ kernel
 
     np.divide(blur(tb), blur(covered.astype(float)), out=tb, where=covered)
     return tb
@@ -1246,6 +1228,8 @@ def main():
             "pct_theta": args.pct_theta if not args.demo and args.channel == "PCT" else None,
             "layout": args.layout,
             "smooth": args.smooth,
+            "width_km": args.width_km,
+            "range": args.range,
             "sensor": instrument.key,
             "product": scene.product if scene else "simulation",
             "frequency_ghz": instrument.frequency,
@@ -1257,15 +1241,13 @@ def main():
         if fix is not None:
             stats["mw_fix"] = asdict(fix)
         if low_band:
-            stats.update(width_km=args.width_km, range=args.range)
             if (args.tile_width == "nominal" and not color) or args.grid:
                 spacing = sample_spacing(swaths, instrument.sample_gap)
                 stats["sample_spacing_km"] = spacing
                 instrument = replace(instrument, footprint=spacing)
         if online:
             stats.update(files=[p.name for p in result.paths], overpass_utc=result.overpass_utc,
-                         distance_km=result.distance_km, width_km=args.width_km,
-                         range=args.range, exposed_display=args.exposed)
+                         distance_km=result.distance_km, exposed_display=args.exposed)
         if native:
             subtitle = args.label.strip()
             if args.demo and not subtitle:

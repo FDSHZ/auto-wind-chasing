@@ -183,11 +183,21 @@ def local_args(entry, options):
         sensor = input("仪器（回车自动，也可填 AMSR2、AMSR3、GMI、F16、F17、F18 或 MWI）：").strip() or "auto"
     band, channel, raw = microwave_band(options)
     if band == 89:
-        if not options.comparison:
+        style = "".join(raw.split()).lower() if raw is not None else ""
+        single_style = style in ("w", "wide", "全景") or style.endswith(("s", "p"))
+        if not options.comparison and not single_style:
             options.comparison = input("版式（回车用单幅图，输入 2 用四联诊断图）：").strip() == "2"
         default_channel, width = ("H", 220) if options.comparison else ("PCT", 100)
         if channel is None:
-            channel = input(f"通道 H、V 或 PCT（回车默认 {default_channel}）：").strip().upper() or default_channel
+            reply = input(f"通道 H、V 或 PCT（回车默认 {default_channel}）：")
+            norm = "".join(re.sub(r"\s*/\s*", "/", reply).split()).upper()
+            if not norm:
+                channel = default_channel
+            else:
+                match = re.fullmatch(r"(?:89|91|89/91)?(H|V|PCT)", norm)
+                if not match:
+                    raise ValueError("通道请选择 H、V 或 PCT。")
+                channel = match[1]
     else:
         width = 600 if band == 10 else 500
     width_args = microwave_width(band, width, channel=channel, allow_smooth=not options.comparison, raw=raw)

@@ -189,9 +189,9 @@ class Menu(unittest.TestCase):
                 for opt in ("--smooth", "--no-smooth"):
                     self.assertEqual(opt in cmd, flag == opt)
         for answers, width, flag in (
-            (["89H 全景", ""], "1000", "--smooth"),
+            (["89H 全景"], "1000", "--smooth"),
             (["PCT", "", "240s"], "240", "--smooth"),
-            (["91V 1000p", ""], "1000", "--no-smooth"),
+            (["91V 1000p"], "1000", "--no-smooth"),
             (["37H 800"], "800", None),
             (["37 color 500p"], "500", "--no-smooth"),
             (["36c", "w"], "1000", "--smooth"),
@@ -213,7 +213,11 @@ class Menu(unittest.TestCase):
                     launcher.microwave_width(band, 120, allow_smooth=band != 89, raw=raw)
         path = self.folder / "四联.h5"
         path.touch()
-        self.invoke([str(path), "", "89H w", "2"], "--microwave", status=1)
+        cmd = self.invoke([str(path), "", "89H w", "", ""], "--microwave")
+        self.assertEqual((cmd[cmd.index("--layout")+1], cmd[cmd.index("--width-km")+1]), ("native", "1000"))
+        self.assertIn("--smooth", cmd)
+        self.run.reset_mock()
+        self.invoke([str(path), "", "89H", "2", "w"], "--microwave", status=1)
         self.run.assert_not_called()
         self.assertIn("四联", self.errors.getvalue())
 
@@ -310,6 +314,18 @@ class Menu(unittest.TestCase):
                 self.assertEqual(cmd[cmd.index("--width-km")+1], width)
                 self.assertEqual(cmd[cmd.index("--channel")+1], channel)
                 self.assertNotIn("--band", cmd)
+        for reply, channel in (("89h", "H"), ("91 v", "V"), ("89/91PCT", "PCT")):
+            with self.subTest(local_reply=reply):
+                self.run.side_effect = None
+                self.run.return_value.stdout = json.dumps(dict(output_png=str(self.rendered)))
+                cmd = self.invoke([str(path), "", "", "", reply, "", "", ""], "--microwave")
+                self.assertEqual(cmd[cmd.index("--channel")+1], channel)
+        for bad in ("37H", "invalid", "89"):
+            with self.subTest(bad_channel=bad):
+                self.run.reset_mock()
+                self.invoke([str(path), "", "", "", bad], "--microwave", status=1)
+                self.run.assert_not_called()
+                self.assertIn("通道请选择 H、V 或 PCT。", self.errors.getvalue())
 
     def test_failures_skip_preview(self):
         self.invoke(["3", "12"], "--microwave", status=1)

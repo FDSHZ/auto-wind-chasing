@@ -79,7 +79,7 @@ class CliSmokeTests(unittest.TestCase):
                     legend = np.array(image)[52:912, 1100]
                 # The black frame covers the two endpoints. Check one row inside.
                 np.testing.assert_array_equal(legend[[858, 573, 286, 1]],
-                                              [[76, 101, 0], [0, 215, 177], [124, 186, 147], [255, 110, 69]])
+                                              [[0, 110, 0], [0, 215, 177], [124, 186, 147], [255, 110, 69]])
                 np.testing.assert_array_equal(legend[143], hd.color37_rgb(241., 235.))
 
     def test_color_requires_37_native(self):
@@ -155,6 +155,8 @@ class CliSmokeTests(unittest.TestCase):
                   patch.object(hd, "smooth_scan_tb", wraps=hd.smooth_scan_tb) as blur):
                 hd.main()
                 stats = json.loads(body.getvalue())
+                self.assertEqual((stats["width_km"], tuple(stats["range"])),
+                                 (1000, hd.NATIVE_RANGE if band == "91" else hd.LOW_RANGES[37]))
                 self.assertIs(stats["smooth"], band == "91")
                 self.assertEqual(stats["value_labels"], 0)
                 if band == "91":
@@ -304,6 +306,7 @@ class CliSmokeTests(unittest.TestCase):
                      H_A=[[221., 225., 225.1]], chart_center_latlon=[0., 0.])
             stats = self.render(path, expected_title="GPM GMI 89H")
             self.assertEqual(stats["value_labels"], 2)
+            self.assertEqual((stats["width_km"], tuple(stats["range"])), (100, hd.NATIVE_RANGE))
             self.render(path, "--label", "Storm  12:00 UTC", expected_title="GPM GMI 89H  Storm  12:00 UTC")
             self.render(path, "--label", "Long observation label " * 5)
 
