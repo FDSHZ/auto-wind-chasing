@@ -8,6 +8,10 @@ __pycache__/
 微波制图/缓存/
 微波制图/出图/
 微波制图/summary.json
+云图制图/__pycache__/
+云图制图/缓存/
+云图制图/出图/
+云图制图/summary.json
 自动德法/缓存/
 自动德法/__pycache__/
 .pytest_cache/

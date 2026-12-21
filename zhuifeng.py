@@ -1,4 +1,4 @@
-"""追风交互入口。使用当前 Python 启动两个独立的诊断程序。"""
+"""追风交互入口。使用当前 Python 启动自动德法、微波制图或云图制图。"""
 import argparse
 from datetime import datetime
 from importlib import import_module
@@ -11,10 +11,12 @@ import subprocess
 import sys
 
 from zhuifeng_common import open_preview, split_dragged_paths
+from 云图制图 import cloud_specs
 from 微波制图.mw_specs import is_preset, parse_band, parse_specs, parse_width
 
 ROOT = Path(__file__).resolve().parent
 MICROWAVE = ROOT / "微波制图"
+CLOUD = ROOT / "云图制图"
 SAMPLE = MICROWAVE / "示例数据" / "AMSR2_海上对流_20260126T0244Z_89GHz.h5"
 
 
@@ -36,7 +38,7 @@ def run_dvorak(options, entry):
     return subprocess.run(args).returncode
 
 
-def storm_args(command):
+def select_storm(command):
     print("正在查询 JMA / JTWC / NHC…", flush=True)
     # Windows pipes can otherwise encode JSON using the local code page.
     result = subprocess.run([*command, "--list-storms"], check=True, stdout=subprocess.PIPE,
@@ -52,7 +54,12 @@ def storm_args(command):
     if not choice.isdecimal() or not 1 <= int(choice) <= len(rows):
         raise ValueError("序号无效。")
     row = rows[int(choice) - 1]
-    return ["--center", *map(str, row["center"]), "--storm-name", f"{row['id']} {row['name']}"]
+    return list(map(str, row["center"])), f"{row['id']} {row['name']}"
+
+
+def storm_args(command):
+    center, name = select_storm(command)
+    return ["--center", *center, "--storm-name", name]
 
 
 def manual_args():
@@ -130,13 +137,18 @@ def selected_overpasses(rows, choice):
     return [["--overpass", row["name"], "--utc", row["utc"]] for row in selected]
 
 
-def historical_session(command, options, continuous):
+def storm_or_track():
     value = input("JMA / JTWC / NHC 编号或本地路径文件：").strip()
     if not Path(value).expanduser().is_file():
         parts = split_dragged_paths(value)
         if len(parts) != 1:
             raise ValueError("请输入一个气旋编号或路径文件。")
         value = parts[0]
+    return value
+
+
+def historical_session(command, options, continuous):
+    value = storm_or_track()
     print("正在查询路径与可用过境…", flush=True)
     args = ["--storm", value, "--sensor", options.sensor]
     result = subprocess.run([*command, *args, "--with-track", "--list-overpasses"], check=True, stdout=subprocess.PIPE,
@@ -377,11 +389,172 @@ def run_microwave(options):
             print(error, file=sys.stderr)
 
 
+def cloud_settings():
+    raw = input("云图规格（回车默认 all 昼夜自适应套图）\n"
+                "BD / OTT / VIS / EVIS / PVIS / PVISB / AWV，可跟画幅 100–2400 km、e、w / wide / 全景，\n"
+                "多图用中英文逗号分隔，如 BD e，VIS 500, AWV w，或填 all / 套图 [核心画幅]：").strip() or "all"
+    return raw, cloud_specs.parse_specs(raw)
+
+
+def cloud_request(command, *, track=None):
+    result = subprocess.run(command, input=json.dumps(track) if track is not None else None,
+                            stdout=subprocess.PIPE, encoding="utf-8",
+                            env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    if not result.stdout:
+        raise ValueError(f"云图制图未返回结果（退出码 {result.returncode}）。")
+    data = json.loads(result.stdout)
+    if result.returncode or data.get("error"):
+        raise ValueError(data.get("error") or "云图制图失败，请检查输入。")
+    return data
+
+
+def confirm_cloud_times(times, requested, center, track, options):
+    if len(times) <= 12:
+        return True
+    from 云图制图 import cloud_hd, cloud_inputs
+
+    uncached = 0
+    for t in times:
+        try:
+            point, bands, width = cloud_hd.scene_plan(center, track, requested, t)
+            cached = cloud_inputs.is_slot_cached(t, bands, CLOUD / "缓存", target=not options.no_target,
+                                                 center=point, width=width)
+        except ValueError:
+            # 不让单个越界时次阻断整轮，子进程会逐帧报告原因。
+            continue
+        if not cached:
+            uncached += 1
+    return uncached <= 12 or input(f"需拉取 {uncached} 个未缓存时次，继续？[y/N] ").strip().lower() == "y"
+
+
+def render_cloud(command, options, *, utc=None, center=None, paths=(), track=None, name=None):
+    times = cloud_specs.expand_times(utc) if utc else []
+    raw, requested = cloud_settings()
+    args = [*command, *paths, "--specs", raw, "--json", "--no-preview"]
+    if paths:
+        center = input("裁图中心（纬度 经度，南纬、西经用负数）：").split()
+    if track is not None:
+        args.append("--track-stdin")
+    else:
+        if len(center) != 2:
+            raise ValueError("请填写纬度和经度。")
+        args.extend(["--center", *center])
+        try:
+            center = tuple(map(float, center))
+        except ValueError:
+            raise ValueError("纬度和经度请填写数字。") from None
+    if name is None:
+        name = input("气旋名称（可直接回车跳过）：").strip()
+    if name:
+        args.extend(["--storm-name", name])
+    if utc:
+        if not confirm_cloud_times(times, requested, center, track, options):
+            print("已取消本轮。")
+            return 0
+        args.extend(["--utc", utc])
+    if options.no_coast:
+        args.append("--no-coast")
+    if options.no_target:
+        args.append("--no-target")
+    print("正在生成云图…", flush=True)
+    data = cloud_request(args, track=track)
+    outputs = [Path(p) for p in data["output_pngs"]]
+    skipped = len(data["skipped"])
+    if len(outputs) == 1 and not skipped:
+        print(f"已保存到：{outputs[0]}")
+        if not options.no_preview:
+            open_preview(outputs[0])
+    else:
+        folder = Path(os.path.commonpath([p.parent for p in outputs])) if outputs else CLOUD / "出图"
+        print(f"成功 {len(outputs)} 张，跳过 {skipped} 项，保存目录 {folder}")
+    return 0 if outputs else 1
+
+
+def cloud_history(command, options, continuous):
+    value = storm_or_track()
+    print("正在查询气旋路径…", flush=True)
+    data = cloud_request([*command, "--storm", value, "--inspect-track"])
+    print(f"{data['storm']}  路径 UTC {data['start_utc']} 至 {data['end_utc']}")
+    if not data["disk_start_utc"]:
+        raise ValueError("路径在向日葵圆盘内没有可用时段。")
+    print(f"向日葵圆盘内可用 UTC {data['disk_start_utc']} 至 {data['disk_end_utc']}，"
+          f"中点示例 {data['example_utc']}")
+    prompt = ("目标 UTC 或 起~止@步长 / 起..止@步长（如 2026-10-29T06:00Z~18:00Z@1h，"
+              "也可用 @30m、@10m、@2.5m）" + ("，b 返回，q 退出" if continuous else "") + "：")
+    while True:
+        utc = input(prompt).strip()
+        if utc.lower() in ("b", "q"):
+            return utc.lower()
+        try:
+            if not utc or utc.lower() == "latest":
+                raise ValueError("请填写路径时段内的 UTC 或时间区间。")
+            status = render_cloud(command, options, utc=utc, track=data["track"], name=data["storm"])
+            if not continuous:
+                return status
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            if not continuous:
+                raise
+            print(error, file=sys.stderr)
+
+
+def cloud_round(command, options, entry):
+    if entry == "1":
+        center, name = select_storm(command)
+        return render_cloud(command, options, center=center, name=name, utc="latest")
+    if entry == "3":
+        fields = input("纬度 经度 [UTC 或 起~止@步长 / 起..止@步长]，例如 15 135 2026-10-29T06:00Z~08:00Z@10m"
+                       "（省略时间取最新）：").split(maxsplit=2)
+        if len(fields) < 2:
+            raise ValueError("请依次填写纬度、经度和可选的 UTC 时间。")
+        return render_cloud(command, options, center=fields[:2], utc=fields[2] if len(fields) == 3 else "latest")
+    # 多个拖入路径拼在一起可能超过系统单个路径的长度限制。
+    path = Path(entry).expanduser()
+    try:
+        single = entry and path.exists()
+    except OSError:
+        single = False
+    paths = [path] if single else [Path(p) for p in split_dragged_paths(entry)]
+    if not paths or not all(p.is_dir() or (p.is_file() and p.name.lower().endswith((".dat", ".dat.bz2")))
+                            for p in paths):
+        raise ValueError("请检查拖入的 .DAT / .DAT.bz2 文件或目录是否存在。")
+    return render_cloud(command, options, paths=[str(p.resolve()) for p in paths])
+
+
+def run_cloud(options):
+    command = [sys.executable, str(CLOUD / "cloud_hd.py")]
+    continuous = sys.stdin.isatty()
+    first = True
+    while True:
+        hint = "输入 q 退出" if first else "直接回车或输入 q 退出"
+        entry = input("\n葵花 8/9 云图制图\n"
+                      "1 选择葵花圆盘内活跃气旋，3 手填经纬度和可选时间。\n"
+                      "4 输入 JMA / JTWC / NHC 历史编号或路径文件。\n"
+                      "也可拖入一个或多个 .DAT / .DAT.bz2 分段或文件夹。\n"
+                      f"{hint}。文件或选项：").strip()
+        if entry.lower() == "q" or (not first and not entry):
+            return 0
+        first = False
+        try:
+            if entry == "4":
+                status = cloud_history(command, options, continuous)
+                if status == "q" or (status == "b" and not continuous):
+                    return 0
+            else:
+                status = cloud_round(command, options, entry)
+            if not continuous:
+                return status
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            if not continuous:
+                raise
+            print(error, file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dvorak", dest="mode", action="store_const", const="1", help="自动德法")
     modes.add_argument("--microwave", dest="mode", action="store_const", const="2", help="微波制图")
+    modes.add_argument("--cloud", dest="mode", action="store_const", const="3", help="云图制图")
     parser.add_argument("--no-preview", action="store_true", help="保存后不打开图片")
     parser.add_argument("--auto-fix", action=argparse.BooleanOptionalAction, help="德法自动定心")
     mw = parser.add_argument_group("微波制图")
@@ -390,6 +563,9 @@ def main(argv=None):
     mw.add_argument("--comparison", action="store_true", help="四联诊断图")
     mw.add_argument("--sensor", default="auto", help="仪器类型")
     mw.add_argument("--center", nargs=2, metavar=("LAT", "LON"), help="本地文件裁图中心")
+    cloud = parser.add_argument_group("云图制图")
+    cloud.add_argument("--no-coast", action="store_true", help="不叠加海岸线")
+    cloud.add_argument("--no-target", action="store_true", help="只使用全圆盘扫描")
     options = parser.parse_args(argv)
     status = None
     for module, package in (("numpy", "numpy"), ("PIL.Image", "Pillow"), ("h5py", "h5py")):
@@ -402,7 +578,7 @@ def main(argv=None):
             break
     if status is None:
         try:
-            mode = options.mode or input("1 自动德法 / 2 微波制图（直接回车退出）：").strip()
+            mode = options.mode or input("1 自动德法 / 2 微波制图 / 3 云图制图（直接回车退出）：").strip()
             if not mode:
                 return 0
             if mode == "1":
@@ -414,8 +590,10 @@ def main(argv=None):
                 status = run_dvorak(options, entry)
             elif mode == "2":
                 return run_microwave(options)
+            elif mode == "3":
+                return run_cloud(options)
             else:
-                raise ValueError("请选择 1 或 2。")
+                raise ValueError("请选择 1、2 或 3。")
         except EOFError:
             return 0
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
