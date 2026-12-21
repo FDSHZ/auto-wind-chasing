@@ -321,7 +321,7 @@ def render_jobs(command, jobs, options, *, track=None):
         if not options.no_preview:
             open_preview(outputs[0])
     if len(outputs) != 1 or skipped:
-        folder = outputs[0].parent if outputs else out_dir
+        folder = Path(os.path.commonpath([p.parent for p in outputs])) if outputs else out_dir
         print(f"成功 {len(outputs)} 张，跳过 {skipped} 项，保存目录 {folder}")
     return 0 if outputs else status
 

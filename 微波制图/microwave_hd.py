@@ -1016,11 +1016,21 @@ def resolve_output_path(args, instrument, time_tag):
         args.out.parent.mkdir(parents=True, exist_ok=True)
         return args.out
     slug = sanitize_storm_slug(args.storm_name)
-    folder = args.out_dir / slug if slug else args.out_dir
+    if slug and time_tag:
+        folder = args.out_dir / slug / time_tag
+    elif slug:
+        folder = args.out_dir / slug
+    else:
+        folder = args.out_dir
     folder.mkdir(parents=True, exist_ok=True)
     band_pol = instrument.band(args.channel)
     sensor_tag = SENSOR_TAGS.get(instrument.key, instrument.key.upper())
-    layout_tag = "四联" if args.layout == "comparison" else ""
+    if args.layout == "comparison":
+        layout_tag = "四联"
+    elif args.layout == "native" and args.band not in LOW_BANDS and args.width_km >= 350:
+        layout_tag = "全景"
+    else:
+        layout_tag = ""
     stem = "_".join(part for part in (slug, time_tag, band_pol, sensor_tag, layout_tag) if part)
     path = folder / f"{stem}.png"
     index = 2

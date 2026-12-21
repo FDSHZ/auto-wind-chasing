@@ -57,6 +57,11 @@ class BatchTests(unittest.TestCase):
         for key in ("mw_fix", "center_latlon", "center_source"):
             self.assertTrue(all(s[key] == outputs[0][key] for s in outputs))
         self.assertEqual(summary["output_pngs"], [s["output_png"] for s in outputs])
+        self.assertEqual(
+            [Path(p).name for p in summary["output_pngs"]],
+            ["91PCT_SSMIS-F18.png", "91H_SSMIS-F18.png",
+             "91PCT_SSMIS-F18_全景.png", "91H_SSMIS-F18_全景.png", "37COLOR_SSMIS-F18.png"],
+        )
         self.assertEqual(len(set(summary["output_pngs"])), 5)
         for path in summary["output_pngs"]:
             with Image.open(path) as image:
@@ -432,8 +437,8 @@ class CliSmokeTests(unittest.TestCase):
         low = folder / "infa.npz"
         np.savez(low, sensor="AMSR2", overpass_utc="2026-10-29T14:52:00Z",
                  lat_A=lat, lon_A=lon, H_A=np.full_like(lat, 200.), chart_center_latlon=[0., 0.])
-        expected_1 = out_dir / "In-fa-2026-10" / "In-fa-2026-10_20261029_1452Z_10.65H_AMSR2.png"
-        expected_2 = out_dir / "In-fa-2026-10" / "In-fa-2026-10_20261029_1452Z_10.65H_AMSR2_2.png"
+        expected_1 = out_dir / "In-fa-2026-10" / "20261029_1452Z" / "In-fa-2026-10_20261029_1452Z_10.65H_AMSR2.png"
+        expected_2 = out_dir / "In-fa-2026-10" / "20261029_1452Z" / "In-fa-2026-10_20261029_1452Z_10.65H_AMSR2_2.png"
         for expected in (expected_1, expected_2):
             argv = ["hd", str(low), "--band", "10", "--storm-name", "  In-fa / 2026:10  ",
                     "--out-dir", str(out_dir)]
@@ -449,12 +454,15 @@ class CliSmokeTests(unittest.TestCase):
             self.assertGreater(header.crop(header.getbbox()).width, text_mask("AMSR2 10.65H  Tmax=200.0K", 28).width)
         self.assertEqual(expected_1.read_bytes(), expected_2.read_bytes())
 
-        # 2. Without --storm-name: flat in out_dir, comparison appends _四联.
+        # 2. Without --storm-name: flat in out_dir, comparison appends _四联, high-band >= 350 km appends _全景.
         f18 = folder / "1C.F18.SSMIS.20261215-S151200-E164429.V08.npz"
         np.savez(f18, sensor="F18", lat_A=lat, lon_A=lon, H_A=np.full_like(lat, 210.),
                  chart_center_latlon=[0., 0.])
         for extra, name in (
             (["--band", "37"], "20261215_1512Z_37H_SSMIS-F18.png"),
+            (["--band", "37", "--width-km", "1000"], "20261215_1512Z_37H_SSMIS-F18_2.png"),
+            (["--width-km", "349"], "20261215_1512Z_91H_SSMIS-F18.png"),
+            (["--width-km", "350"], "20261215_1512Z_91H_SSMIS-F18_全景.png"),
             (["--layout", "comparison"], "20261215_1512Z_91H_SSMIS-F18_四联.png"),
         ):
             argv = ["hd", str(f18), "--out-dir", str(out_dir), *extra]
@@ -464,14 +472,18 @@ class CliSmokeTests(unittest.TestCase):
             self.assertEqual(Path(stats["output_png"]), out_dir / name)
             self.assertTrue((out_dir / name).is_file())
 
-        # 3. Timestamp-less file omits time segment without error.
+        # 3. Timestamp-less file omits time segment; with --storm-name uses single slug subdir.
         plain = folder / "plain.npz"
         np.savez(plain, sensor="GMI", lat_A=lat, lon_A=lon, H_A=np.full_like(lat, 210.),
                  chart_center_latlon=[0., 0.])
-        argv = ["hd", str(plain), "--out-dir", str(out_dir)]
-        with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body, redirect_stderr(StringIO()):
-            hd.main()
-        self.assertEqual(Path(json.loads(body.getvalue())["output_png"]), out_dir / "89H_GMI.png")
+        for extra, expected in (
+            ([], out_dir / "89H_GMI.png"),
+            (["--storm-name", "NoTime"], out_dir / "NoTime" / "NoTime_89H_GMI.png"),
+        ):
+            argv = ["hd", str(plain), "--out-dir", str(out_dir), *extra]
+            with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body, redirect_stderr(StringIO()):
+                hd.main()
+            self.assertEqual(Path(json.loads(body.getvalue())["output_png"]), expected)
 
         # 4. --out and --out-dir are mutually exclusive, and one is required.
         for flags in ([], ["--out", "a.png", "--out-dir", str(out_dir)]):
@@ -503,4 +515,5 @@ class CliSmokeTests(unittest.TestCase):
         with patch.object(sys, "argv", argv), redirect_stdout(StringIO()) as body, redirect_stderr(StringIO()):
             hd.main()
         stats = json.loads(body.getvalue())
-        self.assertEqual(Path(stats["output_png"]), out_dir / "Test" / "Test_20261101_0245Z_89H_GMI.png")
+        self.assertEqual(Path(stats["output_png"]),
+                         out_dir / "Test" / "20261101_0245Z" / "Test_20261101_0245Z_89H_GMI.png")

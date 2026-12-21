@@ -371,15 +371,29 @@ class Menu(unittest.TestCase):
             ask.assert_not_called()
 
     def test_multiple_orbits_continue_without_preview(self):
-        ok = self.run.return_value
-        self.run.side_effect = [self.listing(), ok, subprocess.CompletedProcess([], 1), ok]
+        out_a = self.folder / "出图" / "Test" / "20241029_1200Z" / "a.png"
+        out_b = self.folder / "出图" / "Test" / "20241029_1800Z" / "b.png"
+        self.run.side_effect = [
+            self.listing(),
+            subprocess.CompletedProcess([], 0, json.dumps(dict(output_png=str(out_a)))),
+            subprocess.CompletedProcess([], 1),
+            subprocess.CompletedProcess([], 0, json.dumps(dict(output_png=str(out_b)))),
+        ]
         with redirect_stdout(StringIO()) as body:
             self.invoke(["4", "2420", "", "3,1-2", "89H w"], "--microwave")
-        self.assertIn("成功 2 张，跳过 1 项", body.getvalue())
+        self.assertIn(f"成功 2 张，跳过 1 项，保存目录 {self.folder / '出图' / 'Test'}", body.getvalue())
         self.assertIn("[跳过 2/3]", self.errors.getvalue())
         commands = [c.args[0] for c in self.run.call_args_list[1:]]
         self.assertEqual([c[c.index("--overpass")+1] for c in commands], ["1.nc", "2.nc", "3.nc"])
         self.preview.assert_not_called()
+
+    def test_same_orbit_summary_directory_stays_on_timestamp_subdir(self):
+        orbit_dir = self.folder / "出图" / "Test" / "20241029_1200Z"
+        self.run.return_value.stdout = json.dumps(dict(
+            outputs=[], output_pngs=[str(orbit_dir / "a.png"), str(orbit_dir / "a_全景.png")], skipped=[]))
+        with redirect_stdout(StringIO()) as body:
+            self.invoke(["3", "10 130", "89H, 89H w", ""], "--microwave")
+        self.assertIn(f"成功 2 张，跳过 0 项，保存目录 {orbit_dir}", body.getvalue())
 
     def test_drag_many_once_and_preview_by_final_count(self):
         paths = [self.folder/"A 1.h5", self.folder/"B 2.h5"]
