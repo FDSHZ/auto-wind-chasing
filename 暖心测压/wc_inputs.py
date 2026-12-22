@@ -1,0 +1,419 @@
+"""只取目标时刻及以前的葵花 8/9 HSD，按原生像元拼接四通道输入。"""
+import bz2
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+import math
+from pathlib import Path
+import struct
+from urllib.error import HTTPError
+
+import numpy as np
+
+# cloud_inputs 在临时关闭字节码写入的保护下导入 hsd_inputs 和 zhuifeng_common。
+from 云图制图 import cloud_inputs as ci, cloud_specs
+from .wc_features import Crop
+
+hsd = ci.hsd
+ROOT = Path(__file__).resolve().parent
+CACHE = ROOT / "缓存"
+RECORDS = ROOT / "记录"
+LAGS_MIN = (-300, -180, -60, -30, -10, 0)
+H9DP_BANDS = (8, 9, 10, 16)
+DIAG_BANDS = (8, 9, 10, 13, 16)
+CROP_SIZE = 500
+parse_utc = cloud_specs.parse_utc
+
+
+def iso(t):
+    return t.isoformat().replace("+00:00", "Z")
+
+
+def validate_latlon(lat, lon):
+    lat, lon = float(lat), float(lon)
+    if not (-90 <= lat <= 90 and -180 <= lon <= 360):
+        raise ValueError("经纬度须为有限数，纬度 -90…90，经度 -180…360")
+    return lat, lon
+
+
+def parse_track_arg(spec):
+    points = []
+    for item in spec.split(";"):
+        if item.strip():
+            t, lat, lon = item.split(",")
+            points.append((parse_utc(t), *validate_latlon(lat, lon)))
+    if not points:
+        raise ValueError("路径为空，请填写 UTC,lat,lon")
+    return sorted(points)
+
+
+def track_points_from_replay(track_dict):
+    try:
+        points = [(parse_utc(p["utc"]), *validate_latlon(p["lat"], p["lon"]))
+                  for p in track_dict["points"]]
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("路径点需要 UTC 时间与经纬度") from exc
+    if not points:
+        raise ValueError("路径中没有有效定位")
+    return sorted(points)
+
+
+def interp_track(pts, dt):
+    if dt <= pts[0][0]:
+        return pts[0][1:]
+    if dt >= pts[-1][0]:
+        return pts[-1][1:]
+    for (t0, la0, lo0), (t1, la1, lo1) in zip(pts, pts[1:]):
+        if dt <= t1:
+            f = (dt - t0) / (t1 - t0)
+            lon = lo0 + f * ((lo1 - lo0 + 180) % 360 - 180)
+            return la0 + f * (la1 - la0), (lon + 180) % 360 - 180
+
+
+def inspect_track(track_dict):
+    pts = track_points_from_replay(track_dict)
+    disk = [t for t, lat, lon in pts if hsd.uses_hsd(t, lat, lon)]
+    example = None
+    if disk:
+        mid = disk[0] + (disk[-1] - disk[0]) / 2
+        example = iso(mid if hsd.on_disk(*interp_track(pts, mid)) else disk[len(disk)//2])
+    return dict(storm=track_dict.get("storm", ""), start_utc=iso(pts[0][0]), end_utc=iso(pts[-1][0]),
+                disk_start_utc=iso(disk[0]) if disk else None, disk_end_utc=iso(disk[-1]) if disk else None,
+                example_utc=example, track=track_dict)
+
+
+def read_mid_mjd(path):
+    with (bz2.open if str(path).lower().endswith(".bz2") else open)(path, "rb") as f:
+        start, end = struct.unpack_from("<2d", f.read(62), 46)
+    return (start + end) / 2
+
+
+def calibrate_kelvin(counts, meta):
+    return hsd.calibrate(counts, meta) + 273.15
+
+
+def _project_finite(lat, lon, meta=None):
+    line, col = hsd.project(lat, lon, meta or hsd.NOMINAL)
+    if not (math.isfinite(line) and math.isfinite(col)):
+        raise ci.MissingScan("目标坐标位于葵花可视圆盘外")
+    return float(line), float(col)
+
+
+def crop_origin(meta, lat, lon):
+    line, col = _project_finite(lat, lon, meta)
+    return math.floor(col - 1 + 0.5) - CROP_SIZE // 2, math.floor(line - 1 + 0.5) - CROP_SIZE // 2
+
+
+def _fldk_segments(track_pts, t):
+    _, y0 = crop_origin(None, *interp_track(track_pts, t))
+    return list(range(max(0, y0)//550 + 1, min(5499, y0+499)//550 + 2))
+
+
+def _cached(cache, name):
+    path = Path(cache) / name
+    return path if path.is_file() else path.with_suffix("")
+
+
+def _local_fldk_scene(t, bands, segs, cache):
+    scene = ci.Scene(t, "FLDK", ci.satellite(t))
+    for b in bands:
+        full = _cached(cache, ci.filename(t, b, "FLDK"))
+        paths = [full] if full.is_file() else [_cached(cache, ci.filename(t, b, "FLDK", s)) for s in segs]
+        if not all(p.is_file() for p in paths):
+            return None
+        scene.files[b] = paths
+    return scene
+
+
+def _covers(scene, center, bands):
+    for b in bands:
+        if not scene.files.get(b):
+            return False
+        headers = [ci.read_hsd_header(p) for p in scene.files[b]]
+        if any(h["band_num"] != b for h in headers):
+            return False
+        if scene.mode == "Target":
+            if not ci.target_covers(headers[0], center, 360):
+                return False
+        else:
+            m = headers[0]
+            _, y0 = crop_origin(m, *center)
+            # 允许小尺寸整图和盘缘留空，分段扫描不能在裁窗中间断开。
+            size = m["lines"]
+            first = max(0, y0) // size + 1
+            last = min(m["total_segments"] * size - 1, y0+499) // size + 1
+            if first > last or not set(range(first, last+1)).issubset(h["segment_num"] for h in headers):
+                return False
+    return True
+
+
+def _target_times(utc):
+    t = ci.slot(utc)
+    for i in range(int((utc - t).total_seconds())//150, -1, -1):
+        yield t + timedelta(seconds=150*i), f"R30{i+1}"
+
+
+def _target(utc, track_pts, bands, cache, offline):
+    keys = None
+    for t, area in _target_times(utc):
+        center = interp_track(track_pts, t)
+        _project_finite(*center)
+        paths = {b: [_cached(cache, ci.filename(t, b, area))] for b in bands}
+        if all(p.is_file() for p, in paths.values()):
+            scene = ci.Scene(t, "Target", ci.satellite(t), paths)
+            if _covers(scene, center, bands):
+                return scene
+        elif not offline:
+            if keys is None:
+                keys = ci.list_slot(t, "Target")
+            scene = ci._target(t, keys, center, bands, 360, cache)
+            if scene:
+                return scene
+
+
+def fetch_ahi_scene(utc, track_pts, bands, cache_dir, *, offline=False, local_scenes=None, no_target=False):
+    ci.satellite(utc)
+    _project_finite(*interp_track(track_pts, utc))
+    if local_scenes is not None:
+        for scene in sorted(local_scenes, key=lambda s: (s.utc, s.mode == "Target"), reverse=True):
+            if not ci.START <= scene.utc <= utc or scene.satellite not in ("H08", "H09"):
+                continue
+            if no_target and scene.mode != "FLDK":
+                continue
+            center = interp_track(track_pts, scene.utc)
+            if hsd.on_disk(*center) and _covers(scene, center, bands):
+                return scene
+    else:
+        if not no_target:
+            scene = _target(utc, track_pts, bands, cache_dir, offline)
+            if scene:
+                return scene
+        base = ci.slot(utc)
+        for t in ((base,) if offline else (base, base - timedelta(minutes=10))):
+            if t < ci.START:
+                break
+            segs = _fldk_segments(track_pts, t)
+            scene = _local_fldk_scene(t, bands, segs, cache_dir)
+            if scene:
+                return scene
+            if not offline:
+                try:
+                    return ci.fetch_fldk(t, bands, segs, cache_dir)
+                except HTTPError as exc:
+                    if exc.code not in (403, 404):
+                        raise
+    raise ci.MissingScan(f"{iso(utc)} 缺少覆盖目标的葵花扫描或所需波段")
+
+
+def is_slot_cached(utc, center, track_pts, cache_dir, *, no_target=False):
+    pts = track_pts or [(utc, *validate_latlon(*center))]
+    try:
+        fetch_ahi_scene(utc, pts, DIAG_BANDS, cache_dir, offline=True, no_target=no_target)
+        return True
+    except (ValueError, OSError, EOFError):
+        return False
+
+
+def relocated_latlon(scene, lat, lon, wc_x, wc_y):
+    """反解 hsd.project，取扫描射线与参考椭球靠近卫星的交点。"""
+    m = ci.read_hsd_header(scene.files[8][0])
+    x0, y0 = crop_origin(m, lat, lon)
+    a = math.radians((wc_x + x0 + 1 - m["COFF"]) * 65536 / m["CFAC"])
+    b = math.radians((wc_y + y0 + 1 - m["LOFF"]) * 65536 / m["LFAC"])
+    u, v, w = math.cos(a)*math.cos(b), math.sin(a)*math.cos(b), -math.sin(b)
+    q = (m["req"] / m["rpol"])**2
+    rs = m["rs"]
+    k = u*u + v*v + q*w*w
+    disc = (rs*u)**2 - k*(rs*rs - m["req"]**2)
+    if disc < 0:
+        raise ci.MissingScan("重定位眼心超出葵花圆盘")
+    d = (rs*u - math.sqrt(disc)) / k
+    x, y, z = rs-d*u, d*v, d*w
+    lon = m["sub_lon"] + math.degrees(math.atan2(y, x))
+    return math.degrees(math.atan2(q*z, math.hypot(x, y))), (lon+180) % 360 - 180
+
+
+def _paste(path, band, dest, ok, x0, y0):
+    # 整盘单文件可达 60 MB，预分配后直接解压，定标只处理裁窗交集。
+    m = ci.read_hsd_header(path)
+    if m["band_num"] != band or max(m["lines"], m["columns"]) > 5500:
+        raise ValueError(f"HSD 波段或尺寸错误 {path}")
+    data = bytearray(m["header_size"] + 2*m["lines"]*m["columns"])
+    with (bz2.open if str(path).lower().endswith(".bz2") else open)(path, "rb") as f:
+        view = memoryview(data)
+        for pos in range(0, len(data), ci.CHUNK):
+            chunk = view[pos:pos+ci.CHUNK]
+            if f.readinto(chunk) != len(chunk):
+                raise ValueError(f"HSD 文件截断 {path}")
+        if f.read(1):
+            raise ValueError(f"HSD 长度错误 {path}")
+    m, counts = hsd.parse_hsd(data)
+    row = m["first_line"] - 1
+    left, top = max(x0, 0), max(y0, row)
+    right, bottom = min(x0+500, m["columns"]), min(y0+500, row+m["lines"])
+    if left >= right or top >= bottom:
+        return None
+    bt = calibrate_kelvin(counts[top-row:bottom-row, left:right], m)
+    sl = np.s_[top-y0:bottom-y0, left-x0:right-x0]
+    good = np.isfinite(bt)
+    ok[sl] = good
+    dest[sl][good] = np.rint(bt[good].astype(np.float32)*100 - 15000).clip(-32768, 32767).astype(np.int16)
+    start, end = struct.unpack_from("<2d", data, 46)
+    return 0.5 * (start + end)
+
+
+def stitch_500_crop(scene, lat, lon):
+    x0, y0 = crop_origin(ci.read_hsd_header(scene.files[8][0]), lat, lon)
+    valid = np.ones((CROP_SIZE, CROP_SIZE), bool)
+    temp = np.full((4, *valid.shape), 10000, np.int16)
+    mid_mjds = []
+    for plane, band in zip(temp, H9DP_BANDS):
+        ok = np.zeros_like(valid)
+        mids = []
+        for path in scene.files[band]:
+            mid = _paste(path, band, plane, ok, x0, y0)
+            if mid is not None:
+                mids.append(mid)
+        if not mids:
+            raise ValueError(f"B{band:02d} 与目标窗口无交集")
+        valid &= ok
+        mid_mjds.append(float(np.mean(mids)))
+    temp[:, ~valid] = 10000
+    minutes = float(np.mean(mid_mjds) * 1440)
+    if not (math.isfinite(minutes) and minutes > 0):
+        minutes = scene.utc.timestamp()/60 + 40587*1440
+    return Crop(temp, valid, 250.0, 250.0, minutes)
+
+
+@dataclass
+class ScanFrame:
+    lag: int
+    scene: ci.Scene
+    lat: float
+    lon: float
+    minutes: float
+    crop: Crop
+
+
+def unique_frames(frames):
+    kept = []
+    for f in sorted(frames, key=lambda f: abs(f.lag)):
+        if not any(f.scene.utc == k.scene.utc or abs(f.minutes-k.minutes) < .5 for k in kept):
+            kept.append(f)
+    return sorted(kept, key=lambda f: f.minutes)
+
+
+def _minute(scene):
+    mid = read_mid_mjd(scene.files[8][0])
+    return mid * 1440 if math.isfinite(mid) and mid > 0 else scene.utc.timestamp()/60 + 40587*1440
+
+
+def prepare_frames(target_utc, track_pts, cache_dir, *, offline=False, enforce_window=True,
+                   local_scenes=None, no_target=False, crops=None, latest=False):
+    margin = timedelta(minutes=60)
+
+    def inside(t):
+        return not enforce_window or track_pts[0][0]-margin <= t <= track_pts[-1][0]+margin
+
+    if not inside(target_utc):
+        raise ValueError("目标时间超出路径 ±60 min 窗口")
+    ci.satellite(target_utc)
+    _project_finite(*interp_track(track_pts, target_utc))
+    anchor = target_utc
+    frames = []
+    for lag in reversed(LAGS_MIN):
+        t = anchor + timedelta(minutes=lag)
+        if t < ci.START or not inside(t):
+            continue
+        rolling = latest and lag == 0 and not offline and local_scenes is None
+        for i in range(18 if rolling else 1):
+            probe = t if not i else ci.slot(t) - timedelta(minutes=10*i) + timedelta(seconds=450)
+            if not inside(probe) or probe < ci.START:
+                break
+            try:
+                scene = fetch_ahi_scene(probe, track_pts, DIAG_BANDS if not lag else H9DP_BANDS,
+                                        cache_dir, offline=offline, local_scenes=local_scenes,
+                                        no_target=no_target)
+            except ci.MissingScan:
+                if not lag and not rolling:
+                    raise
+                continue
+            if scene.utc > probe or not inside(scene.utc):
+                continue
+            if not lag:
+                anchor = scene.utc
+            if any(f.scene.utc == scene.utc for f in frames):
+                break
+            lat, lon = interp_track(track_pts, scene.utc)
+            key = (scene.utc, scene.mode, lat, lon)
+            if crops is not None and key in crops:
+                crop = crops[key]
+            else:
+                crop = stitch_500_crop(scene, lat, lon)
+                if crops is not None:
+                    if len(crops) >= 8:
+                        crops.pop(next(iter(crops)))
+                    crops[key] = crop
+            minutes = crop.minutes if math.isfinite(crop.minutes) and crop.minutes > 0 else _minute(scene)
+            if not lag:
+                origin = minutes
+            if not lag or minutes < origin:
+                frames.append(ScanFrame(lag, scene, lat, lon, minutes, replace(crop, minutes=minutes)))
+            break
+        if not frames:
+            raise ci.MissingScan(f"{iso(t)} 无可用的目标扫描（不接受未来帧或路径窗外帧）")
+    return unique_frames(frames)
+
+
+def sample_eye_diagnostics(scene, lat, lon):
+    y, x = np.mgrid[-60:61:2, -60:61:2]
+    grid = hsd.xy_to_latlon(x, y, lat, lon)
+    radius = np.hypot(x, y)
+    eye = radius <= 16
+    cdo = (radius >= 30) & (radius <= 60)
+
+    def pct(a, q):
+        a = a[np.isfinite(a)]
+        return float(np.percentile(a, q)) if a.size else None
+
+    values = {b: ci.sample_band_bilinear(scene.files[b], *grid) for b in DIAG_BANDS}
+    p = {b: pct(a[eye], 95) for b, a in values.items()}
+    ir = values[13]
+    ir_eye = ir[eye]
+    ir_eye = ir_eye[np.isfinite(ir_eye)]
+    peak, cold = (float(ir_eye.max()) if ir_eye.size else None), pct(ir[cdo], 10)
+    warm_pixels = int(np.count_nonzero(ir_eye > 0)) if ir_eye.size else None
+
+    def diff(a, b):
+        return a-b if a is not None and b is not None else None
+
+    return dict({f"b{b:02d}_p95_c": v for b, v in p.items()}, b13_max_c=peak,
+                eye_pixels_gt_0c=warm_pixels, cdo_b13_p10_c=cold,
+                b13_eye_minus_cdo_k=diff(peak, cold), b09_minus_b08_k=diff(p[9], p[8]),
+                b13_minus_b08_k=diff(p[13], p[8]), b13_minus_b16_k=diff(p[13], p[16]))
+
+
+def classify_quality(obs):
+    if obs.get("sealed_anchor"):
+        return "Poor"
+    t16, t10 = obs.get("ahi_eye_b16_p97_c"), obs.get("ahi_eye_b10_p97_c")
+    if any(v is None or not math.isfinite(v) for v in (t16, t10)):
+        return "Poor"
+    mean = (t16 + t10) / 2
+    grade = "Good" if mean >= -7.5 else "Fair" if mean >= -21.5 else "Poor"
+    if "b13_max_c" in obs:
+        peak = obs["b13_max_c"]
+        contrast = obs.get("b13_eye_minus_cdo_k")
+        if contrast is None and peak is not None and obs.get("cdo_b13_p10_c") is not None:
+            contrast = peak - obs["cdo_b13_p10_c"]
+        if any(v is None or not math.isfinite(v) for v in (peak, contrast)):
+            return "Poor"
+        if peak < -20 or contrast < 40:
+            return "Poor"
+        pixels = obs.get("eye_pixels_gt_0c")
+        vza, p95 = obs.get("vza_deg"), obs.get("b13_p95_c")
+        if (grade == "Fair" and peak >= 5 and contrast >= 75 and pixels is not None and pixels >= 16
+                and (vza is None or 0 <= vza <= 35)):
+            grade = "Good"
+        elif grade == "Poor" and contrast >= 55 and (peak >= -5 or (p95 is not None and peak-p95 >= 10)):
+            grade = "Fair"
+    return "Fair" if grade == "Good" and obs.get("degraded_history") else grade

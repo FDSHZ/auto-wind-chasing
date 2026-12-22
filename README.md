@@ -9,6 +9,7 @@
 | 1 自动德法 | 活跃风暴实况诊断、历史单帧分析、全周期路径复盘与强度曲线绘制、本地 HSD 分段直读 | `自动德法/出图/`、`自动德法/记录/` | [自动德法说明.md](自动德法/自动德法说明.md) |
 | 2 微波制图 | 89/91 GHz（H/V/PCT 单幅、宽画幅平滑全景与白底四联诊断）、37H、37COLOR 青-粉假彩色合成、10H 多波段制图与双频螺旋客观定心；支持 AMSR2、AMSR3、GMI、SSMIS、MWI 及菜单 4 历史台风过境检索 | `微波制图/出图/` | [微波制图说明.md](微波制图/微波制图说明.md) |
 | 3 云图制图 | 向日葵 8/9 与 GK-2A 在线选星或本地读取（HSD、`.nc`），FY-4A/4B 本地 `.HDF`，支持快扫、全圆盘、历史路径与昼夜自适应套图 | `云图制图/出图/` | [云图制图说明.md](云图制图/云图制图说明.md) |
+| 4 暖心测压 | 葵花 8/9 暖心重定位、五折压差估计、眼区质量标牌，可给定 POCI 估算中心气压 | 终端摘要，可选 `暖心测压/记录/` | [暖心测压说明.md](暖心测压/暖心测压说明.md) |
 
 新手配置、已有虚拟环境接入、极轨账号申请与国内网络排障见 [快速上手与账号配置](教程/快速上手与账号配置.md)。几何量尺、连续时间规则与 11 个台风 421 帧双标尺误差对账见 [白盒原理与实测评估](教程/白盒原理与实测评估.md)。
 
@@ -49,10 +50,14 @@ python zhuifeng.py --microwave
 python zhuifeng.py --cloud
 python zhuifeng.py --cloud --sat gk2a
 python zhuifeng.py --cloud --sat auto
+python zhuifeng.py --warm-core
+python 暖心测压/warm_core.py --center 16 135 --utc latest --poci 1010
 python zhuifeng.py --microwave --demo --comparison --no-preview
 ```
 
 云图默认使用 `--sat himawari`。在云图菜单输入 `s` 可轮换向日葵、GK-2A 和自动择优，也可输入 `s auto` 直接切换。本地文件可直接拖入。
+
+暖心测压首次使用需确认下载约 160 MB 基础权重并在本机派生默认 `lat` 五折。也可先运行 `python zhuifeng.py --warm-core --init-weights`。已有权重时可拖入本地葵花 HSD 离线测算，或用 `--offline` 仅读缓存。
 
 主菜单留空回车即退出。默认生成图片后自动调用系统看图软件预览，批量跑图可加 `--no-preview`。云图菜单仅在整轮成功一张且无跳过项时预览。精简系统若缺少中文字体导致图面汉字显示为方框，将环境变量 `ZHUIFENG_FONT` 指向任意支持中文的 `.ttf` 或 `.ttc` 字体文件即可。
 
@@ -75,6 +80,7 @@ python zhuifeng.py --microwave --demo --comparison --no-preview
 python -m unittest discover -s 云图制图/tests
 python -m unittest discover -s 微波制图/tests
 python -m unittest discover -s 自动德法/tests
+python -m unittest discover -s 暖心测压/tests
 ```
 
 代码采用 [MIT 许可证](LICENSE) 发布。

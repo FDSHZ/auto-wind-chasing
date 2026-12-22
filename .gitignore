@@ -33,3 +33,9 @@ __pycache__/
 自动德法/出图/**/*.png
 自动德法/出图/**/*.json
 自动德法/summary.json
+暖心测压/__pycache__/
+暖心测压/权重/
+暖心测压/缓存/
+暖心测压/记录/
+暖心测压/summary.json
+*.v1m

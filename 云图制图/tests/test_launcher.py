@@ -46,7 +46,7 @@ class Menu(unittest.TestCase):
         row = dict(source="JTWC", id="12W", name="风暴", utc="06Z", center=[12, 135])
         self.run.side_effect = [reply(status="ok", storms=[row]), self.ok]
         cmd = self.invoke(["3", "1", "1", ""])
-        self.assertEqual(self.prompts[0], "1 自动德法 / 2 微波制图 / 3 云图制图（直接回车退出）：")
+        self.assertEqual(self.prompts[0], "1 自动德法 / 2 微波制图 / 3 云图制图 / 4 暖心测压（直接回车退出）：")
         self.assertIn("1 JTWC 12W 风暴 06Z 12 135", self.out.getvalue())
         self.assertEqual(self.run.call_args_list[0].args[0][1:],
                          [str(self.root / "cloud_hd.py"), "--sat", "himawari", "--list-storms"])
@@ -95,7 +95,7 @@ class Menu(unittest.TestCase):
 
     def test_invalid_input_never_renders(self):
         self.invoke(["5"], status=1)
-        self.assertIn("请选择 1、2 或 3。", self.err.getvalue())
+        self.assertIn("请选择 1、2、3 或 4。", self.err.getvalue())
         for answers in (["3", "12 135", "BD 99"], ["3", "12 135 2026-10-29T06:00Z~07:00Z@1.1m"],
                         [str(self.root / "missing.DAT")]):
             self.invoke(answers, "--cloud", status=1)

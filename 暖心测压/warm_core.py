@@ -1,0 +1,210 @@
+"""葵花暖心测压。输入定位和 UTC，输出五折压差与眼区诊断。"""
+import argparse
+from contextlib import redirect_stdout
+import csv
+from datetime import UTC, datetime
+import json
+import math
+from pathlib import Path
+import re
+import struct
+import sys
+
+import numpy as np
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from 暖心测压 import wc_inputs as wi, wc_weights as weights
+from 暖心测压.wc_features import describe_with_diag
+from 暖心测压.wc_model import load_model, predict_ensemble
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    p.add_argument("paths", nargs="*", help="本地 HSD 文件或目录，自动离线")
+    action = p.add_mutually_exclusive_group()
+    for name in ("list-storms", "inspect-track", "init-weights"):
+        action.add_argument("--" + name, action="store_true")
+    loc = p.add_mutually_exclusive_group()
+    loc.add_argument("--track", help="UTC,lat,lon;UTC,lat,lon")
+    loc.add_argument("--storm", help="气旋编号或本地路径文件")
+    loc.add_argument("--track-stdin", action="store_true", help="从标准输入读取 JSON 路径")
+    loc.add_argument("--center", nargs=2, type=float, metavar=("LAT", "LON"))
+    p.add_argument("--storm-name")
+    p.add_argument("--utc", action="append", help="可重复。UTC、latest、起~止@步长 或 起..止@步长")
+    p.add_argument("--model-set", choices=("lat", "v1"), default=weights.DEFAULT_MODEL)
+    p.add_argument("--center-mode", choices=("geo", "orig"), default="geo")
+    p.add_argument("--poci", type=float, help="最外围闭合等压线气压 hPa")
+    p.add_argument("--offline", action="store_true")
+    p.add_argument("--no-target", action="store_true")
+    p.add_argument("--force", action="store_true", help="初始化时重新派生 lat")
+    p.add_argument("--cache", type=Path, default=wi.CACHE)
+    p.add_argument("--weights-dir", type=Path, default=weights.WEIGHTS_DIR)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--csv", nargs="?", const="AUTO", metavar="PATH")
+    return p
+
+
+def replay(a):
+    if a.track_stdin:
+        raw = json.load(sys.stdin)
+        return raw.get("track", raw) if isinstance(raw, dict) else {"points": raw}
+    if a.storm:
+        if a.offline:
+            path = Path(a.storm).expanduser()
+            if not path.is_file():
+                raise ValueError("离线模式的 --storm 需要本地路径文件")
+            return wi.hsd.local_track(path)
+        return wi.hsd.replay_track(a.storm)
+    raise ValueError("请指定 --storm 或 --track-stdin")
+
+
+def infer(a, t, latest, pts, scenes, models, crops):
+    frames = wi.prepare_frames(t, pts, a.cache, offline=a.offline, enforce_window=a.center is None,
+                               local_scenes=scenes, no_target=a.no_target, crops=crops, latest=latest)
+    anchor = frames[-1]
+    feat, centers = describe_with_diag([f.crop for f in frames], geo=a.center_mode == "geo")
+    if not np.isfinite(feat.groups["eye"][len(frames)-1]).any():
+        raise wi.ci.MissingScan("目标扫描眼区无有效亮温")
+    row = predict_ensemble(feat, centers[-1], anchor.lat, anchor.lon, models, a.center_mode)
+    lat, lon = wi.relocated_latlon(anchor.scene, anchor.lat, anchor.lon, row["wc_x"], row["wc_y"])
+    span = round(float(frames[-1].minutes - frames[0].minutes), 2)
+    row.update(storm=a.storm_name or "", target_utc=wi.iso(t), scan_utc=wi.iso(anchor.scene.utc),
+               mode=anchor.scene.mode, satellite=anchor.scene.satellite, model_set=a.model_set,
+               wc_lat=lat, wc_lon=lon, frame_count=len(frames), span_min=span,
+               degraded_history=len(frames) < 4 or span < 165.0,
+               frame_utc=[wi.iso(f.scene.utc) for f in frames])
+    row.update(wi.sample_eye_diagnostics(anchor.scene, lat, lon))
+    row["quality"] = wi.classify_quality(row)
+    if a.poci is not None:
+        row.update(poci_hpa=a.poci, mslp_est_hpa=round(a.poci - row["dp_mean"], 2))
+    return row
+
+
+def summary(rows):
+    batch = len(rows) > 1
+    if batch:
+        print("目标 UTC             扫描 UTC             模式   模型 重定位纬度    经度     偏移      质量  压差 / 气压")
+    for r in rows:
+        if "error" in r:
+            print(f"{r['target_utc']} 跳过  {r['error']}")
+            continue
+        pressure = f"dP = {r['dp_mean']:.2f} ± {r['dp_std']:.2f} hPa"
+        if "poci_hpa" in r:
+            pressure += f"  MSLP ≈ {r['mslp_est_hpa']:.2f} hPa（POCI {r['poci_hpa']:.1f}）"
+        note = ""
+        if r["degraded_history"]:
+            note += f"  历史帧 {r['frame_count']}/6, 跨度 {r['span_min']:.0f} min，Good 封顶 Fair"
+        if r["sealed_anchor"]:
+            note += "  云盖封眼，退守路径点"
+        if batch:
+            print(f"{r['target_utc']:20} {r['scan_utc']:20} {r['mode']:6} {r['model_set']:4} "
+                  f"{r['wc_lat']:9.3f} {r['wc_lon']:9.3f} {r['wc_offset_km']:6.1f} km "
+                  f"{r['quality']:4}  {pressure}{note}")
+        else:
+            print(f"目标 UTC  {r['target_utc']}  {r['storm']}\n"
+                  f"扫描 UTC  {r['scan_utc']}  {r['satellite']} {r['mode']}  模型 {r['model_set']}\n"
+                  f"重定位    {r['wc_lat']:.3f}, {r['wc_lon']:.3f}  偏移 {r['wc_offset_km']:.1f} km"
+                  f"  质量 {r['quality']}\n{pressure}{note}")
+
+
+def archive(a, rows):
+    if a.csv == "AUTO":
+        name = re.sub(r"[^\w.-]+", "_", a.storm_name or "").strip("._") or "warm_core"
+        t = wi.parse_utc(rows[0]["target_utc"])
+        path = wi.RECORDS / f"{name}_{t:%Y%m%d_%H%M}Z.csv"
+    else:
+        path = Path(a.csv).expanduser()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", newline="", encoding="utf-8-sig") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
+        writer.writeheader()
+        for row in rows:
+            writer.writerow({k: json.dumps(v) if isinstance(v, list) else v for k, v in row.items()})
+    print(f"已保存 CSV  {path}", file=sys.stderr)
+
+
+def emit(data):
+    print(json.dumps(data, ensure_ascii=False, allow_nan=False))
+
+
+def run(a):
+    a.offline = a.offline or bool(a.paths)
+    if a.force and not a.init_weights:
+        raise ValueError("--force 仅用于 --init-weights")
+    if a.list_storms or a.init_weights:
+        if a.paths or a.center or a.track is not None or a.storm or a.track_stdin or a.utc:
+            raise ValueError("查询活跃风暴或初始化权重时不能同时指定反演输入")
+        if a.list_storms:
+            if a.offline:
+                raise ValueError("离线模式不能查询活跃风暴")
+            emit(wi.hsd.active_storms(disk_only=True))
+        else:
+            with redirect_stdout(sys.stderr):
+                paths = weights.init_weights(a.weights_dir, model_set=a.model_set,
+                                             offline=a.offline, force=a.force)
+            if a.json:
+                emit(dict(model_set=a.model_set, weights=list(map(str, paths))))
+            else:
+                print(f"{a.model_set} 五折权重已就绪  {a.weights_dir}")
+        return 0
+    if a.inspect_track:
+        emit(wi.inspect_track(replay(a)))
+        return 0
+    if a.poci is not None and not math.isfinite(a.poci):
+        raise ValueError("POCI 需要有限数值")
+    now = datetime.now(UTC)
+    if a.center:
+        pts = [(now, *wi.validate_latlon(*a.center))]
+    elif a.track is not None:
+        pts = wi.parse_track_arg(a.track)
+    elif a.storm or a.track_stdin:
+        track = replay(a)
+        pts = wi.track_points_from_replay(track)
+        a.storm_name = a.storm_name or track.get("storm")
+    else:
+        raise ValueError("请指定 --center、--track、--storm 或 --track-stdin")
+    scenes = None
+    if a.paths:
+        scenes = [s for s in wi.ci.local_scenes(a.paths, target=not a.no_target)
+                  if s.satellite in ("H08", "H09")]
+        if not scenes:
+            raise ValueError("未找到本地葵花 8/9 HSD")
+    default = wi.iso(scenes[-1].utc) if scenes else "latest" if a.center else wi.iso(pts[-1][0])
+    jobs = [(t, raw.strip().lower() == "latest") for raw in a.utc or [default]
+            for t in wi.cloud_specs.expand_times(raw, now)]
+    models = [load_model(p, mapped=True) for p in weights.select_models(a.model_set, a.weights_dir)]
+    expected = "H9V1MOD2" if a.model_set == "lat" else "H9V1MOD1"
+    if any(m.format != expected for m in models):
+        raise ValueError(f"{a.model_set} 模型集需要五个 {expected} 权重文件")
+    rows, crops = [], {}
+    for t, latest in jobs:
+        try:
+            rows.append(infer(a, t, latest, pts, scenes, models, crops))
+        except (OSError, ValueError, EOFError, struct.error) as exc:
+            if len(jobs) == 1:
+                raise
+            rows.append(dict(target_utc=wi.iso(t), error=str(exc)))
+    if a.csv:
+        archive(a, rows)
+    if a.json:
+        emit(rows[0] if len(rows) == 1 else rows)
+    else:
+        summary(rows)
+    return int(all("error" in r for r in rows))
+
+
+def main(argv=None):
+    a = parser().parse_args(argv)
+    try:
+        return run(a)
+    except (ValueError, OSError, EOFError, struct.error, OverflowError) as exc:
+        if a.json or a.inspect_track or a.list_storms:
+            emit(dict(error=str(exc)))
+        print(f"暖心测压失败  {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

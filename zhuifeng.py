@@ -1,4 +1,4 @@
-"""追风交互入口。使用当前 Python 启动自动德法、微波制图或云图制图。"""
+"""追风交互入口。使用当前 Python 启动自动德法、微波制图、云图制图或暖心测压。"""
 import argparse
 from datetime import datetime
 from importlib import import_module
@@ -17,6 +17,7 @@ from 微波制图.mw_specs import is_preset, parse_band, parse_specs, parse_widt
 ROOT = Path(__file__).resolve().parent
 MICROWAVE = ROOT / "微波制图"
 CLOUD = ROOT / "云图制图"
+WARM_CORE = ROOT / "暖心测压"
 CLOUD_SATS = {"himawari": "葵花 8/9", "gk2a": "GK-2A", "auto": "自动择优"}
 SAMPLE = MICROWAVE / "示例数据" / "AMSR2_海上对流_20260126T0244Z_89GHz.h5"
 
@@ -563,12 +564,151 @@ def run_cloud(options):
             print(error, file=sys.stderr)
 
 
+def warm_measure(command, options, *, center=None, spec=None, track=None, name=None, utc=None, paths=()):
+    from 暖心测压 import wc_inputs as wi
+
+    args = [*command, *paths]
+    if paths and not options.offline:
+        args.append("--offline")
+    if track is not None:
+        pts = wi.track_points_from_replay(track)
+        args.append("--track-stdin")
+    elif spec is not None:
+        pts = wi.parse_track_arg(spec)
+        args.extend(["--track", spec])
+    else:
+        wi.validate_latlon(*center)
+        pts = None
+        args.extend(["--center", *center])
+    if name:
+        args.extend(["--storm-name", name])
+    if utc:
+        times = cloud_specs.expand_times(utc)
+        if len(times) > 12 and not (paths or options.offline):
+            count = sum(not wi.is_slot_cached(t, center, pts, WARM_CORE / "缓存",
+                                              no_target=options.no_target) for t in times)
+            if count > 12 and input(f"需拉取 {count} 个未缓存时次，继续？[y/N] ").strip().lower() != "y":
+                print("已取消本轮。")
+                return 0
+        args.extend(["--utc", utc])
+    poci = options.poci
+    if poci is None:
+        poci = input("POCI（hPa，回车仅测压差）：").strip()
+    if poci != "":
+        args.extend(["--poci", str(float(poci))])
+    if input("归档 CSV？[y/N] ").strip().lower() == "y":
+        args.append("--csv")
+    return subprocess.run(args, input=json.dumps(track) if track is not None else None,
+                          encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8")).returncode
+
+
+def warm_history(command, options, continuous):
+    value = storm_or_track()
+    result = subprocess.run([*command, "--storm", value, "--inspect-track"], stdout=subprocess.PIPE,
+                            encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    data = json.loads(result.stdout)
+    if result.returncode or data.get("error"):
+        raise ValueError(data.get("error") or "路径查询失败。")
+    print(f"{data['storm']}  路径 UTC {data['start_utc']} 至 {data['end_utc']}")
+    if not data["disk_start_utc"]:
+        raise ValueError("路径在葵花可视圆盘内没有可用时段。")
+    print(f"葵花可视圆盘内可用 UTC {data['disk_start_utc']} 至 {data['disk_end_utc']}，"
+          f"中点示例 {data['example_utc']}")
+    while True:
+        utc = input("目标 UTC 或 起~止@步长（@10m、@30m、@1h），b 返回，q 退出：").strip()
+        if utc.lower() in ("b", "q"):
+            return utc.lower()
+        try:
+            if not utc or utc.lower() == "latest":
+                raise ValueError("请填写历史 UTC 或区间。")
+            status = warm_measure(command, options, track=data["track"], name=data["storm"], utc=utc)
+            if not continuous:
+                return status
+        except (ValueError, OSError) as exc:
+            if not continuous:
+                raise
+            print(exc, file=sys.stderr)
+
+
+def warm_manual(command, options, entry):
+    paths = []
+    if entry != "3":
+        path = Path(entry).expanduser()
+        try:
+            single = path.exists()
+        except OSError:
+            single = False
+        paths = [path] if single else [Path(p) for p in split_dragged_paths(entry)]
+        if not paths or not all(p.is_dir() or (p.is_file() and p.name.lower().endswith((".dat", ".dat.bz2")))
+                                for p in paths):
+            raise ValueError("请拖入葵花 .DAT / .DAT.bz2 文件或目录。")
+        paths = [str(p.resolve()) for p in paths]
+    raw = input("纬度 经度 [UTC 或 起~止@步长]，或 UTC,lat,lon;UTC,lat,lon 路径：").strip()
+    if "," in raw:
+        utc = input("UTC 或区间（回车取末时次）：").strip()
+        return warm_measure(command, options, spec=raw, utc=utc, paths=paths)
+    parts = raw.split(maxsplit=2)
+    if len(parts) < 2:
+        raise ValueError("请填写纬度和经度。")
+    utc = parts[2] if len(parts) == 3 else (input("UTC 或区间（回车取本地最新）：").strip() if paths else "latest")
+    return warm_measure(command, options, center=parts[:2], utc=utc, paths=paths)
+
+
+def run_warm_core(options):
+    from 暖心测压.wc_weights import select_models
+
+    command = [sys.executable, str(WARM_CORE / "warm_core.py"), "--model-set", options.model_set]
+    if options.offline:
+        command.append("--offline")
+    if options.no_target:
+        command.append("--no-target")
+    init = [*command, "--init-weights"]
+    if options.init_weights:
+        return subprocess.run(init).returncode
+    try:
+        select_models(options.model_set, WARM_CORE / "权重")
+    except FileNotFoundError:
+        if options.offline:
+            raise
+        answer = input("首次使用需初始化约 160 MB 葵花暖心权重（支持 hf-mirror 自动回退），现在下载并构建？[Y/n] ")
+        if answer.strip().lower() not in ("", "y", "yes"):
+            return 0
+        status = subprocess.run(init).returncode
+        if status:
+            return status
+    continuous = sys.stdin.isatty()
+    while True:
+        entry = input("\n暖心测压  1 葵花圆盘内活跃气旋，3 手填坐标或路径，4 历史编号或路径文件。\n"
+                      "也可拖入 .DAT / .DAT.bz2 文件或目录，回车或 q 退出。文件或选项：").strip()
+        if entry.lower() in ("", "q"):
+            return 0
+        try:
+            if entry == "1":
+                if options.offline:
+                    raise ValueError("离线模式不能查询活跃风暴。")
+                center, name = select_storm(command)
+                status = warm_measure(command, options, center=center, name=name, utc="latest")
+            elif entry == "4":
+                status = warm_history(command, options, continuous)
+                if status == "q" or (status == "b" and not continuous):
+                    return 0
+            else:
+                status = warm_manual(command, options, entry)
+            if not continuous:
+                return status
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            if not continuous:
+                raise
+            print(exc, file=sys.stderr)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dvorak", dest="mode", action="store_const", const="1", help="自动德法")
     modes.add_argument("--microwave", dest="mode", action="store_const", const="2", help="微波制图")
     modes.add_argument("--cloud", dest="mode", action="store_const", const="3", help="云图制图")
+    modes.add_argument("--warm-core", dest="mode", action="store_const", const="4", help="暖心测压")
     parser.add_argument("--no-preview", action="store_true", help="保存后不打开图片")
     parser.add_argument("--auto-fix", action=argparse.BooleanOptionalAction, help="德法自动定心")
     mw = parser.add_argument_group("微波制图")
@@ -581,6 +721,11 @@ def main(argv=None):
     cloud.add_argument("--sat", choices=tuple(CLOUD_SATS), default="himawari", help="在线云图卫星")
     cloud.add_argument("--no-coast", action="store_true", help="不叠加海岸线")
     cloud.add_argument("--no-target", action="store_true", help="只使用全圆盘扫描")
+    warm = parser.add_argument_group("暖心测压")
+    warm.add_argument("--model-set", choices=("lat", "v1"), default="lat")
+    warm.add_argument("--offline", action="store_true", help="仅用本地权重和扫描")
+    warm.add_argument("--poci", type=float, help="最外围闭合等压线气压 hPa")
+    warm.add_argument("--init-weights", action="store_true", help="初始化五折权重后退出")
     options = parser.parse_args(argv)
     status = None
     for module, package in (("numpy", "numpy"), ("PIL.Image", "Pillow"), ("h5py", "h5py")):
@@ -593,7 +738,7 @@ def main(argv=None):
             break
     if status is None:
         try:
-            mode = options.mode or input("1 自动德法 / 2 微波制图 / 3 云图制图（直接回车退出）：").strip()
+            mode = options.mode or input("1 自动德法 / 2 微波制图 / 3 云图制图 / 4 暖心测压（直接回车退出）：").strip()
             if not mode:
                 return 0
             if mode == "1":
@@ -607,8 +752,10 @@ def main(argv=None):
                 return run_microwave(options)
             elif mode == "3":
                 return run_cloud(options)
+            elif mode == "4":
+                return run_warm_core(options)
             else:
-                raise ValueError("请选择 1、2 或 3。")
+                raise ValueError("请选择 1、2、3 或 4。")
         except EOFError:
             return 0
         except (ValueError, OSError, subprocess.SubprocessError) as exc:
