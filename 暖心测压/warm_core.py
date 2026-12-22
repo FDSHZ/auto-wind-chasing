@@ -2,7 +2,7 @@
 import argparse
 from contextlib import redirect_stdout
 import csv
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 import json
 import math
 from pathlib import Path
@@ -171,7 +171,15 @@ def run(a):
                   if s.satellite in ("H08", "H09")]
         if not scenes:
             raise ValueError("未找到本地葵花 8/9 HSD")
-    default = wi.iso(scenes[-1].utc) if scenes else "latest" if a.center else wi.iso(pts[-1][0])
+    if scenes:
+        if a.center:
+            default = wi.iso(scenes[-1].utc)
+        else:
+            margin = timedelta(minutes=60)
+            in_win = [s.utc for s in scenes if pts[0][0] - margin <= s.utc <= pts[-1][0] + margin]
+            default = wi.iso(max(in_win) if in_win else pts[-1][0])
+    else:
+        default = "latest" if a.center else wi.iso(pts[-1][0])
     jobs = [(t, raw.strip().lower() == "latest") for raw in a.utc or [default]
             for t in wi.cloud_specs.expand_times(raw, now)]
     models = [load_model(p, mapped=True) for p in weights.select_models(a.model_set, a.weights_dir)]

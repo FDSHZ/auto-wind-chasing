@@ -146,15 +146,23 @@ def _covers(scene, center, bands):
     return True
 
 
-def _target_times(utc):
-    t = ci.slot(utc)
-    for i in range(int((utc - t).total_seconds())//150, -1, -1):
-        yield t + timedelta(seconds=150*i), f"R30{i+1}"
+def _target_times(utc, *, single_slot=False, offline=False):
+    base = ci.slot(utc)
+    if offline or single_slot:
+        for i in range(int((utc - base).total_seconds()) // 150, -1, -1):
+            yield base + timedelta(seconds=150 * i), f"R30{i+1}"
+        return
+    scan = base + timedelta(seconds=150 * (int((utc - base).total_seconds()) // 150))
+    for i in range(4):
+        t = scan - timedelta(seconds=150 * i)
+        if t < ci.START:
+            break
+        yield t, ci._target_area(t)
 
 
-def _target(utc, track_pts, bands, cache, offline):
-    keys = None
-    for t, area in _target_times(utc):
+def _target(utc, track_pts, bands, cache, offline, *, single_slot=False):
+    listings = {}
+    for t, area in _target_times(utc, single_slot=single_slot, offline=offline):
         center = interp_track(track_pts, t)
         _project_finite(*center)
         paths = {b: [_cached(cache, ci.filename(t, b, area))] for b in bands}
@@ -163,19 +171,22 @@ def _target(utc, track_pts, bands, cache, offline):
             if _covers(scene, center, bands):
                 return scene
         elif not offline:
-            if keys is None:
-                keys = ci.list_slot(t, "Target")
-            scene = ci._target(t, keys, center, bands, 360, cache)
+            slot = ci.slot(t)
+            if slot not in listings:
+                listings[slot] = ci.list_slot(slot, "Target")
+            scene = ci._target(t, listings[slot], center, bands, 360, cache)
             if scene:
                 return scene
 
 
-def fetch_ahi_scene(utc, track_pts, bands, cache_dir, *, offline=False, local_scenes=None, no_target=False):
+def fetch_ahi_scene(utc, track_pts, bands, cache_dir, *, offline=False, local_scenes=None,
+                    no_target=False, single_slot=False):
     ci.satellite(utc)
     _project_finite(*interp_track(track_pts, utc))
     if local_scenes is not None:
+        floor = max(ci.START, ci.slot(utc))
         for scene in sorted(local_scenes, key=lambda s: (s.utc, s.mode == "Target"), reverse=True):
-            if not ci.START <= scene.utc <= utc or scene.satellite not in ("H08", "H09"):
+            if not floor <= scene.utc <= utc or scene.satellite not in ("H08", "H09"):
                 continue
             if no_target and scene.mode != "FLDK":
                 continue
@@ -184,11 +195,11 @@ def fetch_ahi_scene(utc, track_pts, bands, cache_dir, *, offline=False, local_sc
                 return scene
     else:
         if not no_target:
-            scene = _target(utc, track_pts, bands, cache_dir, offline)
+            scene = _target(utc, track_pts, bands, cache_dir, offline, single_slot=single_slot)
             if scene:
                 return scene
         base = ci.slot(utc)
-        for t in ((base,) if offline else (base, base - timedelta(minutes=10))):
+        for t in ((base,) if (offline or single_slot) else (base, base - timedelta(minutes=10))):
             if t < ci.START:
                 break
             segs = _fldk_segments(track_pts, t)
@@ -332,7 +343,7 @@ def prepare_frames(target_utc, track_pts, cache_dir, *, offline=False, enforce_w
             try:
                 scene = fetch_ahi_scene(probe, track_pts, DIAG_BANDS if not lag else H9DP_BANDS,
                                         cache_dir, offline=offline, local_scenes=local_scenes,
-                                        no_target=no_target)
+                                        no_target=no_target, single_slot=rolling)
             except ci.MissingScan:
                 if not lag and not rolling:
                     raise

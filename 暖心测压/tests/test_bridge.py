@@ -188,6 +188,76 @@ class Bridge(Local):
             self.assertEqual(w.prepare_frames(T+10*MIN, PTS, self.root, latest=True,
                                               enforce_window=False)[0].scene.utc, T)
 
+    def test_latest_prefers_previous_slot_target_over_fldk(self):
+        r304 = T + 7.5*MIN
+        target_names = {w.ci.filename(r304, b, "R304") for b in w.DIAG_BANDS}
+
+        def fake_list(slot_t, mode):
+            return target_names if slot_t == T else set()
+
+        def fake_target(t, keys, center, bands, width, cache):
+            if t == r304 and keys == target_names:
+                return w.ci.Scene(t, "Target", "H09")
+            return None
+
+        def fake_fldk(t, bands, segs, cache):
+            if t == T:
+                return w.ci.Scene(T, "FLDK", "H09")
+            raise w.ci.MissingScan("缺失")
+
+        with (patch.object(w.ci, "list_slot", side_effect=fake_list) as listing,
+              patch.object(w.ci, "_target", side_effect=fake_target),
+              patch.object(w.ci, "fetch_fldk", side_effect=fake_fldk),
+              patch.object(w, "stitch_500_crop",
+                           side_effect=lambda s, la, lo: w.Crop(None, None, 0, 0, s.utc.timestamp()/60))):
+            frames = w.prepare_frames(T+10*MIN, PTS, self.root, latest=True, enforce_window=False)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual((frames[0].scene.utc, frames[0].scene.mode), (r304, "Target"))
+        self.assertEqual(listing.call_args_list[0].args, (T+10*MIN, "Target"))
+        self.assertEqual(listing.call_args_list[1].args, (T, "Target"))
+
+    def test_local_scenes_slot_floor_and_cross_slot_target_probe(self):
+        # 混合多日期目录：T-10d FLDK、T-10m Target、T Target、T+2d FLDK
+        old_t = T - timedelta(days=10)
+        later_t = T + timedelta(days=2)
+        hsd_files(self.root, old_t, area="FLDK", parts=2)
+        hsd_files(self.root, T-10*MIN, area="R301")
+        hsd_files(self.root, T, area="R301")
+        hsd_files(self.root, later_t, area="FLDK", parts=2)
+        scenes = w.ci.local_scenes([self.root])
+        # 1) 目标时刻 T 仅命中 T 和 T-10m 两帧，绝不混入 T-10d 旧 FLDK。
+        frames = w.prepare_frames(T, PTS, self.root, local_scenes=scenes, enforce_window=False)
+        self.assertEqual([f.scene.utc for f in frames], [T-10*MIN, T])
+        span = round(float(frames[-1].minutes - frames[0].minutes), 2)
+        self.assertEqual(span, 10.0)
+        self.assertTrue(len(frames) < 4 or span < 165.0)
+        # 2) 不存在的 T+1d 必须抛 MissingScan，绝不返回旧扫描冒充。
+        with self.assertRaises(w.ci.MissingScan):
+            w.fetch_ahi_scene(T+timedelta(days=1), [(T+timedelta(days=1), *CENTER)],
+                              w.DIAG_BANDS, self.root, local_scenes=scenes)
+        # 3) 整点在线查询（非 rolling）向前探测 4 个 150s 子帧，跨槽按 slot 缓存复用 list_slot。
+        r304 = T - 2.5*MIN
+        prev_slot = T - 10*MIN
+        calls = []
+
+        def fake_list(slot_t, mode):
+            calls.append(slot_t)
+            return {w.ci.filename(r304, b, "R304") for b in w.DIAG_BANDS} if slot_t == prev_slot else set()
+
+        def fake_target(t, keys, center, bands, width, cache):
+            if t == r304 and keys:
+                return w.ci.Scene(t, "Target", "H09")
+            return None
+
+        with (patch.object(w.ci, "list_slot", side_effect=fake_list),
+              patch.object(w.ci, "_target", side_effect=fake_target),
+              patch.object(w.ci, "fetch_fldk", side_effect=AssertionError("不应跌落 FLDK"))):
+            empty_cache = self.root / "empty"
+            empty_cache.mkdir()
+            scene = w.fetch_ahi_scene(T, PTS, w.DIAG_BANDS, empty_cache)
+        self.assertEqual((scene.utc, scene.mode), (r304, "Target"))
+        self.assertEqual(calls, [T, prev_slot])
+
 
 class Command(Local):
     def test_six_frames_cache_and_replay(self):
@@ -213,6 +283,20 @@ class Command(Local):
         late = w.iso(T+61*MIN)
         out, _ = self.invoke(*flags, "--track", spec, "--utc", late)
         self.assertIn("60", json.loads(out)[1]["error"])
+
+    def test_default_utc_in_mixed_directory_uses_track_window(self):
+        models(self.root)
+        hsd_files(self.root, T-timedelta(days=10), area="FLDK", parts=2)
+        hsd_files(self.root, T-10*MIN, area="R301")
+        hsd_files(self.root, T, area="R301")
+        hsd_files(self.root, T+timedelta(days=2), area="FLDK", parts=2)
+        spec = f"{w.iso(T-10*MIN)},0,140.7;{STAMP},0,140.7"
+        out, _ = self.invoke(str(self.root), "--track", spec, "--json")
+        row = json.loads(out)
+        self.assertEqual(row["target_utc"], STAMP)
+        self.assertEqual(row["frame_count"], 2)
+        self.assertEqual(row["span_min"], 10.0)
+        self.assertTrue(row["degraded_history"])
 
     def test_cache_does_not_replace_future_or_other_models(self):
         models(self.root, "v1")
