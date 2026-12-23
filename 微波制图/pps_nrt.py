@@ -348,7 +348,8 @@ def _download_progress(name, done, total, session_start, started, last_print, *,
     return now
 
 
-def _stream_into_part(current, part, start, *, validate, opener, reset_416, session_start, started, progress):
+def _stream_into_part(current, part, start, *, validate, opener, reset_416, session_start, started,
+                      progress, progress_cb=None):
     headers = getattr(current, "headers", None) or {}
     status = getattr(current, "status", None)
     if status is None:
@@ -390,6 +391,8 @@ def _stream_into_part(current, part, start, *, validate, opener, reset_416, sess
                 if isinstance(error, IncompleteRead) and error.partial:
                     output.write(error.partial)
                     done += len(error.partial)
+                    if progress_cb is not None:
+                        progress_cb(len(error.partial))
                 output.flush()
                 last_error = error
                 interrupted = True
@@ -398,13 +401,16 @@ def _stream_into_part(current, part, start, *, validate, opener, reset_416, sess
                 break
             output.write(chunk)
             done += len(chunk)
-            progress["last"] = _download_progress(
-                part.name[:-5], done, total, session_start, started, progress["last"])
-            progress["shown"] = progress["shown"] or sys.stderr.isatty()
+            if progress_cb is not None:
+                progress_cb(len(chunk))
+            else:
+                progress["last"] = _download_progress(
+                    part.name[:-5], done, total, session_start, started, progress["last"])
+                progress["shown"] = progress["shown"] or sys.stderr.isatty()
         output.flush()
 
     if not interrupted and (total is None or done == total) and done > 0:
-        if progress["shown"] or sys.stderr.isatty():
+        if progress_cb is None and (progress["shown"] or sys.stderr.isatty()):
             progress["last"] = _download_progress(
                 part.name[:-5], done, total, session_start, started, progress["last"], force=True, end=True)
             progress["shown"] = False
@@ -419,7 +425,8 @@ def _stream_into_part(current, part, start, *, validate, opener, reset_416, sess
     return "retry", done, total, last_error, mode == "wb"
 
 
-def save_download(response, path, *, validate=None, opener=None, max_attempts=MAX_DOWNLOAD_ATTEMPTS):
+def save_download(response, path, *, validate=None, opener=None, max_attempts=MAX_DOWNLOAD_ATTEMPTS,
+                  progress_cb=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     part = path.with_name(path.name + ".part")
@@ -464,7 +471,8 @@ def save_download(response, path, *, validate=None, opener=None, max_attempts=MA
         with current:
             outcome, done, last_total, error, reset_session = _stream_into_part(
                 current, part, start, validate=validate, opener=opener,
-                reset_416=reset_416, session_start=session_start, started=started, progress=progress)
+                reset_416=reset_416, session_start=session_start, started=started, progress=progress,
+                progress_cb=progress_cb)
         if reset_session:
             session_start = 0
         if outcome == "done":

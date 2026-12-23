@@ -139,6 +139,21 @@ def selected_overpasses(rows, choice):
     return [["--overpass", row["name"], "--utc", row["utc"]] for row in selected]
 
 
+def prefetch_tc_primed(rows, selections, cache=None):
+    cache = MICROWAVE / "缓存" if cache is None else Path(cache)
+    public = {(row["name"], row["utc"]) for row in rows if row.get("source") == "NOAA TC PRIMED"}
+    names = list(dict.fromkeys(name for _, name, _, utc in selections
+                               if (name, utc) in public and not (cache / name).is_file()))
+    if len(names) < 2:
+        return
+    sys.path.insert(0, str(ROOT / "微波制图"))
+    try:
+        import mw_archive
+    finally:
+        sys.path.pop(0)
+    mw_archive.prefetch_crops(names, cache=cache, max_workers=4)
+
+
 def storm_or_track():
     value = input("JMA / JTWC / NHC 编号或本地路径文件：").strip()
     if not Path(value).expanduser().is_file():
@@ -205,6 +220,8 @@ def historical_session(command, options, continuous):
             current = copy(options)
             settings = online_microwave_args(current)
             jobs = [[*args, *selection, "--storm-name", data["storm"], *settings] for selection in selections]
+            if by_number:
+                prefetch_tc_primed(rows, selections)
             status = render_jobs(command, jobs, current, track=data.get("track"))
             if not continuous:
                 return status

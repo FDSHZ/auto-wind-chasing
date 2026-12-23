@@ -1,5 +1,6 @@
 """GK-2A AMI 与 FY-4 AGRI 的 HDF5 窗口读取、同帧归组和 AMI 公开归档。"""
 from datetime import UTC, datetime, timedelta
+from functools import partial
 import math
 from pathlib import Path
 import re
@@ -509,24 +510,31 @@ def _find_gk(utc, plan, cache, mode, latest):
             return scene
         channels = set(specs.channels("GK2A", bands).values())
         order = _gk_order(channels, mode)
-        if not all(filename(t, c, mode) in keys for c in order):
+        names = [filename(t, c, mode) for c in order]
+        if not all(name in keys for name in names):
             continue
-        for channel in order:
-            name = filename(t, channel, mode)
-            try:
-                path = ci.download(BASE + _prefix(t, mode) + name, Path(cache)/name, validator=validate_gk)
-            except HTTPError as exc:
-                if exc.code in (403, 404):
-                    break
-                raise
-            if mode == "LA" and channel == order[0]:
+        prefix = BASE + _prefix(t, mode)
+
+        def fetch(name):
+            return ci.download(prefix + name, Path(cache) / name, validator=validate_gk)
+
+        paths = []
+        try:
+            if mode == "LA" and names:
+                path = fetch(names.pop(0))
                 # 最新完整帧不覆盖即回退，不用过时的 LA 取代更新的全圆盘。
                 if not ci.target_covers(validate_gk(path), center, ci._max_width(width)):
                     return None
+                paths.append(path)
+            paths.extend(ci._download_many([(Path(cache) / name, partial(fetch, name)) for name in names]))
+        except HTTPError as exc:
+            if exc.code in (403, 404):
+                continue
+            raise
+        for channel, path in zip(order, paths):
             if channel in channels:
                 _add_band(scene, channel, path, .5 if channel == "VI006" else 2., mode)
-        else:
-            return scene
+        return scene
     return None
 
 

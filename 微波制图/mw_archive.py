@@ -1,5 +1,6 @@
 """Historical storm tracks, NOAA TC PRIMED crops and NASA PPS Research orbits."""
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
@@ -17,6 +18,12 @@ import numpy as np
 
 from microwave_inputs import LOW_BANDS, SEGMENTED, SSMIS_KEYS, concat_scenes, hdf_array, read_scene, sensor_key
 import pps_nrt as pps
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+try:
+    from zhuifeng_common import DownloadProgress
+finally:
+    sys.path.pop(0)
 
 UTC = timezone.utc
 S3 = "https://noaa-nesdis-tcprimed-pds.s3.amazonaws.com/"
@@ -185,7 +192,7 @@ def crops(track, number, sensor, band, lower, upper, *, cache=None):
                 print(f"TC PRIMED 目录 {prefix} 查询失败：{error}", file=sys.stderr)
 
 
-def crop_path(item, cache):
+def crop_path(item, cache, *, progress_cb=None):
     path = cache / item.name
     if not path.is_file() or not h5py.is_hdf5(path):
         cache.mkdir(parents=True, exist_ok=True)
@@ -196,8 +203,56 @@ def crop_path(item, cache):
                 return urlopen(request, timeout=60)
             return urlopen(S3 + item.key, timeout=60)
 
-        pps.save_download(None, path, validate=h5py.is_hdf5, opener=open_crop)
+        kwargs = {} if progress_cb is None else {"progress_cb": progress_cb}
+        pps.save_download(None, path, validate=h5py.is_hdf5, opener=open_crop, **kwargs)
     return path
+
+
+def prefetch_crops(names, cache=pps.CACHE, max_workers=4):
+    """仅预取公开裁剪文件，按首次出现顺序返回就绪路径（含有效缓存）。"""
+    cache = Path(cache)
+    names = dict.fromkeys(names)
+    ready = {}
+    pending = []
+    for name in names:
+        item = parse_crop(name)
+        if item is None:
+            continue
+        path = cache / name
+        if path.is_file() and h5py.is_hdf5(path):
+            ready[name] = path
+        else:
+            pending.append(item)
+
+    progress = DownloadProgress(len(pending))
+
+    def fetch(item):
+        try:
+            if len(pending) <= 1:
+                return crop_path(item, cache)
+            path = crop_path(item, cache, progress_cb=progress.update)
+            progress.update(completed=True)
+            return path
+        except READ_ERRORS as error:
+            message = f"预拉取跳过 {item.name}：{error}"
+            try:
+                (cache / f"{item.name}.part").unlink(missing_ok=True)
+            except OSError as cleanup:
+                message += f"（清理失败：{cleanup}）"
+            progress.message(message)
+            return None
+
+    if len(pending) <= 1:
+        for item in pending:
+            ready[item.name] = fetch(item)
+    else:
+        try:
+            with ThreadPoolExecutor(max_workers=min(4, max_workers, len(pending))) as pool:
+                for item, path in zip(pending, pool.map(fetch, pending)):
+                    ready[item.name] = path
+        finally:
+            progress.update(final=True)
+    return [ready[name] for name in names if ready.get(name) is not None]
 
 
 def matches_storm(path, center):

@@ -1,7 +1,9 @@
 """Himawari AHI HSD 窗口读取与多卫星共用的插值、场景、下载缓存。"""
 import bz2
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from http.client import HTTPException
 import math
 import os
@@ -9,6 +11,7 @@ from pathlib import Path
 import re
 import struct
 import sys
+import threading
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -22,6 +25,7 @@ CACHE = ROOT / "缓存"
 START = datetime(2015, 7, 7, tzinfo=UTC)
 SWITCH = datetime(2022, 12, 13, 5, tzinfo=UTC)
 CHUNK = 256 * 1024
+_worker = threading.local()
 
 # hsd_inputs 本身使用同目录绝对导入。避免在只读源目录生成字节码。
 _previous = sys.dont_write_bytecode
@@ -30,7 +34,7 @@ sys.path.insert(0, str(ROOT.parent / "自动德法"))
 sys.path.insert(0, str(ROOT.parent))
 try:
     import hsd_inputs as hsd
-    from zhuifeng_common import font, open_preview, split_dragged_paths
+    from zhuifeng_common import DownloadProgress, font, open_preview, split_dragged_paths
 finally:
     del sys.path[:2]
     sys.dont_write_bytecode = _previous
@@ -247,6 +251,71 @@ def _validated(part, dest, validator):
     return dest
 
 
+def _download_many(tasks, max_workers=4, *, segment_bands=None):
+    """按 (目标路径, 无参下载函数) 的输入顺序返回结果。缺失分段以 None 标记整盘回退。"""
+    results = [None] * len(tasks)
+    pending = []
+    for i, (dest, fetch) in enumerate(tasks):
+        if dest.is_file():
+            results[i] = fetch()
+        else:
+            pending.append(i)
+
+    def run(i):
+        try:
+            return tasks[i][1]()
+        except HTTPError as exc:
+            if segment_bands is None or exc.code not in (403, 404):
+                raise
+            return None
+
+    if len(pending) <= 1:
+        for i in pending:
+            results[i] = run(i)
+        return results
+
+    progress = DownloadProgress(len(pending))
+    futures = {}
+
+    def cancel(band=None):
+        # 提交期间持同一把锁，确保失败线程在领取下个任务前能取消所有排队项。
+        with progress.lock:
+            for future, i in futures.items():
+                if band is None or segment_bands[i] == band:
+                    future.cancel()
+
+    def worker(i):
+        _worker.progress = progress
+        try:
+            path = run(i)
+            if path is None and segment_bands is not None:
+                cancel(segment_bands[i])
+            else:
+                progress.update(completed=True)
+            return path
+        except BaseException:
+            cancel()
+            raise
+        finally:
+            del _worker.progress
+
+    try:
+        with ThreadPoolExecutor(max_workers=min(4, max_workers, len(pending))) as pool:
+            try:
+                with progress.lock:
+                    for i in pending:
+                        futures[pool.submit(worker, i)] = i
+                for future in as_completed(futures):
+                    if not future.cancelled():
+                        results[futures[future]] = future.result()
+            except BaseException:
+                cancel()
+                raise
+    finally:
+        progress.update(final=True)
+    return results
+
+
 def download(url, dest, validator=None):
     """续传单个文件。仅在完整响应到达后验证并发布，不把错误页写进缓存。"""
     dest = Path(dest)
@@ -259,7 +328,8 @@ def download(url, dest, validator=None):
     reset = False
     warned = False
     last = time.monotonic()
-    tty = sys.stderr.isatty()
+    progress = getattr(_worker, "progress", None)
+    tty = progress is None and sys.stderr.isatty()
     for attempt in range(5):
         start = part.stat().st_size if part.exists() else 0
         request = Request(url, headers={"Range": f"bytes={start}-"} if start else {})
@@ -283,15 +353,20 @@ def download(url, dest, validator=None):
                 else:
                     raise HTTPError(url, code, "下载响应异常", {}, None)
                 if not warned and total > 150 * 1024**2:
-                    print(f"正在下载大文件 {dest.name}，总大小 {total/1024**2:.1f} MB",
-                          file=sys.stderr, flush=True)
+                    message = f"正在下载大文件 {dest.name}，总大小 {total/1024**2:.1f} MB"
+                    if progress is None:
+                        print(message, file=sys.stderr, flush=True)
+                    else:
+                        progress.message(message)
                     warned = True
                 done, begin = start, time.monotonic()
                 with part.open("ab" if start else "wb") as output:
                     while chunk := response.read(CHUNK):
                         output.write(chunk)
                         done += len(chunk)
-                        if tty and (now := time.monotonic()) - last >= 0.25:
+                        if progress is not None:
+                            progress.update(len(chunk))
+                        elif tty and (now := time.monotonic()) - last >= 0.25:
                             percent = f"{done/total:.1%}" if total else "--%"
                             speed = (done-start) / 1024 / max(now-begin, 0.001)
                             print(f"\r{dest.name}  {done/1048576:.1f} MB  {percent}  {speed:.0f} KB/s",
@@ -431,19 +506,51 @@ def _band_segments(center, bands, width):
 
 def fetch_fldk(utc, bands, segments, cache=CACHE):
     scene = Scene(utc, "FLDK", satellite(utc))
+    root = Path(cache)
+    requests = {}
+    pending = {}
+    paths = {}
     for band in sorted(set(bands)):
-        segs = segments[band] if isinstance(segments, dict) else segments
         full = filename(utc, band, "FLDK")
-        paths = []
-        if not (Path(cache) / full).is_file():
-            try:
-                for seg in segs:
-                    paths.append(_fetch(utc, "FLDK", filename(utc, band, "FLDK", seg), cache))
-            except HTTPError as exc:
-                if exc.code not in (403, 404):
-                    raise
-                paths.clear()
-        scene.files[band] = paths or [_fetch(utc, "FLDK", full, cache)]
+        if (root / full).is_file():
+            scene.files[band] = [_fetch(utc, "FLDK", full, cache)]
+            continue
+        segs = segments[band] if isinstance(segments, dict) else segments
+        requests[band] = [(band, seg) for seg in segs]
+        for key in requests[band]:
+            name = filename(utc, band, "FLDK", key[1])
+            if (root / name).is_file():
+                paths[key] = _fetch(utc, "FLDK", name, cache)
+            else:
+                pending[key] = name
+
+    # 任一波段的落盘分段即可证明该槽使用十段格式。
+    pattern = f"HS_{scene.satellite}_{slot(utc):%Y%m%d_%H%M}_B*_FLDK_R*_S*10.DAT.bz2"
+    if pending and not paths and not any(p.is_file() for p in root.glob(pattern)):
+        probe = min(pending, key=lambda k: (k[0] <= 6, *k))
+        try:
+            paths[probe] = _fetch(utc, "FLDK", pending.pop(probe), cache)
+        except HTTPError as exc:
+            if exc.code not in (403, 404):
+                raise
+            pending.clear()
+
+    def task(name):
+        return root / name, partial(_fetch, utc, "FLDK", name, cache)
+
+    parts = _download_many([task(name) for name in pending.values()],
+                           segment_bands=[band for band, seg in pending])
+    paths.update(zip(pending, parts))
+    fallback = []
+    for band, keys in requests.items():
+        if keys and all(paths.get(key) is not None for key in keys):
+            scene.files[band] = [paths[key] for key in keys]
+        else:
+            fallback.append(band)
+    fulls = _download_many([task(filename(utc, b, "FLDK")) for b in fallback])
+    for band, path in zip(fallback, fulls):
+        scene.files[band] = [path]
+    scene.files = dict(sorted(scene.files.items()))
     return scene
 
 
@@ -497,15 +604,21 @@ def _target(utc, keys, center, bands, width, cache):
     if not keys.issuperset(names.values()):
         return None
     scene = Scene(utc, "Target", satellite(utc))
-    for band, name in names.items():
-        try:
-            path = _fetch(utc, "Target", name, cache)
-        except HTTPError as exc:
-            if exc.code in (403, 404):
-                return None
-            raise
-        if not scene.files and not target_covers(read_hsd_header(path), center, _max_width(width)):
+    if not names:
+        return scene
+    first = next(iter(names))
+    try:
+        path = _fetch(utc, "Target", names.pop(first), cache)
+        if not target_covers(read_hsd_header(path), center, _max_width(width)):
             return None
+        scene.files[first] = [path]
+        paths = _download_many([(Path(cache) / name, partial(_fetch, utc, "Target", name, cache))
+                                for name in names.values()])
+    except HTTPError as exc:
+        if exc.code in (403, 404):
+            return None
+        raise
+    for band, path in zip(names, paths):
         scene.files[band] = [path]
     return scene
 
