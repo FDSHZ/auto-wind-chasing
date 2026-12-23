@@ -330,11 +330,15 @@ def predict_ensemble(feat, diag_latest, lat, lon, models, center_mode="geo"):
                   sealed_anchor=bool(d.sealed_anchor))
     frame = int(np.nanargmax(feat.minutes))
     for key, group, plane, origin in (
-        ("ahi_eye_b16_p97_c", "eye", 3, 273.15),
+        ("ahi_eye_b08_p97_c", "eye", 0, 273.15),
+        ("ahi_eye_b09_p97_c", "eye", 1, 273.15),
         ("ahi_eye_b10_p97_c", "eye", 2, 273.15),
+        ("ahi_eye_b16_p97_c", "eye", 3, 273.15),
         ("ahi_wall_b16_p03_c", "wall", 3, 273.15),
-        ("ahi_relief_b16_p97_k", "relief", 3, 0.),
+        ("ahi_relief_b08_p97_k", "relief", 0, 0.),
+        ("ahi_relief_b09_p97_k", "relief", 1, 0.),
         ("ahi_relief_b10_p97_k", "relief", 2, 0.),
+        ("ahi_relief_b16_p97_k", "relief", 3, 0.),
         ("ahi_eye_b09_b08_p97_k", "eye", 4, 0.),
         ("ahi_relief_b09_b08_p97_k", "relief", 4, 0.),
     ):

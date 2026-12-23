@@ -76,8 +76,11 @@ class Menu(unittest.TestCase):
         self.run.side_effect = [result(status="ok", storms=[row]), result()]
         cmd = self.invoke(["4", "1", "1", "1010", "y"])
         self.assertIn("--list-storms", self.run.call_args_list[0].args[0])
-        for arg in ("--center", "12", "130", "01W 甲", "latest", "--poci", "1010.0", "--csv"):
+        for arg in ("--center", "12", "130", "01W 甲", "latest", "--poci", "1010.0", "--csv", "--preview"):
             self.assertIn(arg, cmd)
+        self.run.side_effect = [result(status="ok", storms=[row]), result()]
+        cmd_no_prev = self.invoke(["4", "1", "1", "", "n"], "--no-preview")
+        self.assertNotIn("--preview", cmd_no_prev)
 
     def test_manual_dragged_and_track(self):
         self.ready()

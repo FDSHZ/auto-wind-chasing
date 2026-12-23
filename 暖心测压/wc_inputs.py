@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "缓存"
 SIBLING_CACHES = (ROOT.parent / "云图制图" / "缓存", ROOT.parent / "自动德法" / "缓存")
 RECORDS = ROOT / "记录"
+PLOTS = ROOT / "出图"
 LAGS_MIN = (-300, -180, -60, -30, -10, 0)
 H9DP_BANDS = (8, 9, 10, 16)
 DIAG_BANDS = (8, 9, 10, 13, 16)
@@ -447,6 +448,13 @@ def sample_eye_diagnostics(scene, lat, lon):
                 eye_pixels_gt_0c=warm_pixels, cdo_b13_p10_c=cold,
                 b13_eye_minus_cdo_k=diff(peak, cold), b09_minus_b08_k=diff(p[9], p[8]),
                 b13_minus_b08_k=diff(p[13], p[8]), b13_minus_b16_k=diff(p[13], p[16]))
+
+
+def sample_b13_cutout(scene, lat, lon, half_km=120.0, side=480):
+    dx = (2.0 * half_km) / side
+    axis = (np.arange(side) - (side - 1) / 2.0) * dx
+    grid_lat, grid_lon = hsd.xy_to_latlon(axis[None, :], -axis[:, None], lat, lon)
+    return ci.sample_band_bilinear(scene.files[13], grid_lat, grid_lon)
 
 
 def classify_quality(obs):

@@ -15,9 +15,13 @@ import numpy as np
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from 暖心测压 import wc_inputs as wi, wc_weights as weights
+from zhuifeng_common import open_preview
+from 暖心测压 import wc_inputs as wi, wc_plot, wc_weights as weights
 from 暖心测压.wc_features import describe_with_diag
 from 暖心测压.wc_model import load_model, predict_ensemble
+
+BATCH_HEADER = ("目标 UTC             扫描 UTC             模式   模型 重定位纬度    经度     偏移      "
+                "眼温B13 眼墙差 质量  压差 / 气压")
 
 
 def parser():
@@ -41,8 +45,13 @@ def parser():
     p.add_argument("--force", action="store_true", help="初始化时重新派生 lat")
     p.add_argument("--cache", type=Path, default=wi.CACHE)
     p.add_argument("--weights-dir", type=Path, default=weights.WEIGHTS_DIR)
+    p.add_argument("--out-dir", type=Path, default=wi.PLOTS)
     p.add_argument("--json", action="store_true")
     p.add_argument("--csv", nargs="?", const="AUTO", metavar="PATH")
+    plot_group = p.add_mutually_exclusive_group()
+    plot_group.add_argument("--plot", nargs="?", const="AUTO", metavar="PATH", help="保存单帧诊断卡或时序曲线 PNG")
+    plot_group.add_argument("--no-plot", action="store_true", help="不生成 PNG 图像")
+    p.add_argument("--preview", action="store_true", help="保存图像后调用系统看图预览")
     return p
 
 
@@ -60,7 +69,7 @@ def replay(a):
     raise ValueError("请指定 --storm 或 --track-stdin")
 
 
-def infer(a, t, latest, pts, scenes, models, crops):
+def infer(a, t, latest, pts, scenes, models, crops, *, scene_map=None):
     frames = wi.prepare_frames(t, pts, a.cache, offline=a.offline, enforce_window=a.center is None,
                                local_scenes=scenes, no_target=a.no_target, crops=crops, latest=latest)
     anchor = frames[-1]
@@ -79,34 +88,49 @@ def infer(a, t, latest, pts, scenes, models, crops):
     row["quality"] = wi.classify_quality(row)
     if a.poci is not None:
         row.update(poci_hpa=a.poci, mslp_est_hpa=round(a.poci - row["dp_mean"], 2))
+    if scene_map is not None:
+        scene_map[row["target_utc"]] = anchor.scene
     return row
+
+
+def _fmt_num(value, fmt):
+    return format(value, fmt) if isinstance(value, (int, float)) and math.isfinite(value) else "—"
+
+
+def format_row(r, *, batch=False):
+    if "error" in r:
+        return f"{r['target_utc']} 跳过  {r['error']}"
+    pressure = f"dP = {r['dp_mean']:.2f} ± {r['dp_std']:.2f} hPa"
+    if "poci_hpa" in r:
+        pressure += f"  MSLP ≈ {r['mslp_est_hpa']:.2f} hPa（POCI {r['poci_hpa']:.1f}）"
+    note = ""
+    if r["degraded_history"]:
+        note += f"  历史帧 {r['frame_count']}/6, 跨度 {r['span_min']:.0f} min，Good 封顶 Fair"
+    if r["sealed_anchor"]:
+        note += "  云盖封眼，退守路径点"
+    if batch:
+        b13 = _fmt_num(r.get("b13_max_c"), "+.1f")
+        diff_k = _fmt_num(r.get("b13_eye_minus_cdo_k"), ".1f")
+        return (f"{r['target_utc']:20} {r['scan_utc']:20} {r['mode']:6} {r['model_set']:4} "
+                f"{r['wc_lat']:9.3f} {r['wc_lon']:9.3f} {r['wc_offset_km']:6.1f} km "
+                f"{b13:>7} {diff_k:>6} {r['quality']:4}  {pressure}{note}")
+    diag = (f"眼区诊断  B13 {_fmt_num(r.get('b13_max_c'), '+.1f')} °C  "
+            f"CDO {_fmt_num(r.get('cdo_b13_p10_c'), '+.1f')} °C"
+            f"（温差 {_fmt_num(r.get('b13_eye_minus_cdo_k'), '.1f')} K）  "
+            f"B16 {_fmt_num(r.get('ahi_eye_b16_p97_c'), '+.1f')} °C  "
+            f"天顶角 {_fmt_num(r.get('vza_deg'), '.1f')}°")
+    return (f"目标 UTC  {r['target_utc']}  {r['storm']}\n"
+            f"扫描 UTC  {r['scan_utc']}  {r['satellite']} {r['mode']}  模型 {r['model_set']}\n"
+            f"重定位    {r['wc_lat']:.3f}, {r['wc_lon']:.3f}  偏移 {r['wc_offset_km']:.1f} km"
+            f"  质量 {r['quality']}\n{diag}\n{pressure}{note}")
 
 
 def summary(rows):
     batch = len(rows) > 1
     if batch:
-        print("目标 UTC             扫描 UTC             模式   模型 重定位纬度    经度     偏移      质量  压差 / 气压")
+        print(BATCH_HEADER)
     for r in rows:
-        if "error" in r:
-            print(f"{r['target_utc']} 跳过  {r['error']}")
-            continue
-        pressure = f"dP = {r['dp_mean']:.2f} ± {r['dp_std']:.2f} hPa"
-        if "poci_hpa" in r:
-            pressure += f"  MSLP ≈ {r['mslp_est_hpa']:.2f} hPa（POCI {r['poci_hpa']:.1f}）"
-        note = ""
-        if r["degraded_history"]:
-            note += f"  历史帧 {r['frame_count']}/6, 跨度 {r['span_min']:.0f} min，Good 封顶 Fair"
-        if r["sealed_anchor"]:
-            note += "  云盖封眼，退守路径点"
-        if batch:
-            print(f"{r['target_utc']:20} {r['scan_utc']:20} {r['mode']:6} {r['model_set']:4} "
-                  f"{r['wc_lat']:9.3f} {r['wc_lon']:9.3f} {r['wc_offset_km']:6.1f} km "
-                  f"{r['quality']:4}  {pressure}{note}")
-        else:
-            print(f"目标 UTC  {r['target_utc']}  {r['storm']}\n"
-                  f"扫描 UTC  {r['scan_utc']}  {r['satellite']} {r['mode']}  模型 {r['model_set']}\n"
-                  f"重定位    {r['wc_lat']:.3f}, {r['wc_lon']:.3f}  偏移 {r['wc_offset_km']:.1f} km"
-                  f"  质量 {r['quality']}\n{pressure}{note}")
+        print(format_row(r, batch=batch))
 
 
 def archive(a, rows):
@@ -188,20 +212,40 @@ def run(a):
         raise ValueError(f"{a.model_set} 模型集需要五个 {expected} 权重文件")
     if a.model_set == "lat" and not all(weights.is_bounded_lat(m) for m in models):
         raise ValueError("lat 权重与有界纬度模型不匹配，请运行 --init-weights --force 重建有界纬度五折权重")
-    rows, crops = [], {}
+    batch = len(jobs) > 1
+    if batch and not a.json:
+        print(BATCH_HEADER, flush=True)
+    rows, crops, scene_map = [], {}, {}
     for t, latest in jobs:
         try:
-            rows.append(infer(a, t, latest, pts, scenes, models, crops))
+            row = infer(a, t, latest, pts, scenes, models, crops, scene_map=scene_map)
         except (OSError, ValueError, EOFError, struct.error) as exc:
-            if len(jobs) == 1:
+            if not batch:
                 raise
-            rows.append(dict(target_utc=wi.iso(t), error=str(exc)))
+            row = dict(target_utc=wi.iso(t), error=str(exc))
+        rows.append(row)
+        if batch and not a.json:
+            print(format_row(row, batch=True), flush=True)
     if a.csv:
         archive(a, rows)
+    want_plot = (a.plot is not None) or (not a.no_plot and not a.json)
+    valid_rows = [r for r in rows if "error" not in r]
+    if want_plot and valid_rows:
+        png_path = wc_plot.save_plot(
+            valid_rows,
+            total_count=len(rows),
+            storm=a.storm_name or "",
+            out_dir=a.out_dir,
+            target=a.plot or "AUTO",
+            scene_lookup=lambda r: scene_map.get(r["target_utc"]),
+        )
+        print(f"已保存图像  {png_path}", file=sys.stderr)
+        if a.preview:
+            open_preview(png_path)
     if a.json:
         emit(rows[0] if len(rows) == 1 else rows)
-    else:
-        summary(rows)
+    elif not batch:
+        print(format_row(rows[0], batch=False))
     return int(all("error" in r for r in rows))
 
 

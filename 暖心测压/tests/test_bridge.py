@@ -84,8 +84,12 @@ class Local(unittest.TestCase):
 
     def invoke(self, *args, status=0):
         out, err = io.StringIO(), io.StringIO()
+        plots = self.root / "plots"
+        base = ["--weights-dir", str(self.root), "--cache", str(self.root)]
+        if "--out-dir" not in args:
+            base.extend(["--out-dir", str(plots)])
         with redirect_stdout(out), redirect_stderr(err):
-            code = cli.main(["--weights-dir", str(self.root), "--cache", str(self.root), *args])
+            code = cli.main([*base, *args])
         self.assertEqual(code, status, err.getvalue())
         return out.getvalue(), err.getvalue()
 
@@ -582,3 +586,47 @@ class Command(Local):
             with self.assertRaisesRegex(OSError, "SHA-256"):
                 weights._download("https://hf-mirror.com/test", part, digest)
             self.assertFalse(part.exists())
+
+    def test_plots_single_card_and_timeline(self):
+        from PIL import Image
+        models(self.root)
+        times = [T-20*MIN, T-10*MIN, T, T+240*MIN]
+        for t in times:
+            hsd_files(self.root, t, sealed=t == times[1])
+        plots = self.root / "plots"
+
+        # 1) --json 默认不出图；--no-plot 亦不出图
+        self.measure("--utc", STAMP, "--json")
+        self.assertFalse(plots.exists())
+        out, err = self.measure("--utc", STAMP, "--no-plot")
+        self.assertIn("眼区诊断", out)
+        self.assertNotIn("已保存图像", err)
+        self.assertFalse(plots.exists())
+
+        # 2) 单帧默认生成 1380x770 业务风左廓线右切图面板，--preview 调用 open_preview
+        with patch.object(cli, "open_preview") as preview:
+            _, err = self.measure("--utc", STAMP, "--storm-name", "2631 In-fa", "--poci", "1006", "--preview")
+            preview.assert_called_once()
+            single_png = Path(preview.call_args.args[0])
+        self.assertIn("已保存图像", err)
+        self.assertTrue(single_png.is_file())
+        with Image.open(single_png) as im:
+            self.assertEqual(im.size, (1380, 770))
+
+        # 3) 批处理仅 1 帧成功时自动回退单帧面板
+        fallback_png = self.root / "fallback.png"
+        self.measure("--utc", w.iso(T-30*MIN), "--utc", STAMP, "--plot", str(fallback_png))
+        with Image.open(fallback_png) as im:
+            self.assertEqual(im.size, (1380, 770))
+
+        # 4) 多帧无 POCI 单联折线图（1520x495）与有 POCI 双联折线图（1520x870，含封眼虚线与跨窗断线）
+        single_panel = self.root / "timeline_dp.png"
+        flags = [v for t in times for v in ("--utc", w.iso(t))]
+        self.measure(*flags, "--plot", str(single_panel))
+        with Image.open(single_panel) as im:
+            self.assertEqual(im.size, (1520, 495))
+
+        dual_panel = self.root / "timeline_dual.png"
+        self.measure(*flags, "--poci", "1008", "--json", "--plot", str(dual_panel))
+        with Image.open(dual_panel) as im:
+            self.assertEqual(im.size, (1520, 870))

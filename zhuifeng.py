@@ -615,6 +615,8 @@ def warm_measure(command, options, *, center=None, spec=None, track=None, name=N
         args.extend(["--poci", str(float(poci))])
     if input("归档 CSV？[y/N] ").strip().lower() == "y":
         args.append("--csv")
+    if not options.no_preview:
+        args.append("--preview")
     return subprocess.run(args, input=json.dumps(track) if track is not None else None,
                           encoding="utf-8", env=dict(os.environ, PYTHONIOENCODING="utf-8")).returncode
 
