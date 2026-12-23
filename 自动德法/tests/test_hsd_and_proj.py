@@ -82,6 +82,47 @@ class TestInputs(unittest.TestCase):
             self.assertEqual(files, ["ok"])
             self.assertEqual(f.call_args_list[0].args[0], h.segment_url(time+timedelta(minutes=10), 13, 4))
 
+    def test_full_disk_s0101_routing(self):
+        early = h.SEGMENT_START - timedelta(minutes=10)
+        full_url = h.segment_url(early, 13, None)
+        self.assertTrue(full_url.endswith(
+            "2019/12/09/1800/HS_H08_20191209_1800_B13_FLDK_R20_S0101.DAT.bz2"))
+        with self.assertRaisesRegex(ValueError, "需要 B01–16 和分段 1–10"):
+            h.segment_url(early, 17, None)
+        with self.assertRaisesRegex(ValueError, "需要 B01–16 和分段 1–10"):
+            h.segment_url(early, 13, 11)
+        self.assertEqual(h.band_urls(early, 13, [5, 6]), [full_url])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            seg_urls = [h.segment_url(early, 13, s) for s in (5, 6)]
+            for u in seg_urls:
+                (Path(tmp) / u.rsplit("/", 1)[-1]).write_bytes(b"ok")
+            self.assertEqual(h.band_urls(early, 13, [5, 6], tmp), seg_urls)
+            (Path(tmp) / full_url.rsplit("/", 1)[-1]).write_bytes(b"full")
+            self.assertEqual(h.band_urls(early, 13, [5, 6], tmp), [full_url])
+            later_full = h.segment_url(h.SEGMENT_START, 13, None)
+            (Path(tmp) / later_full.rsplit("/", 1)[-1]).write_bytes(b"full")
+            self.assertEqual(h.band_urls(h.SEGMENT_START, 13, [5, 6], tmp), [later_full])
+
+        with patch.object(h, "fetch_many", return_value=["full"]) as fm:
+            time, files = h.download("2016-07-06T06:00Z", 13, [5, 6], None)
+            self.assertEqual(files, ["full"])
+            fm.assert_called_once_with([h.segment_url(time, 13, None)], None)
+
+        mid = h.SEGMENT_START
+        mid_full = h.segment_url(mid, 13, None)
+        mid_segs = [h.segment_url(mid, 13, s) for s in (5, 6)]
+        with patch.object(h, "fetch_many", side_effect=[HTTPError("", 404, "", {}, None), ["full"]]) as fm:
+            _, files = h.download(mid.isoformat(), 13, [5, 6], None)
+            self.assertEqual(files, ["full"])
+            self.assertEqual([c.args[0] for c in fm.call_args_list], [mid_segs, [mid_full]])
+
+        for ts in (h.SWITCH, h.SWITCH + timedelta(minutes=10)):
+            with patch.object(h, "fetch_many", side_effect=HTTPError("", 404, "", {}, None)) as fm:
+                with self.assertRaises(HTTPError):
+                    h.download(ts.isoformat(), 13, [5, 6], None)
+                self.assertEqual(fm.call_count, 1)
+
     def test_fetch_many(self):
         barrier = threading.Barrier(2, timeout=5)
 

@@ -23,6 +23,7 @@ import grid_ir
 
 UTC = timezone.utc
 HSD_START = datetime(2015, 7, 7, tzinfo=UTC)
+SEGMENT_START = datetime(2019, 12, 9, 18, 10, tzinfo=UTC)
 GRID_START = datetime(1980, 1, 1, tzinfo=UTC)
 SWITCH = datetime(2022, 12, 13, 5, tzinfo=UTC)
 NOMINAL = dict(sub_lon=140.7, CFAC=20466275, LFAC=20466275,
@@ -58,15 +59,34 @@ def grid(center, radius, step):
     return xy_to_latlon(axis[None, :], -axis[:, None], *center)
 
 
-def segment_url(time, band, seg):
-    if not 1 <= band <= 16 or not 1 <= seg <= 10:
+def segment_url(time, band, seg=None):
+    if not 1 <= band <= 16 or (seg is not None and not 1 <= seg <= 10):
         raise ValueError("需要 B01–16 和分段 1–10")
     resolution = "05" if band == 3 else "10" if band <= 4 else "20"
     time = time.astimezone(UTC)
     sat = 9 if time >= SWITCH else 8
+    suffix = "S0101" if seg is None else f"S{seg:02d}10"
     return (f"https://noaa-himawari{sat}.s3.amazonaws.com/AHI-L1b-FLDK/"
             f"{time:%Y/%m/%d/%H%M}/HS_H0{sat}_{time:%Y%m%d_%H%M}_"
-            f"B{band:02d}_FLDK_R{resolution}_S{seg:02d}10.DAT.bz2")
+            f"B{band:02d}_FLDK_R{resolution}_{suffix}.DAT.bz2")
+
+
+def _is_cached(cache, url):
+    path = Path(cache) / url.rsplit("/", 1)[-1]
+    return path.is_file() and path.stat().st_size > 0
+
+
+def band_urls(time, band, segments, cache=None):
+    time = time.astimezone(UTC) if time.tzinfo else time.replace(tzinfo=UTC)
+    full_url = segment_url(time, band, None)
+    if cache and _is_cached(cache, full_url):
+        return [full_url]
+    seg_urls = [segment_url(time, band, s) for s in segments]
+    if time < SEGMENT_START:
+        if cache and seg_urls and all(_is_cached(cache, u) for u in seg_urls):
+            return seg_urls
+        return [full_url]
+    return seg_urls
 
 
 def _content_length(response):
@@ -185,9 +205,14 @@ def download(utc, band, segments, cache="缓存"):
         if time.minute % 10 or time.second or time.microsecond:
             raise ValueError("UTC 须为整十分钟")
     for _ in range(36):
+        urls = band_urls(time, band, segments, cache)
         try:
-            return time, fetch_many([segment_url(time, band, s) for s in segments], cache)
+            return time, fetch_many(urls, cache)
         except HTTPError as exc:
+            if not latest and SEGMENT_START <= time < SWITCH and exc.code in (403, 404):
+                full_url = segment_url(time, band, None)
+                if urls != [full_url]:
+                    return time, fetch_many([full_url], cache)
             if not latest or exc.code not in (403, 404):
                 raise
             time -= timedelta(minutes=10)

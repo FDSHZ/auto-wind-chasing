@@ -346,17 +346,17 @@ def cloud_frames(args, utc, frames, day, panel=None):
     signal_band = 4 if day else 7
     now = rules.instant(utc)
     slots = [(minutes, now-timedelta(minutes=minutes)) for minutes in (20, 10, 0)]
-    urls = list(dict.fromkeys(
-        hsd.segment_url(dt, band, seg)
+    url_map = {
+        (dt, band): hsd.band_urls(dt, band, segments, args.cache)
         for minutes, dt in slots
         for band in ((13, signal_band) if minutes else (signal_band,))
-        for seg in segments))
+    }
+    urls = list(dict.fromkeys(url for group in url_map.values() for url in group))
     paths = dict(zip(urls, hsd.fetch_many(urls, args.cache, max_workers=4), strict=True))
 
     def read_band(dt, band):
         out = np.full(coords[0].shape, np.nan)
-        for seg in segments:
-            url = hsd.segment_url(dt, band, seg)
+        for url in url_map[(dt, band)]:
             # No list of full-width segments. Only the sampled grid survives.
             try:
                 path = paths[url]

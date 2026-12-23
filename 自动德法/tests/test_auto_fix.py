@@ -201,6 +201,24 @@ class Cascade(unittest.TestCase):
         self.assertEqual(report["center_source"], "mw_archer")
         self.assertEqual(self.err.getvalue(), "")
 
+    def test_full_disk_s0101_refresh_and_recenter(self):
+        early = rules.instant("2016-07-06T06:00Z")
+        full_name = "HS_H08_20160706_0600_B13_FLDK_R20_S0101.DAT.bz2"
+        self.args.local = None
+        self.args.utc = "2016-07-06T06:00Z"
+        self.args.band = 13
+        self.args.cache = "cache"
+        self.meta.update(total_segments=1, segment_num=1, first_line=1)
+        self.calls.microwave_fix.return_value = dict(used=True, advected_center=[16., 141.])
+        with patch.object(hsd, "download", return_value=(early, [full_name])), patch.object(
+                hsd, "read_hsd", side_effect=[EOFError("corrupt"), (self.meta, None)]), patch.object(
+                hsd, "required_segments", side_effect=[[4], [5]]) as req, patch.object(
+                hsd, "fetch") as fetch:
+            report = self.measure()
+        fetch.assert_called_once_with(hsd.segment_url(early, 13, None), "cache", refresh=True)
+        self.assertEqual(req.call_count, 1)
+        self.assertEqual(report["center_source"], "mw_archer")
+
     def test_catchup_only_uses_sensors_at_endpoint(self):
         self.args.storm = "A"
         self.args.band = 13

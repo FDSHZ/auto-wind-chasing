@@ -929,7 +929,8 @@ def _measure(args, parser, interactive, *, downloaded=None, scene=None):
                 if args.local:
                     raise
                 # A pre-existing cache entry may have been truncated externally.
-                hsd.fetch(hsd.segment_url(time, args.band, segments[i]), args.cache, refresh=True)
+                seg = None if "_S0101." in Path(path).name.upper() else segments[i]
+                hsd.fetch(hsd.segment_url(time, args.band, seg), args.cache, refresh=True)
                 frames.append(hsd.read_hsd(path))
         bands = {m["band_num"] for m, _ in frames}
         if len(bands) != 1:
@@ -983,7 +984,7 @@ def _measure(args, parser, interactive, *, downloaded=None, scene=None):
         return None, origin, field
 
     def sample_target(target):
-        if not args.local or vis or ascat:
+        if (not args.local or vis or ascat) and not any(m.get("total_segments") == 1 for m, _ in frames):
             required = hsd.required_segments(*hsd.grid(target, radius+15, 1))
             for seg in required:
                 if seg not in segments:

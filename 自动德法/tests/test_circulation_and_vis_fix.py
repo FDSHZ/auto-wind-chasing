@@ -42,6 +42,30 @@ class Circulation(unittest.TestCase):
         self.assertEqual(times, ["2340"]*4+["2350"]*4+["0000"]*2)
         self.assertTrue(all(ref() is None for ref in references))
 
+    def test_stream_full_disk_and_boundary(self):
+        args = argparse.Namespace(center=[0., 140.], cache=None)
+        early_slots = ("2016-07-06T05:40Z", "2016-07-06T05:50Z", "2016-07-06T06:00Z")
+        with patch.object(hsd, "fetch_many", side_effect=lambda urls, *a, **kw: urls) as batch, patch.object(
+                hsd, "read_hsd", return_value=({}, np.zeros((2, 2)))), patch.object(
+                hsd, "sample", new=lambda frames, lat, lon: np.zeros_like(lat)):
+            center_fix.cloud_frames(args, "2016-07-06T06:00Z", [], True)
+        expected = [hsd.segment_url(rules.instant(utc), band, None)
+                    for utc in early_slots
+                    for band in ((4,) if "06:00" in utc else (13, 4))]
+        batch.assert_called_once_with(expected, args.cache, max_workers=4)
+
+        with patch.object(hsd, "fetch_many", side_effect=lambda urls, *a, **kw: urls) as batch, patch.object(
+                hsd, "read_hsd", return_value=({}, np.zeros((2, 2)))), patch.object(
+                hsd, "sample", new=lambda frames, lat, lon: np.zeros_like(lat)):
+            center_fix.cloud_frames(args, "2019-12-09T18:20Z", [], False)
+        expected_mix = [
+            hsd.segment_url(rules.instant("2019-12-09T18:00Z"), 13, None),
+            hsd.segment_url(rules.instant("2019-12-09T18:00Z"), 7, None),
+            *[hsd.segment_url(rules.instant("2019-12-09T18:10Z"), b, s) for b in (13, 7) for s in (5, 6)],
+            *[hsd.segment_url(rules.instant("2019-12-09T18:20Z"), 7, s) for s in (5, 6)],
+        ]
+        batch.assert_called_once_with(expected_mix, args.cache, max_workers=4)
+
     def test_both_hemispheres(self):
         angle = np.arange(72)*np.pi/36
         radius = np.repeat([30, 65, 100], 24).reshape(3, 24).T.ravel()
