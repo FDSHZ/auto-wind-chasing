@@ -186,6 +186,8 @@ def run(a):
     expected = "H9V1MOD2" if a.model_set == "lat" else "H9V1MOD1"
     if any(m.format != expected for m in models):
         raise ValueError(f"{a.model_set} 模型集需要五个 {expected} 权重文件")
+    if a.model_set == "lat" and not all(weights.is_bounded_lat(m) for m in models):
+        raise ValueError("lat 权重与有界纬度模型不匹配，请运行 --init-weights --force 重建有界纬度五折权重")
     rows, crops = [], {}
     for t, latest in jobs:
         try:

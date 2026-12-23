@@ -15,7 +15,7 @@ from unittest.mock import patch
 import numpy as np
 
 from 暖心测压 import wc_inputs as w, wc_weights as weights, warm_core as cli
-from 暖心测压.wc_model import load_model
+from 暖心测压.wc_model import Summary, effective_lat, load_model
 
 T = w.parse_utc("2024-08-01T06:00Z")
 CENTER = (0., 140.7)
@@ -58,17 +58,20 @@ def raw_samples(n):
     a = np.arange(n, dtype=float)[:, None]
     raw = {f"{g}_{s}": a for g in weights.GROUP_NAMES for s in weights.STAT_NAMES}
     raw.update({g + "_seq": np.repeat(a[:, None, :], 6, axis=1) for g in weights.SEQ_GROUPS})
-    return dict(raw, abs_lat=a, seq_weights=np.full((n, 6), 1/6))
+    return dict(raw, eff_lat=effective_lat(8*a + 8), seq_weights=np.full((n, 6), 1/6))
 
 
-def models(root, kind="lat"):
+def models(root, kind="lat", *, legacy=False):
     for k in range(5):
         stream = io.BytesIO()
         weights._write_lat(stream, raw_samples(3), np.arange(3), np.arange(3.)+40+k,
-                           np.ones(50)*.1, np.array([.1, -.2, .1]), (1., 0.))
+                           np.ones(49)*.1, np.array([.1, -.2, .1]), (1., 0.))
         data = stream.getvalue()
+        extension = struct.calcsize("<I4d3d2dd")  # flags、纬度参数、3 个支持点、LOO、下限
         if kind == "v1":
-            data = b"H9V1MOD1" + data[8:-76]
+            data = b"H9V1MOD1" + data[8:-extension]
+        elif legacy and k == 4:
+            data = data[:-extension] + struct.pack("<I", 11) + data[-extension+4:-8]
         (root / f"{weights.MODEL_PREFIXES[kind]}fold{k}.v1m").write_bytes(data)
 
 
@@ -259,7 +262,159 @@ class Bridge(Local):
         self.assertEqual(calls, [T, prev_slot])
 
 
+class SharedCache(Local):
+    def setUp(self):
+        super().setUp()
+        self.main, self.cloud, self.auto, self.custom = (
+            self.root / name for name in ("暖心测压", "云图制图", "自动德法", "自定义"))
+        for directory in (self.main, self.cloud, self.auto, self.custom):
+            directory.mkdir()
+        self.enterContext(patch.object(w, "CACHE", self.main))
+        self.enterContext(patch.object(w, "SIBLING_CACHES", (self.cloud, self.auto)))
+
+    def snapshot(self):
+        return {p: (p.stat().st_mtime_ns, p.read_bytes()) for d in (self.cloud, self.auto)
+                for p in d.iterdir()}
+
+    def test_explicit_sibling_cache_cannot_be_download_destination(self):
+        for directory in (self.cloud, self.auto):
+            for no_target in (False, True):
+                with self.assertRaisesRegex(ValueError, "只供读取"):
+                    w.fetch_ahi_scene(T, PTS, w.DIAG_BANDS, directory, no_target=no_target)
+        self.net.assert_not_called()
+        self.assertEqual(self.snapshot(), {})
+
+    def test_priority_offline_replay_and_custom_isolation(self):
+        hsd_files(self.auto)
+        name = w.ci.filename(T, 8, "R301")
+        self.assertEqual(w._cached(self.main, name), self.auto / name)
+        cloud = (self.cloud / name).with_suffix("")
+        cloud.write_bytes(bz2.decompress((self.auto / name).read_bytes()))
+        self.assertEqual(w._cached(self.main, name), cloud)
+        primary = self.main / name
+        primary.write_bytes((self.auto / name).read_bytes())
+        self.assertEqual(w._cached(self.main, name), primary)
+        before = self.snapshot()
+        self.assertTrue(w.is_slot_cached(T, CENTER, None, self.main))
+        frames = w.prepare_frames(T, PTS, self.main, offline=True)
+        self.assertEqual([f.scene.utc for f in frames], [T])
+        self.assertEqual(frames[0].scene.files[9][0].parent, self.auto)
+        self.assertEqual(w._read_caches(self.custom), (self.custom,))
+        self.assertEqual(w._cached(self.custom, name), self.custom / name)
+        self.assertFalse(w.is_slot_cached(T, CENTER, None, self.custom))
+        with self.assertRaises(w.ci.MissingScan):
+            w.fetch_ahi_scene(T, PTS, w.DIAG_BANDS, self.custom, offline=True)
+        self.assertEqual(before, self.snapshot())
+
+    def test_target_partial_and_uncovered(self):
+        hsd_files(self.cloud)
+        name = w.ci.filename(T, 13, "R301")
+        payload = (self.cloud / name).read_bytes()
+        (self.cloud / name).unlink()
+        before = self.snapshot()
+        with patch.object(w.ci, "list_slot") as listing:
+            self.assertIsNone(w._target(T, [(T, 10., 140.7)], w.DIAG_BANDS, self.main,
+                                        False, single_slot=True))
+            listing.assert_not_called()
+
+        def download(t, mode, filename, cache):
+            self.assertEqual((t, mode, filename, cache), (T, "Target", name, self.main))
+            path = cache / filename
+            path.write_bytes(payload)
+            return path
+
+        with (patch.object(w.ci, "list_slot", return_value={name}),
+              patch.object(w.ci, "_fetch", side_effect=download) as fetch,
+              patch.object(w.ci, "_target", wraps=w.ci._target) as target):
+            scene = w.fetch_ahi_scene(T, PTS, w.DIAG_BANDS, self.main)
+            target.assert_called_once_with(T, {name}, CENTER, (13,), 360, self.main)
+            fetch.assert_called_once()
+        self.assertEqual(tuple(scene.files), w.DIAG_BANDS)
+        self.assertEqual(scene.files[13], [self.main / name])
+        self.assertEqual(scene.files[9][0].parent, self.cloud)
+        self.assertTrue(w.is_slot_cached(T, CENTER, PTS, self.main))
+        self.assertEqual(before, self.snapshot())
+
+    def test_fldk_partial_segments_full_disk_and_fallback(self):
+        def name(band, seg=None):
+            return w.ci.filename(T, band, "FLDK", seg)
+
+        full = (self.cloud / name(8)).with_suffix("")
+        full.touch()
+        part9 = (self.auto / name(9, 6)).with_suffix("")
+        part9.touch()
+        (self.cloud / name(10, 5)).touch()
+        (self.main / name(16, 5)).touch()
+        (self.auto / name(16, 6)).touch()
+        before = self.snapshot()
+        self.assertFalse(w.is_slot_cached(T, CENTER, PTS, self.main, no_target=True))
+
+        def download(t, mode, filename, cache):
+            self.assertEqual((t, mode, cache), (T, "FLDK", self.main))
+            if filename == name(10, 6):
+                raise w.HTTPError(filename, 404, "整盘回退", {}, None)
+            path = cache / filename
+            path.touch()
+            return path
+
+        with (patch.object(w.ci, "_fetch", side_effect=download) as fetch,
+              patch.object(w.ci, "fetch_fldk", wraps=w.ci.fetch_fldk) as fldk):
+            scene = w.fetch_ahi_scene(T, PTS, w.DIAG_BANDS, self.main, no_target=True)
+            fldk.assert_called_once_with(T, (9, 10, 13), {9: [5], 10: [6], 13: [5, 6]}, self.main)
+            self.assertCountEqual([c.args[2] for c in fetch.call_args_list],
+                                  [name(9, 5), name(10, 6), name(10), name(13, 5), name(13, 6)])
+            self.assertEqual(tuple(scene.files), w.DIAG_BANDS)
+            self.assertEqual(scene.files[8], [full])
+            self.assertEqual(scene.files[9], [self.main / name(9, 5), part9])
+            self.assertEqual(scene.files[10], [self.main / name(10)])
+            self.assertEqual(scene.files[16], [self.main / name(16, 5), self.auto / name(16, 6)])
+            self.assertTrue(w.is_slot_cached(T, CENTER, PTS, self.main, no_target=True))
+            self.assertEqual(w.fetch_ahi_scene(T, PTS, w.DIAG_BANDS, self.main, no_target=True), scene)
+            fldk.assert_called_once()
+        self.assertFalse(w.is_slot_cached(T, CENTER, PTS, self.custom, no_target=True))
+        self.assertEqual(before, self.snapshot())
+
+
 class Command(Local):
+    def test_bounded_latitude_response(self):
+        models(self.root)
+        model = load_model(weights.select_models("lat", self.root)[0])
+        groups = {g: np.zeros((3, 1)) for g in weights.GROUP_NAMES}
+        seq = {g: np.zeros((6, 1)) for g in weights.SEQ_GROUPS}
+
+        def predict(lat):
+            return model.predict(Summary(groups, seq, np.full(6, 1/6), lat))
+
+        for lat in (-10, -8, 0, 5, 8):
+            self.assertEqual(predict(lat), predict(10))
+        self.assertNotEqual(predict(12), predict(10))
+        high = np.array([predict(lat) for lat in range(35, 51)])
+        self.assertTrue(np.all(np.diff(high) <= 0))
+        self.assertGreater(high[0], high[-1])
+        self.assertLess(high[-6] - high[-1], high[0] - high[5])
+        self.assertEqual(high[-1], predict(90))
+
+    def test_bounded_extension_validation(self):
+        models(self.root)
+        path = weights.select_models("lat", self.root)[0]
+        data = path.read_bytes()
+        for floor in (-1., 91., float("nan")):
+            path.write_bytes(data[:-8] + struct.pack("<d", floor))
+            self.assertFalse(weights._valid_lat(path))
+        path.write_bytes(data[:-8])
+        self.assertFalse(weights._valid_lat(path))
+        for flags in (16, 32):
+            path.write_bytes(data[:-struct.calcsize("<I4d3d2dd")] + struct.pack("<Id", flags, 10.))
+            self.assertFalse(weights._valid_lat(path))
+
+    def test_reject_legacy_latitude(self):
+        models(self.root, legacy=True)
+        old = weights.select_models("lat", self.root)[-1]
+        self.assertEqual(load_model(old).flags, 11)
+        self.assertFalse(weights._valid_lat(old))
+        _, error = self.invoke("--center", "0", "140.7", "--utc", STAMP, "--offline", status=1)
+        self.assertIn("--init-weights --force", error)
+
     def test_six_frames_cache_and_replay(self):
         models(self.root)
         for lag in w.LAGS_MIN:
@@ -374,12 +529,30 @@ class Command(Local):
         hashes = {p.name: (p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())
                   for p in self.root.glob("*.v1m")}
         a = np.arange(15)
+        lat = 3.*a - 12
+        folds = weights.storm_split(a, a*8.)
+        raw = raw_samples(15)
         with (patch.object(weights, "EXPECTED_V1_SHA256", hashes),
-              patch.object(weights, "_metadata", return_value=(a*8., a, a%3, a)),
-              patch.object(weights, "_recover_base", return_value=raw_samples(15))):
+              patch.object(weights, "_metadata", return_value=(a*8., lat, a%3, a)),
+              patch.object(weights, "_recover_base", return_value=raw)):
             out, _ = self.invoke("--init-weights", "--offline", "--force", "--json")
-            for path in json.loads(out)["weights"]:
-                self.assertEqual(load_model(path).flags, 11)
+            for k, path in enumerate(json.loads(out)["weights"]):
+                model = load_model(path)
+                self.assertEqual((model.flags, model.lat_weight, model.lat_floor), (26, 0., 10.))
+                tr = np.flatnonzero(folds != k)
+                self.assertTrue(weights._valid_lat(Path(path), len(tr)))
+                x = np.maximum(np.abs(lat[tr]), 10.)
+                self.assertEqual((model.lat_mean, model.lat_scale), (x.mean(), x.std()))
+                z = np.clip((effective_lat(lat[tr], model.lat_floor) - model.lat_mean) / model.lat_scale, -5., 5.)
+                np.testing.assert_array_equal(model.latitude, z)
+                blocks, prior = weights._fold_blocks(raw, tr)
+                self.assertEqual(len(blocks), 49)
+                self.assertEqual(prior[-1], np.log(.065))
+                r = np.sqrt(3 * (z[:, None] - z)**2 + 1e-12)
+                np.testing.assert_array_equal(blocks[-1], (1+r)*np.exp(-r))
+            models(self.root, legacy=True)
+            self.invoke("--init-weights", "--offline")
+            self.assertTrue(all(weights._valid_lat(p) for p in weights.select_models("lat", self.root)))
             (self.root / "fold0.v1m").write_bytes(b"bad")
             self.assertIn("SHA-256", self.invoke("--offline", "--init-weights", status=1)[1])
 

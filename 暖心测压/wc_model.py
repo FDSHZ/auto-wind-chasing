@@ -14,6 +14,17 @@ SEQ_GROUPS = ("waves", "sector")
 SEQ_WIDTHS = (0.035, 0.14, 0.55)
 SPLINE_WIDTHS = (0.7, 1.8)
 KNOTS = np.linspace(-3., 3., 9)
+LAT_FLOOR = 10.0
+FLAG_LAT_LIN = 1
+FLAG_LAT_M32 = 2
+FLAG_AHI = 4
+FLAG_LOO = 8
+FLAG_LAT_BOUNDED = 16
+BOUNDED_LAT_FLAGS = FLAG_LAT_M32 | FLAG_LOO | FLAG_LAT_BOUNDED
+
+
+def effective_lat(lat, lat_floor=LAT_FLOOR):
+    return np.maximum(np.abs(lat), lat_floor)
 
 
 @dataclass
@@ -146,6 +157,7 @@ class Model:
     ahi_weight: np.ndarray | None = None
     slope: float = 1.
     offset: float = 0.
+    lat_floor: float = 0.
 
     def predict(self, summary):
         result = self.intercept
@@ -155,14 +167,15 @@ class Model:
                     result += stat.predict(summary.groups[g][s], self.dual)
             if g in self.sequences:
                 result += self.sequences[g].predict(summary.sequence[g], summary.weights, self.dual)
-        if self.flags & 3:
-            z = np.clip((abs(summary.latitude) - self.lat_mean) / self.lat_scale, -5., 5.)
-            if self.flags & 1:
+        if self.flags & (FLAG_LAT_LIN | FLAG_LAT_M32):
+            lat_val = effective_lat(summary.latitude, self.lat_floor)
+            z = np.clip((lat_val - self.lat_mean) / self.lat_scale, -5., 5.)
+            if self.flags & FLAG_LAT_LIN:
                 result += self.lat_weight * z
-            if self.flags & 2:
+            if self.flags & FLAG_LAT_M32:
                 r = np.sqrt(3 * (z - self.latitude) ** 2 + 1e-12)
                 result += self.lat_mass * (((1 + r) * np.exp(-r)) @ self.dual)
-        if self.flags & 4:
+        if self.flags & FLAG_AHI:
             result += self.ahi_weight @ _standardize(summary.physics(), self.ahi_mean, self.ahi_scale)
         if not math.isfinite(result):
             raise ValueError("模型输出 dP 非有限值")
@@ -229,18 +242,24 @@ class _Reader:
 
     def extension(self, model, n):
         model.flags = flags = self.uint()
-        self.check(flags <= 15, "未知 MOD2 标志位")
-        if flags & 3:
+        self.check(flags <= 31, "未知 MOD2 标志位")
+        if flags & (FLAG_LAT_LIN | FLAG_LAT_M32):
             model.lat_mean, model.lat_scale, model.lat_weight, model.lat_mass = self.array(4)
             self.check(model.lat_scale > 0 and model.lat_mass >= 0, "纬度核参数无效")
             model.latitude = self.array(n)
-        if flags & 4:
+        if flags & FLAG_AHI:
             self.check(self.uint() == 12, "AHI 维数错误")
             model.ahi_mean, model.ahi_scale, model.ahi_weight = self.array((3, 12))
             self.check(np.all(model.ahi_scale > 0), "AHI 尺度必须为正")
-        if flags & 8:
+        if flags & FLAG_LOO:
             model.slope, model.offset = self.array(2)
             self.check(model.slope > 0, "LOO 斜率必须为正")
+        if flags & FLAG_LAT_BOUNDED:
+            self.check(flags & (FLAG_LAT_LIN | FLAG_LAT_M32), "有界纬度标志缺少纬度核")
+            model.lat_floor = float(self.array(1)[0])
+            self.check(0. <= model.lat_floor <= 90., "纬度下限越界")
+        if not flags & FLAG_LAT_LIN:
+            self.check(model.lat_weight == 0., "未启用线性纬度核时权重必须为零")
 
 
 def load_model(path, *, mapped=False):

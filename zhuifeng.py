@@ -672,18 +672,21 @@ def warm_manual(command, options, entry):
 
 
 def run_warm_core(options):
-    from 暖心测压.wc_weights import select_models
+    from 暖心测压.wc_weights import _valid_lat, select_models
 
     command = [sys.executable, str(WARM_CORE / "warm_core.py"), "--model-set", options.model_set]
     if options.offline:
         command.append("--offline")
     if options.no_target:
         command.append("--no-target")
-    init = [*command, "--init-weights"]
+    init = [*command, "--init-weights", *(["--force"] if options.force else [])]
     if options.init_weights:
         return subprocess.run(init).returncode
+    if options.force:
+        raise ValueError("--force 仅用于 --init-weights")
+    weights_dir = WARM_CORE / "权重"
     try:
-        select_models(options.model_set, WARM_CORE / "权重")
+        paths = select_models(options.model_set, weights_dir)
     except FileNotFoundError:
         if options.offline:
             raise
@@ -693,6 +696,16 @@ def run_warm_core(options):
         status = subprocess.run(init).returncode
         if status:
             return status
+    else:
+        if options.model_set == "lat" and not all(_valid_lat(p) for p in paths):
+            if options.offline:
+                raise ValueError("lat 权重与有界纬度模型不匹配，请运行 --init-weights --force 重建有界纬度五折权重")
+            answer = input("检测到旧版或失效的 lat 权重，现在重建有界纬度五折模型？[Y/n] ")
+            if answer.strip().lower() not in ("", "y", "yes"):
+                return 0
+            status = subprocess.run(init).returncode
+            if status:
+                return status
     continuous = sys.stdin.isatty()
     while True:
         entry = input("\n暖心测压  1 葵花圆盘内活跃气旋，3 手填坐标或路径，4 历史编号或路径文件。\n"
@@ -743,6 +756,7 @@ def main(argv=None):
     warm.add_argument("--offline", action="store_true", help="仅用本地权重和扫描")
     warm.add_argument("--poci", type=float, help="最外围闭合等压线气压 hPa")
     warm.add_argument("--init-weights", action="store_true", help="初始化五折权重后退出")
+    warm.add_argument("--force", action="store_true", help="初始化时重新派生 lat")
     options = parser.parse_args(argv)
     status = None
     for module, package in (("numpy", "numpy"), ("PIL.Image", "Pillow"), ("h5py", "h5py")):

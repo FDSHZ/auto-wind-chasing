@@ -16,6 +16,7 @@ from .wc_features import Crop
 hsd = ci.hsd
 ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "缓存"
+SIBLING_CACHES = (ROOT.parent / "云图制图" / "缓存", ROOT.parent / "自动德法" / "缓存")
 RECORDS = ROOT / "记录"
 LAGS_MIN = (-300, -180, -60, -30, -10, 0)
 H9DP_BANDS = (8, 9, 10, 16)
@@ -108,19 +109,56 @@ def _fldk_segments(track_pts, t):
     return list(range(max(0, y0)//550 + 1, min(5499, y0+499)//550 + 2))
 
 
-def _cached(cache, name):
-    path = Path(cache) / name
-    return path if path.is_file() else path.with_suffix("")
+def _read_caches(cache_dir):
+    root = Path(cache_dir)
+    return (root, *SIBLING_CACHES) if root.resolve() == CACHE.resolve() else (root,)
 
 
-def _local_fldk_scene(t, bands, segs, cache):
+def _check_download_cache(cache_dir):
+    # 显式 --cache 或目录链接也不能把下载写到只读来源。
+    root = Path(cache_dir).resolve()
+    if any(root.is_relative_to(directory.resolve()) for directory in SIBLING_CACHES):
+        raise ValueError("云图制图和自动德法的缓存只供读取，请更换 --cache 或使用 --offline")
+
+
+def _cached(cache_dir, name):
+    for directory in _read_caches(cache_dir):
+        path = directory / name
+        for candidate in (path, path.with_suffix("")):
+            if candidate.is_file():
+                return candidate
+    return Path(cache_dir) / name
+
+
+def _local_fldk_scene(t, bands, segs, cache, *, offline=True):
+    """先按波段找整盘或分段，在线时仅向主缓存补齐缺口。"""
     scene = ci.Scene(t, "FLDK", ci.satellite(t))
+    missing = {}
+    parts = {}
     for b in bands:
         full = _cached(cache, ci.filename(t, b, "FLDK"))
-        paths = [full] if full.is_file() else [_cached(cache, ci.filename(t, b, "FLDK", s)) for s in segs]
-        if not all(p.is_file() for p in paths):
+        if full.is_file():
+            scene.files[b] = [full]
+            continue
+        parts[b] = {s: _cached(cache, ci.filename(t, b, "FLDK", s)) for s in segs}
+        absent = [s for s, p in parts[b].items() if not p.is_file()]
+        if absent and offline:
             return None
-        scene.files[b] = paths
+        if absent:
+            missing[b] = absent
+    if missing:
+        _check_download_cache(cache)
+        if len(missing) == len(bands) and all(v == segs for v in missing.values()):
+            return ci.fetch_fldk(t, bands, segs, cache)
+        fetched = ci.fetch_fldk(t, tuple(missing), missing, cache)
+        for b, absent in missing.items():
+            paths = fetched.files[b]
+            if len(paths) == 1 and "_S0101." in paths[0].name:
+                scene.files[b] = paths
+            else:
+                parts[b].update(zip(absent, paths, strict=True))
+    scene.files = {b: scene.files[b] if b in scene.files else [parts[b][s] for s in segs]
+                   for b in bands}
     return scene
 
 
@@ -165,18 +203,28 @@ def _target(utc, track_pts, bands, cache, offline, *, single_slot=False):
     for t, area in _target_times(utc, single_slot=single_slot, offline=offline):
         center = interp_track(track_pts, t)
         _project_finite(*center)
-        paths = {b: [_cached(cache, ci.filename(t, b, area))] for b in bands}
-        if all(p.is_file() for p, in paths.values()):
-            scene = ci.Scene(t, "Target", ci.satellite(t), paths)
-            if _covers(scene, center, bands):
-                return scene
-        elif not offline:
-            slot = ci.slot(t)
-            if slot not in listings:
-                listings[slot] = ci.list_slot(slot, "Target")
-            scene = ci._target(t, listings[slot], center, bands, 360, cache)
-            if scene:
-                return scene
+        local = ci.Scene(t, "Target", ci.satellite(t))
+        for b in bands:
+            path = _cached(cache, ci.filename(t, b, area))
+            if path.is_file():
+                local.files[b] = [path]
+        if offline and len(local.files) != len(bands):
+            continue
+        if local.files and not _covers(local, center, local.files):
+            continue
+        if len(local.files) == len(bands):
+            return local
+        _check_download_cache(cache)
+        slot = ci.slot(t)
+        if slot not in listings:
+            listings[slot] = ci.list_slot(slot, "Target")
+        missing = tuple(b for b in bands if b not in local.files) if local.files else bands
+        scene = ci._target(t, listings[slot], center, missing, 360, cache)
+        if scene:
+            if local.files:
+                scene.files.update(local.files)
+                scene.files = {b: scene.files[b] for b in bands}
+            return scene
 
 
 def fetch_ahi_scene(utc, track_pts, bands, cache_dir, *, offline=False, local_scenes=None,
@@ -203,15 +251,13 @@ def fetch_ahi_scene(utc, track_pts, bands, cache_dir, *, offline=False, local_sc
             if t < ci.START:
                 break
             segs = _fldk_segments(track_pts, t)
-            scene = _local_fldk_scene(t, bands, segs, cache_dir)
-            if scene:
-                return scene
-            if not offline:
-                try:
-                    return ci.fetch_fldk(t, bands, segs, cache_dir)
-                except HTTPError as exc:
-                    if exc.code not in (403, 404):
-                        raise
+            try:
+                scene = _local_fldk_scene(t, bands, segs, cache_dir, offline=offline)
+                if scene:
+                    return scene
+            except HTTPError as exc:
+                if exc.code not in (403, 404):
+                    raise
     raise ci.MissingScan(f"{iso(utc)} 缺少覆盖目标的葵花扫描或所需波段")
 
 

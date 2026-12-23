@@ -57,7 +57,7 @@ python zhuifeng.py --microwave --demo --comparison --no-preview
 
 云图默认使用 `--sat himawari`。在云图菜单输入 `s` 可轮换向日葵、GK-2A 和自动择优，也可输入 `s auto` 直接切换。本地文件可直接拖入。
 
-暖心测压首次使用需确认下载约 160 MB 基础权重并在本机派生默认 `lat` 五折。也可先运行 `python zhuifeng.py --warm-core --init-weights`。已有权重时可拖入本地葵花 HSD 离线测算，或用 `--offline` 仅读缓存。
+暖心测压首次使用需确认下载约 160 MB 基础权重，在本机派生默认 `lat` 有界纬度五折模型。旧版 `lat` 权重请用 `python 暖心测压/warm_core.py --init-weights --force` 重建。默认先查暖心测压缓存，再只读复用云图制图、自动德法的葵花 HSD 缓存，下载只写入暖心测压缓存。可拖入本地 HSD 离线测算，或用 `--offline` 仅读缓存。
 
 主菜单留空回车即退出。默认生成图片后自动调用系统看图软件预览，批量跑图可加 `--no-preview`。云图菜单仅在整轮成功一张且无跳过项时预览。精简系统若缺少中文字体导致图面汉字显示为方框，将环境变量 `ZHUIFENG_FONT` 指向任意支持中文的 `.ttf` 或 `.ttc` 字体文件即可。
 

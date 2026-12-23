@@ -13,7 +13,8 @@ import urllib.request
 import numpy as np
 
 from .wc_features import FRAMES, GROUP_DIMS, GROUP_NAMES
-from .wc_model import SEQ_GROUPS, SEQ_WIDTHS, SPLINE_WIDTHS, STAT_NAMES, _spline, load_model
+from .wc_model import (BOUNDED_LAT_FLAGS, LAT_FLOOR, SEQ_GROUPS, SEQ_WIDTHS, SPLINE_WIDTHS,
+                       STAT_NAMES, _spline, effective_lat, load_model)
 
 
 DEFAULT_MODEL = "lat"
@@ -316,7 +317,7 @@ def _temporal_blocks(x, weights):
 
 
 def _fold_blocks(raw, tr):
-    blocks = np.empty((50, len(tr), len(tr)))
+    blocks = np.empty((49, len(tr), len(tr)))
     priors = []
 
     def add(gram, weight):
@@ -345,9 +346,11 @@ def _fold_blocks(raw, tr):
             for gram in _temporal_blocks(z, raw["seq_weights"][tr]):
                 add(gram, .12)
             del z
-    spatial(raw["abs_lat"], .065)
+    z = _normalized(raw["eff_lat"], tr)[-1]
+    r = np.sqrt(3 * (z - z.T)**2 + 1e-12)
+    add((1 + r) * np.exp(-r), .065)
     if len(priors) != len(blocks):
-        raise RuntimeError("纬度模型需要 50 个核块")
+        raise RuntimeError("纬度模型需要 49 个核块")
     return blocks, np.array(priors)
 
 
@@ -440,16 +443,22 @@ def _write_lat(out, raw, tr, y, mass, dual, sd):
             write(z, "<f4")
             write(_sequence_scales(z, weights))
 
-    write(11, "<u4")
-    _, mean, scale, z = _normalized(raw["abs_lat"], tr)
+    write(BOUNDED_LAT_FLAGS, "<u4")
+    _, mean, scale, z = _normalized(raw["eff_lat"], tr)
     write(mean)
     write(scale)
-    write((dual @ z) * next(masses))
+    write(0.)
     write(next(masses))
     write(z)
     write(sd)
+    write(LAT_FLOOR)
     if next(masses, None) is not None:
         raise RuntimeError("核块数量与导出布局不一致")
+
+
+def is_bounded_lat(model):
+    return (model.format == "H9V1MOD2" and model.flags == BOUNDED_LAT_FLAGS
+            and model.lat_weight == 0. and model.lat_floor == LAT_FLOOR)
 
 
 def _valid_lat(path, n=None):
@@ -459,8 +468,7 @@ def _valid_lat(path, n=None):
         model = load_model(path, mapped=True)
     except ValueError:
         return False
-    return (model.format == "H9V1MOD2" and model.flags == 11
-            and (n is None or len(model.dual) == n))
+    return is_bounded_lat(model) and (n is None or len(model.dual) == n)
 
 
 def derive_lat_weights(weights_dir=WEIGHTS_DIR, *, meta_path=META_PATH, force=False):
@@ -472,7 +480,7 @@ def derive_lat_weights(weights_dir=WEIGHTS_DIR, *, meta_path=META_PATH, force=Fa
     sources = select_models("v1", directory)
     y, lat, q, keys = _metadata(meta_path)
     raw = _recover_base(sources, y)
-    raw["abs_lat"] = np.abs(lat)[:, None]
+    raw["eff_lat"] = effective_lat(lat, LAT_FLOOR)[:, None]
     folds = storm_split(keys, y)
     with tempfile.TemporaryDirectory(dir=directory, prefix=".lat-") as tmp:
         for k, dest in enumerate(paths):

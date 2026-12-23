@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import zhuifeng as z
 from 暖心测压 import wc_inputs as w
+from 暖心测压.tests.test_bridge import models
 
 
 def result(**data):
@@ -29,11 +30,10 @@ class Menu(unittest.TestCase):
             dict(utc=f"2024-08-01T0{h}:00Z", lat=0, lon=140) for h in (3, 6)])
         self.info = result(**w.inspect_track(self.track))
 
-    def ready(self):
+    def ready(self, *, legacy=False):
         path = self.folder / "权重"
-        path.mkdir()
-        for k in range(5):
-            (path / f"phase1a_lat_fold{k}.v1m").touch()
+        path.mkdir(exist_ok=True)
+        models(path, legacy=legacy)
 
     def invoke(self, answers, *flags, status=0, tty=False):
         with (patch.object(sys.stdin, "isatty", return_value=tty),
@@ -53,6 +53,22 @@ class Menu(unittest.TestCase):
         cmd = self.invoke([], "--warm-core", "--init-weights", "--offline", "--model-set", "v1")
         for arg in ("--offline", "--init-weights", "v1"):
             self.assertIn(arg, cmd)
+
+    def test_legacy_rebuild_and_force(self):
+        self.ready(legacy=True)
+        self.invoke([], "--warm-core", "--offline", status=1)
+        self.assertIn("--init-weights --force", self.err.getvalue())
+        self.run.assert_not_called()
+        self.invoke(["n"], "--warm-core")
+        self.assertIn("旧版", self.prompts[-1])
+        self.run.assert_not_called()
+        cmd = self.invoke(["y", "q"], "--warm-core")
+        self.assertIn("--init-weights", cmd)
+        self.run.reset_mock()
+        cmd = self.invoke([], "--warm-core", "--init-weights", "--offline", "--force")
+        for arg in ("--init-weights", "--offline", "--force"):
+            self.assertIn(arg, cmd)
+        self.invoke([], "--warm-core", "--force", status=1)
 
     def test_active(self):
         self.ready()
