@@ -5,7 +5,6 @@ import math
 import os
 from pathlib import Path, PureWindowsPath
 import re
-import statistics
 import sys
 
 import numpy as np
@@ -13,20 +12,24 @@ from PIL import Image, ImageDraw, ImageFont
 
 from zhuifeng_common import font
 from . import wc_inputs as wi
+from .wc_weights import DEFAULT_MODEL
 
 INK = "#000000"
-SUBINK = "#1a1a1a"
 GRID = "#e6e6e6"
-PROFILE_RED = "#c82829"
-DP_NAVY = "#1b4f8c"
-DP_FILL = (27, 79, 140, 36)
-MSLP_GREEN = "#1b5e4a"
-MSLP_FILL = (27, 94, 74, 36)
-SEALED_GRAY = "#666666"
-SEALED_FILL = (102, 102, 102, 24)
+EYE_RED = "#c82829"
+EYE_RED_FILL = (200, 40, 41, 34)
+PRESS_BLUE = "#095fac"
+PRESS_BLUE_FILL = (9, 95, 172, 32)
+SEALED_SLATE = "#607080"
+SEALED_FILL = (96, 112, 128, 24)
+REF_GRAY = "#4a4a4a"
+CROSS_OUTLINE = "#051622"
+CROSS_MAIN = "#ff7042"
+CROSS_GUESS = "#42dcff"
+QUAL_COLORS = {"Good": "#1b7f3b", "Fair": "#b86b00", "Poor": "#a63636"}
+MOTIS_COLORS = {"Good": "#1b7f3b", "Fair": "#d97706", "Poor": "#a63636"}
 
 SAT_FULL = {"H08": "HIMAWARI-8", "H09": "HIMAWARI-9"}
-QUALITY_COLOR = {"Good": "#1b7837", "Fair": "#b35806", "Poor": "#8c2d04"}
 
 BD_LEVELS = ("CDG", "CMG", "W", "B", "LG", "MG", "DG", "OW", "WMG")
 BD_CUTS = np.array([-80.5, -75.5, -69.5, -63.5, -53.5, -41.5, -30.5, 9.0])
@@ -157,19 +160,17 @@ def _dashed_hi(draw, points, color, width=4, dash=16, gap=11):
         phase = (phase + length) % step
 
 
-def _dotted_hi(draw, x0, x1, y, color, r=2.2, step=10):
-    x = x0
-    while x <= x1:
-        draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
-        x += step
+def _model_label(row):
+    return f"H9dP-{row.get('model_set', DEFAULT_MODEL)}"
 
 
 def _cross_hi(draw, x, y, *, guess=False):
+    inner = CROSS_GUESS if guess else CROSS_MAIN
     for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
         a, b = (0, 13) if guess else (14, 32)
         seg = (x + dx * a, y + dy * a, x + dx * b, y + dy * b)
-        draw.line(seg, fill=(0, 0, 0, 190), width=6 if guess else 7)
-        draw.line(seg, fill=(130, 245, 255, 235) if guess else "#ff4d1a", width=3 if guess else 4)
+        draw.line(seg, fill=CROSS_OUTLINE, width=6 if guess else 8)
+        draw.line(seg, fill=inner, width=2 if guess else 4)
 
 
 def _draw_bd_bar(draw, left, top, width, height):
@@ -235,7 +236,7 @@ def render_single_card(path, row, b13_grid=None, *, half_km=120.0):
         draw.line((l_left - 5, yn, l_left, yn), fill=INK, width=1)
         label(draw, l_left - 10, yn, ch_name, 15, INK, anchor="rm")
 
-    # 2x 超采样绘制 0 K 基准线、反差廓线、空心圆点与点状引线
+    # 仅对基准线、反差廓线和空心圆点做 2x 超采样。
     hi_prof = Image.new("RGBA", (pw * 2, ph * 2), (0, 0, 0, 0))
     hd = ImageDraw.Draw(hi_prof)
     if x_min < 0 < x_max:
@@ -252,33 +253,28 @@ def render_single_card(path, row, b13_grid=None, *, half_km=120.0):
             valid_nodes.append((px, yn, rv))
 
     sealed = bool(row.get("sealed_anchor"))
-    curve_color = SEALED_GRAY if sealed else PROFILE_RED
+    prof_color = SEALED_SLATE if sealed else EYE_RED
     if len(pts_hi) >= 2:
         if sealed:
-            _dashed_hi(hd, pts_hi, curve_color, width=5, dash=16, gap=11)
+            _dashed_hi(hd, pts_hi, prof_color, width=5, dash=16, gap=11)
         else:
-            hd.line(pts_hi, fill=curve_color, width=6, joint="curve")
+            hd.line(pts_hi, fill=prof_color, width=6, joint="curve")
 
-    place_right_flags = []
-    for (hx, hy), (px, yn, rv) in zip(pts_hi, valid_nodes):
-        txt = f"{rv:+.1f} K"
-        tw = chart_font(txt, 16, True).getlength(txt)
-        on_right = (px + 42 + tw <= l_right - 8)
-        place_right_flags.append((on_right, txt))
-        if on_right:
-            _dotted_hi(hd, hx + 16, hx + 58, hy, curve_color)
-        else:
-            _dotted_hi(hd, hx - 58, hx - 16, hy, curve_color)
-        hd.ellipse((hx - 10, hy - 10, hx + 10, hy + 10), fill="#ffffff", outline=curve_color, width=4)
+    for hx, hy in pts_hi:
+        hd.ellipse((hx - 10, hy - 10, hx + 10, hy + 10), fill="#ffffff", outline=prof_color, width=4)
 
     base.alpha_composite(hi_prof.resize((pw, ph), Image.Resampling.LANCZOS), (l_left, l_top))
     draw = ImageDraw.Draw(base)
 
-    for (px, yn, _), (on_right, txt) in zip(valid_nodes, place_right_flags):
-        if on_right:
-            label(draw, px + 35, yn, txt, 16, curve_color, bold=True, anchor="lm")
-        else:
-            label(draw, px - 35, yn, txt, 16, curve_color, bold=True, anchor="rm")
+    for px, yn, rv in valid_nodes:
+        txt = f"{rv:+.1f} K"
+        tw = chart_font(txt, 16, True).getlength(txt)
+        side = 1 if px + 42 + tw <= l_right - 8 else -1
+        tx = px + side * 35
+        left = tx if side == 1 else tx - tw
+        draw.line((px + side * 8, yn, tx, yn), fill=prof_color, width=1)
+        draw.rectangle((left - 4, yn - 11, left + tw + 4, yn + 11), fill="#ffffff")
+        label(draw, left, yn, txt, 16, prof_color, bold=True)
 
     # 左上无框纯白底业务读数块（不画圆角、不画边框、不用彩色底胶囊）
     draw.rectangle((l_left + 8, l_top + 8, l_right - 8, 296), fill="#ffffff")
@@ -296,7 +292,7 @@ def render_single_card(path, row, b13_grid=None, *, half_km=120.0):
           16, INK, bold=True, width=556)
     label(draw, tx, 118, f"TC: {storm_disp}   ({_fmt_coord(row['wc_lat'], row['wc_lon'])}, dR = {row['wc_offset_km']:.1f} km)",
           15, INK, width=556)
-    label(draw, tx, 146, f"Sat Zenith = {row['vza_deg']:.1f}°   Model = H9dP-{row['model_set']} ({row['frame_count']}/6 scans)",
+    label(draw, tx, 146, f"Sat Zenith = {row['vza_deg']:.1f}°   Model = {_model_label(row)} ({row['frame_count']}/6 scans)",
           15, INK, width=556)
     label(draw, tx, 174, (f"B13 Max = {_fmt_val(row.get('b13_max_c'), '°C', signed=True)}   "
                           f"CDO = {_fmt_val(row.get('cdo_b13_p10_c'), '°C', signed=True)}   "
@@ -314,11 +310,11 @@ def render_single_card(path, row, b13_grid=None, *, half_km=120.0):
     q_prefix = "Quality: "
     pf = label(draw, tx, 266, q_prefix, 16, INK)
     qx = tx + pf.getlength(q_prefix)
-    qf = label(draw, qx, 266, q, 16, QUALITY_COLOR.get(q, INK), bold=True)
+    qf = label(draw, qx, 266, q, 16, QUAL_COLORS.get(q, INK), bold=True)
     flag_note = ("   [Cloud-sealed fallback]" if sealed
                  else f"   [Short span {row['span_min']:.0f}m]" if row.get("degraded_history") else "")
     if flag_note:
-        label(draw, qx + qf.getlength(q), 266, flag_note, 15, SUBINK)
+        label(draw, qx + qf.getlength(q), 266, flag_note, 15, SEALED_SLATE)
 
     draw.rectangle((l_left, l_top, l_right, l_bot), outline=INK, width=1)
     label(draw, (l_left + l_right) / 2, 736, "Eye - Eyewall TB Contrast (K)", 17, INK, anchor="mm")
@@ -330,9 +326,9 @@ def render_single_card(path, row, b13_grid=None, *, half_km=120.0):
           21, INK, bold=True, anchor="mm")
 
     if b13_grid is None:
-        tile = Image.new("RGBA", (r_side, r_side), "#202428")
+        tile = Image.new("RGBA", (r_side, r_side), "#ffffff")
         td = ImageDraw.Draw(tile)
-        label(td, r_side / 2, r_side / 2, "NO BAND 13 DATA", 18, "#ffffff", anchor="mm")
+        label(td, r_side / 2, r_side / 2 - 36, "NO BAND 13 DATA", 18, INK, anchor="mm")
     else:
         tile = Image.fromarray(bd_gray(b13_grid)).convert("RGBA").resize(
             (r_side, r_side), Image.Resampling.NEAREST
@@ -355,7 +351,8 @@ def render_single_card(path, row, b13_grid=None, *, half_km=120.0):
     if math.isfinite(dist_km) and dist_km >= 2.0:
         gx = (mid + gx_km * scale) * 2
         gy = (mid - gy_km * scale) * 2
-        _dashed_hi(htd, [(mid * 2, mid * 2), (gx, gy)], (130, 245, 255, 210), width=3, dash=11, gap=8)
+        for color, width in ((CROSS_OUTLINE, 6), (CROSS_GUESS, 2)):
+            _dashed_hi(htd, [(mid * 2, mid * 2), (gx, gy)], color, width=width, dash=11, gap=8)
         if 14 <= gx <= r_side * 2 - 14 and 14 <= gy <= r_side * 2 - 14:
             _cross_hi(htd, gx, gy, guess=True)
     _cross_hi(htd, mid * 2, mid * 2, guess=False)
@@ -365,10 +362,10 @@ def render_single_card(path, row, b13_grid=None, *, half_km=120.0):
     td = ImageDraw.Draw(tile)
     bar_x0, bar_y = 20, r_side - 20
     bar_x1 = round(bar_x0 + 30.0 * scale)
-    td.line((bar_x0, bar_y - 7, bar_x0, bar_y, bar_x1, bar_y, bar_x1, bar_y - 7), fill="#000000", width=4)
-    td.line((bar_x0, bar_y - 7, bar_x0, bar_y, bar_x1, bar_y, bar_x1, bar_y - 7), fill="#ffffff", width=2)
-    label(td, (bar_x0 + bar_x1) / 2, bar_y - 14, "30 km", 14, "#ffffff", bold=True, anchor="mm",
-          stroke_width=2, stroke_fill="#000000")
+    td.line((bar_x0, bar_y - 7, bar_x0, bar_y, bar_x1, bar_y, bar_x1, bar_y - 7), fill="#ffffff", width=4)
+    td.line((bar_x0, bar_y - 7, bar_x0, bar_y, bar_x1, bar_y, bar_x1, bar_y - 7), fill=INK, width=2)
+    label(td, (bar_x0 + bar_x1) / 2, bar_y - 14, "30 km", 14, INK, bold=True, anchor="mm",
+          stroke_width=2, stroke_fill="#ffffff")
 
     base.paste(tile, (r_left, r_top))
     draw.rectangle((r_left, r_top, r_right, r_bot), outline=INK, width=1)
@@ -414,12 +411,16 @@ def _nice_axis(lo_val, hi_val, *, zero_floor=False, top_headroom=0.16, bot_headr
 
 
 def _split_contiguous(times):
-    dts = [(b - a).total_seconds() / 60.0 for a, b in zip(times, times[1:]) if b > a]
-    med = statistics.median(dts) if dts else 60.0
-    gap_limit = max(180.0, 3.0 * med)
+    if not times:
+        return []
+    dts = [(b - a).total_seconds() / 60.0 for a, b in zip(times, times[1:])]
     groups = [[0]]
-    for i in range(1, len(times)):
-        dt = (times[i] - times[i - 1]).total_seconds() / 60.0
+    for i, dt in enumerate(dts, start=1):
+        prev_dt = dts[i - 2] if i >= 2 else None
+        next_dt = dts[i] if i < len(dts) else None
+        both_hf = (prev_dt is not None and prev_dt <= 60.0 and
+                   next_dt is not None and next_dt <= 60.0)
+        gap_limit = 360.0 if both_hf else 1800.0
         if dt > gap_limit:
             groups.append([i])
         else:
@@ -427,8 +428,8 @@ def _split_contiguous(times):
     return groups
 
 
-def _draw_plain_pointer(draw, px, py, text, box, *, prefer_up=True):
-    """仿静轨暖心帖 47 楼：细直线引出纯黑无框极值文字，仅垫极薄白底遮挡网格线。"""
+def _draw_plain_pointer(draw, px, py, text, box, *, prefer_up=True, color=INK):
+    """仿静轨暖心帖 47 楼：细直线引出无框极值文字，仅垫极薄白底遮挡网格线。"""
     left, top, right, bot = box
     place_left = px > left + 0.58 * (right - left)
     dx = -34 if place_left else 34
@@ -451,11 +452,48 @@ def _draw_plain_pointer(draw, px, py, text, box, *, prefer_up=True):
         lx = tx + 3
     draw.line((px, py, tx, ty), fill=INK, width=1)
     draw.rectangle((x0, ty - 10, x1, ty + 10), fill="#ffffff")
-    draw.text((lx, ty), text, font=face, fill=INK, anchor=anchor)
+    draw.text((lx, ty), text, font=face, fill=color, anchor=anchor)
 
 
-def _render_series_subplot(base, draw, box, xs, rows, values, stds, axis, color, fill_rgba,
-                           best_idx, callout_text, *, prefer_up=True):
+def _draw_diamond_hi(hd, cx, cy, quality, *, r=14):
+    pts = [(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)]
+    if quality == "Poor":
+        hd.polygon(pts, fill="#ffffff")
+        hd.line(pts + [pts[0]], fill=MOTIS_COLORS["Poor"], width=5, joint="curve")
+    else:
+        fill = MOTIS_COLORS.get(quality, MOTIS_COLORS["Fair"])
+        hd.polygon(pts, fill=fill)
+        hd.line(pts + [pts[0]], fill=CROSS_OUTLINE, width=3, joint="curve")
+
+
+def _draw_diamond_1x(draw, cx, cy, quality, *, r=6.5):
+    pts = [(cx, cy - r), (cx + r, cy), (cx, cy + r), (cx - r, cy)]
+    if quality == "Poor":
+        draw.polygon(pts, fill="#ffffff", outline=MOTIS_COLORS["Poor"], width=2)
+    else:
+        draw.polygon(pts, fill=MOTIS_COLORS.get(quality, MOTIS_COLORS["Fair"]),
+                     outline=CROSS_OUTLINE, width=1)
+
+
+def _interp_poci(times, pocis, t):
+    if t <= times[0]:
+        return pocis[0]
+    if t >= times[-1]:
+        return pocis[-1]
+    for a, b, pa, pb in zip(times, times[1:], pocis, pocis[1:]):
+        if a <= t <= b:
+            span = (b - a).total_seconds()
+            if span <= 0:
+                return pb
+            frac = (t - a).total_seconds() / span
+            return pa + frac * (pb - pa)
+    return pocis[-1]
+
+
+def _render_series_subplot(base, draw, box, xs, rows, values, stds, axis,
+                           best_idx, callout_text, *, prefer_up=True,
+                           line_color=EYE_RED, spread_fill=EYE_RED_FILL,
+                           all_sealed=False, ref_series=None, motis_series=()):
     left, top, right, bot = box
     lo, hi, step = axis
     pw, ph = right - left, bot - top
@@ -473,16 +511,30 @@ def _render_series_subplot(base, draw, box, xs, rows, values, stds, axis, color,
     hi_layer = Image.new("RGBA", (pw * 2, ph * 2), (0, 0, 0, 0))
     hd = ImageDraw.Draw(hi_layer)
 
-    groups = _split_contiguous([wi.parse_utc(r["scan_utc"]) for r in rows])
+    times = [wi.parse_utc(r["scan_utc"]) for r in rows]
+    groups = _split_contiguous(times)
+
+    sparse_indices = set()
+    for grp in groups:
+        if len(grp) < 2:
+            continue
+        for pos, idx in enumerate(grp):
+            conn_dts = []
+            if pos > 0:
+                conn_dts.append((times[idx] - times[grp[pos - 1]]).total_seconds() / 60.0)
+            if pos + 1 < len(grp):
+                conn_dts.append((times[grp[pos + 1]] - times[idx]).total_seconds() / 60.0)
+            if conn_dts and all(dt > 120.0 for dt in conn_dts):
+                sparse_indices.add(idx)
 
     for grp in groups:
         if len(grp) == 1:
             i = grp[0]
+            c = SEALED_SLATE if rows[i].get("sealed_anchor") else line_color
             hx = (xs[i] - left) * 2
             hy = y_rel(values[i]) * 2
             hy_lo = y_rel(values[i] - stds[i]) * 2
             hy_hi = y_rel(values[i] + stds[i]) * 2
-            c = SEALED_GRAY if rows[i].get("sealed_anchor") else color
             hd.line((hx, hy_hi, hx, hy_lo), fill=c, width=3)
             hd.ellipse((hx - 7, hy - 7, hx + 7, hy + 7),
                        fill="#ffffff" if rows[i].get("degraded_history") else c,
@@ -500,33 +552,100 @@ def _render_series_subplot(base, draw, box, xs, rows, values, stds, axis, color,
         for is_sealed, idxs in sub_runs:
             upper = [((xs[i] - left) * 2, y_rel(values[i] + stds[i]) * 2) for i in idxs]
             lower = [((xs[i] - left) * 2, y_rel(values[i] - stds[i]) * 2) for i in reversed(idxs)]
-            hd.polygon(upper + lower, fill=SEALED_FILL if is_sealed else fill_rgba)
+            hd.polygon(upper + lower, fill=SEALED_FILL if is_sealed else spread_fill)
             pts = [((xs[i] - left) * 2, y_rel(values[i]) * 2) for i in idxs]
             if is_sealed:
-                _dashed_hi(hd, pts, SEALED_GRAY, width=4, dash=16, gap=11)
+                _dashed_hi(hd, pts, SEALED_SLATE, width=4, dash=14, gap=10)
             else:
-                hd.line(pts, fill=color, width=5, joint="curve")
+                hd.line(pts, fill=line_color, width=5, joint="curve")
+
+    # 原作者对照曲线（炭灰长虚线，仅均值，不叠第二层阴影带）
+    if ref_series is not None:
+        r_times, r_xs, r_vals = ref_series
+        for grp in _split_contiguous(r_times):
+            if len(grp) == 1:
+                i = grp[0]
+                hx = (r_xs[i] - left) * 2
+                hy = y_rel(r_vals[i]) * 2
+                hd.ellipse((hx - 6, hy - 6, hx + 6, hy + 6), fill=REF_GRAY)
+            else:
+                rpts = [((r_xs[i] - left) * 2, y_rel(r_vals[i]) * 2) for i in grp]
+                _dashed_hi(hd, rpts, REF_GRAY, width=4, dash=26, gap=14)
+
+    # 稀疏采样锚点小实心圆标（r=5），高频 10-60 min 连续段不堆圆点
+    for i in sorted(sparse_indices):
+        if i == best_idx or (rows[i].get("degraded_history") and not rows[i].get("sealed_anchor")):
+            continue
+        c = SEALED_SLATE if rows[i].get("sealed_anchor") else line_color
+        hx = (xs[i] - left) * 2
+        hy = y_rel(values[i]) * 2
+        hd.ellipse((hx - 5, hy - 5, hx + 5, hy + 5), fill=c)
 
     # 仅在历史不足帧打空心小圆（仿 47 楼），普通连续帧不堆圆点
     for i, r in enumerate(rows):
         if r.get("degraded_history") and not r.get("sealed_anchor"):
             hx = (xs[i] - left) * 2
             hy = y_rel(values[i]) * 2
-            hd.ellipse((hx - 7, hy - 7, hx + 7, hy + 7), fill="#ffffff", outline=color, width=3)
+            hd.ellipse((hx - 7, hy - 7, hx + 7, hy + 7), fill="#ffffff", outline=line_color, width=3)
 
+    best_color = SEALED_SLATE if all_sealed else line_color
     bx = (xs[best_idx] - left) * 2
     by = y_rel(values[best_idx]) * 2
-    b_color = SEALED_GRAY if rows[best_idx].get("sealed_anchor") else color
-    hd.ellipse((bx - 9, by - 9, bx + 9, by + 9), fill=b_color)
+    hd.ellipse((bx - 9, by - 9, bx + 9, by + 9), fill=best_color)
+
+    # MOTIS 极轨过境参考点（置于双曲线上层）
+    for mx, mv, mq in motis_series:
+        _draw_diamond_hi(hd, (mx - left) * 2, y_rel(mv) * 2, mq, r=14)
 
     base.alpha_composite(hi_layer.resize((pw, ph), Image.Resampling.LANCZOS), (left, top))
     draw.rectangle((left, top, right, bot), outline=INK, width=1)
     _draw_plain_pointer(draw, xs[best_idx], top + y_rel(values[best_idx]),
-                        callout_text, box, prefer_up=prefer_up)
+                        callout_text, box, prefer_up=prefer_up, color=best_color)
 
 
-def render_timeline(path, storm, rows, *, skipped_count=0):
-    """业务风多帧时序图：纯黑字+细轴框+旋转纵轴标题+无框极值引线。"""
+def _draw_legend(draw, right, y, *, has_poci, any_sealed, any_degraded,
+                 ref_label=None, motis_quals=()):
+    cursor = right
+    for q in reversed(("Good", "Fair", "Poor")):
+        if q in motis_quals:
+            txt = f"MOTIS {q}"
+            f_leg = label(draw, cursor, y, txt, 13, INK, anchor="rm")
+            cx = cursor - f_leg.getlength(txt) - 12
+            _draw_diamond_1x(draw, cx, y, q, r=6.0)
+            cursor = cx - 18
+    if any_degraded:
+        txt = "Short history"
+        f_leg = label(draw, cursor, y, txt, 13, INK, anchor="rm")
+        cx = cursor - f_leg.getlength(txt) - 10
+        draw.ellipse((cx - 4, y - 4, cx + 4, y + 4), fill="#ffffff", outline=EYE_RED, width=2)
+        cursor = cx - 18
+    if any_sealed:
+        txt = "Cloud-sealed"
+        f_leg = label(draw, cursor, y, txt, 13, INK, anchor="rm")
+        lx1 = cursor - f_leg.getlength(txt) - 8
+        lx0 = lx1 - 24
+        for off in (0, 10, 20):
+            draw.line((lx0 + off, y, min(lx1, lx0 + off + 6), y), fill=SEALED_SLATE, width=2)
+        cursor = lx0 - 18
+    if ref_label:
+        txt = ref_label
+        f_leg = label(draw, cursor, y, txt, 13, INK, anchor="rm")
+        lx1 = cursor - f_leg.getlength(txt) - 8
+        lx0 = lx1 - 28
+        draw.line((lx0, y, lx0 + 11, y), fill=REF_GRAY, width=2)
+        draw.line((lx0 + 17, y, lx1, y), fill=REF_GRAY, width=2)
+        cursor = lx0 - 18
+    leg_main = "H9dP-m2 ± 1σ" if ref_label else "5-fold ± 1σ"
+    f_leg = label(draw, cursor, y, leg_main, 13, INK, anchor="rm")
+    lx1 = cursor - f_leg.getlength(leg_main) - 8
+    lx0 = lx1 - 30
+    draw.rectangle((lx0, y - 6, lx1, y + 6), fill="#f3d6d6")
+    draw.line((lx0, y, lx1, y), fill=EYE_RED, width=2)
+    return lx0
+
+
+def _render_timeline_core(path, storm, rows, *, ref_rows=(), motis_points=(),
+                          ref_label="H9dP-v1 (orig)", skipped_count=0):
     valid = sorted(
         (r for r in rows if "error" not in r),
         key=lambda r: (wi.parse_utc(r["scan_utc"]), wi.parse_utc(r["target_utc"])),
@@ -535,78 +654,101 @@ def render_timeline(path, storm, rows, *, skipped_count=0):
     if len(valid) < 2 or times[0] == times[-1]:
         raise ValueError("绘制暖心时序曲线至少需要两个不同扫描时刻")
 
+    ref_valid = sorted(
+        (r for r in ref_rows if "error" not in r),
+        key=lambda r: (wi.parse_utc(r["scan_utc"]), wi.parse_utc(r["target_utc"])),
+    ) if ref_rows else []
+    is_cmp = bool(ref_valid) or bool(motis_points)
+
     has_poci = all("mslp_est_hpa" in r and "poci_hpa" in r for r in valid)
     w, h = 1520, (870 if has_poci else 495)
     base = Image.new("RGBA", (w, h), "#ffffff")
     draw = ImageDraw.Draw(base)
 
+    # X 轴范围：对落在首尾扫描帧外侧 <= 20 min 的 MOTIS 锚点自动外扩
+    t_lo, t_hi = times[0], times[-1]
+    in_motis = []
+    if motis_points:
+        edge = timedelta(minutes=20)
+        for mp in motis_points:
+            mt = wi.parse_utc(mp["utc"])
+            dp_v = mp.get("dp_hpa")
+            if dp_v is None or not math.isfinite(float(dp_v)):
+                continue
+            if times[0] - edge <= mt <= times[-1] + edge:
+                in_motis.append((mt, float(dp_v), mp.get("quality", "Fair")))
+                if mt < t_lo:
+                    t_lo = mt
+                if mt > t_hi:
+                    t_hi = mt
+
     left, right = 112, 1480
     pad_x = 24
 
     def x_at(t):
-        return left + pad_x + (right - left - 2 * pad_x) * ((t - times[0]) / (times[-1] - times[0]))
+        return left + pad_x + (right - left - 2 * pad_x) * ((t - t_lo) / (t_hi - t_lo))
 
     xs = [x_at(t) for t in times]
 
     unsealed_indices = [i for i, r in enumerate(valid) if not r.get("sealed_anchor")]
+    all_sealed = not unsealed_indices
     pool = unsealed_indices if unsealed_indices else list(range(len(valid)))
     best_idx = max(pool, key=lambda i: valid[i]["dp_mean"])
     best = valid[best_idx]
     best_t = times[best_idx]
-    fb_tag = " [fallback]" if not unsealed_indices else ""
+    fb_tag = " [fallback]" if all_sealed else ""
 
     storm_disp = _display_storm(storm, "H9DP WARM-CORE")
     main_title = (f"{storm_disp}  |  Pressure Deficit & Central Pressure"
                   if has_poci else f"{storm_disp}  |  Pressure Deficit ΔP")
-    label(draw, left, 30, main_title, 23, INK, bold=True, width=1020)
+    if is_cmp:
+        main_title += "  (vs V1)"
+    label(draw, left, 30, main_title, 23, INK, bold=True, width=1060)
 
     sats = "/".join(dict.fromkeys(r.get("satellite", "AHI") for r in valid))
-    models_used = "/".join(dict.fromkeys(r.get("model_set", "lat") for r in valid))
+    models_used = "/".join(dict.fromkeys(map(_model_label, valid)))
     skip_str = f", skipped {skipped_count}" if skipped_count else ""
-    sub = (f"{sats} AHI · H9dP-{models_used} · "
+    sub = (f"{sats} AHI · {models_used} · "
            f"{times[0]:%Y-%m-%d %H:%MZ} – {times[-1]:%Y-%m-%d %H:%MZ} (N = {len(valid)}{skip_str})")
     if has_poci:
         pocis = sorted({round(float(r["poci_hpa"]), 1) for r in valid})
         poci_txt = f"{pocis[0]:.1f}" if len(pocis) == 1 else f"{pocis[0]:.1f}–{pocis[-1]:.1f}"
         sub += f" · POCI = {poci_txt} hPa"
-    label(draw, left, 62, sub, 15, SUBINK, width=940)
 
-    # 右上按需精简图例（仅在数据实际出现封眼或历史不足时显示对应图例项）
     any_sealed = any(r.get("sealed_anchor") for r in valid)
     any_degraded = any(r.get("degraded_history") and not r.get("sealed_anchor") for r in valid)
-    cursor = right
-    if any_degraded:
-        txt = "< 6 scans"
-        f_leg = label(draw, cursor, 62, txt, 14, INK, anchor="rm")
-        cx = cursor - f_leg.getlength(txt) - 10
-        draw.ellipse((cx - 4, 58, cx + 4, 66), fill="#ffffff", outline=DP_NAVY, width=2)
-        cursor = cx - 22
-    if any_sealed:
-        txt = "Cloud-sealed"
-        f_leg = label(draw, cursor, 62, txt, 14, INK, anchor="rm")
-        lx1 = cursor - f_leg.getlength(txt) - 8
-        lx0 = lx1 - 28
-        for off in (0, 11, 22):
-            draw.line((lx0 + off, 62, min(lx1, lx0 + off + 7), 62), fill=SEALED_GRAY, width=2)
-        cursor = lx0 - 22
-    txt = "5-fold ± 1σ"
-    f_leg = label(draw, cursor, 62, txt, 14, INK, anchor="rm")
-    lx1 = cursor - f_leg.getlength(txt) - 8
-    lx0 = lx1 - 30
-    draw.rectangle((lx0, 56, lx1, 68), fill="#dce5f0")
-    draw.line((lx0, 62, lx1, 62), fill=DP_NAVY, width=2)
+    motis_quals = {q for _, _, q in in_motis}
+    leg_left = _draw_legend(
+        draw, right, 62, has_poci=has_poci, any_sealed=any_sealed, any_degraded=any_degraded,
+        ref_label=(ref_label if ref_valid else None), motis_quals=motis_quals,
+    )
+    label(draw, left, 62, sub, 15, INK, width=max(260, int(leg_left - left - 20)))
 
     dp_vals = [r["dp_mean"] for r in valid]
     dp_stds = [r["dp_std"] for r in valid]
+    dp_lo_all = [v - s for v, s in zip(dp_vals, dp_stds)]
+    dp_hi_all = [v + s for v, s in zip(dp_vals, dp_stds)]
+
+    ref_dp_series = None
+    ref_times = [wi.parse_utc(r["scan_utc"]) for r in ref_valid]
+    ref_xs = [x_at(t) for t in ref_times]
+    if ref_valid:
+        ref_dps = [float(r["dp_mean"]) for r in ref_valid]
+        ref_dp_series = (ref_times, ref_xs, ref_dps)
+        dp_lo_all.extend(ref_dps)
+        dp_hi_all.extend(ref_dps)
+
+    motis_dp_series = [(x_at(mt), mdp, mq) for mt, mdp, mq in in_motis]
+    if in_motis:
+        dp_lo_all.extend(mdp for _, mdp, _ in in_motis)
+        dp_hi_all.extend(mdp for _, mdp, _ in in_motis)
+
     dp_axis = _nice_axis(
-        min(v - s for v, s in zip(dp_vals, dp_stds)),
-        max(v + s for v, s in zip(dp_vals, dp_stds)),
-        zero_floor=True,
-        top_headroom=0.16,
-        bot_headroom=0.10,
+        min(dp_lo_all), max(dp_hi_all),
+        zero_floor=True, top_headroom=0.16, bot_headroom=0.10,
     )
 
-    ticks = list(_utc_ticks(times[0], times[-1]))
+    ticks = list(_utc_ticks(t_lo, t_hi))
     top1, bot1 = 92, 426
 
     for t_tick, _ in ticks:
@@ -619,7 +761,9 @@ def render_timeline(path, storm, rows, *, skipped_count=0):
     dp_callout = f"{best['dp_mean']:.1f} ± {best['dp_std']:.1f} hPa · {best_t:%m-%d %H:%M}Z{fb_tag}"
     _render_series_subplot(
         base, draw, (left, top1, right, bot1), xs, valid, dp_vals, dp_stds, dp_axis,
-        DP_NAVY, DP_FILL, best_idx, dp_callout, prefer_up=True,
+        best_idx, dp_callout, prefer_up=True,
+        line_color=EYE_RED, spread_fill=EYE_RED_FILL, all_sealed=all_sealed,
+        ref_series=ref_dp_series, motis_series=motis_dp_series,
     )
     rotated_ylabel(base, 36, (top1 + bot1) / 2, "Pressure deficit ΔP (hPa)", 17, INK)
 
@@ -629,18 +773,38 @@ def render_timeline(path, storm, rows, *, skipped_count=0):
             px = round(x_at(t_tick))
             if left < px < right:
                 draw.line((px, top2, px, bot2), fill=GRID, width=1)
-        p_vals = [r["mslp_est_hpa"] for r in valid]
+        pocis_seq = [float(r["poci_hpa"]) for r in valid]
+        p_vals = [float(r["mslp_est_hpa"]) for r in valid]
+        p_lo_all = [v - s for v, s in zip(p_vals, dp_stds)]
+        p_hi_all = [v + s for v, s in zip(p_vals, dp_stds)]
+
+        poci_by_t = {t: p for t, p in zip(times, pocis_seq)}
+        ref_p_series = None
+        if ref_valid:
+            ref_ps = [poci_by_t.get(t, _interp_poci(times, pocis_seq, t)) - float(r["dp_mean"])
+                      for t, r in zip(ref_times, ref_valid)]
+            ref_p_series = (ref_times, ref_xs, ref_ps)
+            p_lo_all.extend(ref_ps)
+            p_hi_all.extend(ref_ps)
+
+        motis_p_series = []
+        if in_motis:
+            for mt, mdp, mq in in_motis:
+                mp = _interp_poci(times, pocis_seq, mt) - mdp
+                motis_p_series.append((x_at(mt), mp, mq))
+                p_lo_all.append(mp)
+                p_hi_all.append(mp)
+
         p_axis = _nice_axis(
-            min(v - s for v, s in zip(p_vals, dp_stds)),
-            max(v + s for v, s in zip(p_vals, dp_stds)),
-            zero_floor=False,
-            top_headroom=0.10,
-            bot_headroom=0.16,
+            min(p_lo_all), max(p_hi_all),
+            zero_floor=False, top_headroom=0.10, bot_headroom=0.16,
         )
         p_callout = f"{best['mslp_est_hpa']:.1f} ± {best['dp_std']:.1f} hPa · {best_t:%m-%d %H:%M}Z{fb_tag}"
         _render_series_subplot(
             base, draw, (left, top2, right, bot2), xs, valid, p_vals, dp_stds, p_axis,
-            MSLP_GREEN, MSLP_FILL, best_idx, p_callout, prefer_up=False,
+            best_idx, p_callout, prefer_up=False,
+            line_color=PRESS_BLUE, spread_fill=PRESS_BLUE_FILL, all_sealed=all_sealed,
+            ref_series=ref_p_series, motis_series=motis_p_series,
         )
         rotated_ylabel(base, 36, (top2 + bot2) / 2, "Derived central pressure (hPa)", 17, INK)
         axis_bot = bot2
@@ -661,9 +825,24 @@ def render_timeline(path, storm, rows, *, skipped_count=0):
     return path
 
 
+def render_timeline(path, storm, rows, *, skipped_count=0):
+    """纯净业务版多帧时序图：深红 ΔP / 海蓝 MSLP + 灰蓝封眼虚线 + 无框极值引线。"""
+    return _render_timeline_core(path, storm, rows, skipped_count=skipped_count)
+
+
+def render_comparison_timeline(path, storm, rows, ref_rows, *, motis_points=(),
+                               ref_label="H9dP-v1 (orig)", skipped_count=0):
+    """同源对比版多帧时序图：主线 H9dP-m2 ± 1σ + 炭灰长虚线 V1 对照 + MOTIS 菱形锚点。"""
+    return _render_timeline_core(
+        path, storm, rows, ref_rows=ref_rows, motis_points=motis_points,
+        ref_label=ref_label, skipped_count=skipped_count,
+    )
+
+
 def default_plot_path(out_dir, storm, valid_rows, *, timeline):
     clean = _clean_name(storm)
-    folder = Path(out_dir) / clean if clean else Path(out_dir)
+    sub = "折线图" if timeline else "单帧图"
+    folder = (Path(out_dir) / clean / sub) if clean else (Path(out_dir) / sub)
     prefix = clean or "warm_core"
     if timeline:
         ordered = sorted(valid_rows, key=lambda r: wi.parse_utc(r["scan_utc"]))

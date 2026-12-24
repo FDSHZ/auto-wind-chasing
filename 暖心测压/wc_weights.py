@@ -1,4 +1,4 @@
-"""校验官方 V1 五折模型，在本机重建并拟合 Storm-Group5Fold 纬度模型。"""
+"""导入或下载 Gen-2 五折权重，兼容 V1 下载和本地纬度模型派生。"""
 
 import csv
 import hashlib
@@ -7,18 +7,36 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 import urllib.request
 
 import numpy as np
 
 from .wc_features import FRAMES, GROUP_DIMS, GROUP_NAMES
-from .wc_model import (BOUNDED_LAT_FLAGS, LAT_FLOOR, SEQ_GROUPS, SEQ_WIDTHS, SPLINE_WIDTHS,
+from .wc_model import (B13_FLAGS, BOUNDED_LAT_FLAGS, LAT_FLOOR, SEQ_GROUPS, SEQ_WIDTHS, SPLINE_WIDTHS,
                        STAT_NAMES, _spline, effective_lat, load_model)
 
 
-DEFAULT_MODEL = "lat"
-MODEL_PREFIXES = {"lat": "phase1a_lat_", "v1": ""}
+DEFAULT_MODEL = "m2"
+MODEL_PREFIXES = {"m2": "m2_", "m3": "m3_", "lat": "phase1a_lat_", "v1": ""}
+BLOCK_COUNTS = {"m2": 2, "m3": 3}
+SOURCE_PREFIXES = {"m2": ("gen2_s4b_orig_lat_", "gen2_s4b_m2_lat_"), "m3": ("gen2_s4b_m3_lat_",)}
+SIBLING_MODELS = Path(__file__).resolve().parents[2] / "H9dP静轨暖心试水" / "models"
+RELEASE_URL = "https://github.com/FDSHZ/auto-wind-chasing/releases/download/weights-v2"
+# weights-v2 发布文件与封存版本 804c71b 一致，镜像下载也校验断点拼接后的完整内容。
+EXPECTED_V2_SHA256 = {
+    "m2_fold0.v1m": (40858108, "cf19f57dec6aace51cb58c49cb73f21a9782142f53a0af6099dad1f65886f046"),
+    "m2_fold1.v1m": (40782956, "31da7462cdadfcfb04c369cecbdd85f0b5ea04a2b82581758c4b3e53586c666e"),
+    "m2_fold2.v1m": (40858108, "d2e3ce19846e55d8f50b547b703a674c37c3971a55d37d9d8b1c631a2ec553b3"),
+    "m2_fold3.v1m": (40782956, "234f2236b5b98c4b31eec816f490d5763a6a4678e17a3aca889b8b1ad3d84a96"),
+    "m2_fold4.v1m": (40782956, "4526cb7183ef6eda05b2fa2308385019c0895d139b4c5cec63a845dbc9f1dd87"),
+    "m3_fold0.v1m": (40927564, "c1e9966dbe04927a79b87a9f08212254fbb398b7d8a0a877dfa0ba3751c023a4"),
+    "m3_fold1.v1m": (40852284, "5030c5d05ebd200b32bcf05b3016067c7d63bed4a2dd9d5256bc4ce86008d46e"),
+    "m3_fold2.v1m": (40927564, "6960b61e9939d97adb546e29045b304f505ee099b70bbc5a3291317a5aaf5be5"),
+    "m3_fold3.v1m": (40852284, "24dc85bd833e69e27673511891a6ffe635c8092231f58c98318720f1b498b33d"),
+    "m3_fold4.v1m": (40852284, "829e88b4ae7dfab6677af20c7a8b7add0a580acf6608e75337d16bff4595d476"),
+}
 WEIGHTS_DIR = Path(__file__).resolve().parent / "权重"
 META_PATH = Path(__file__).resolve().with_name("motis_546_meta.csv")
 EXPECTED_V1_SHA256 = {
@@ -32,7 +50,7 @@ EXPECTED_V1_SHA256 = {
 
 def _paths(model_set, weights_dir):
     if model_set not in MODEL_PREFIXES:
-        raise ValueError("模型集仅支持 lat 和 v1")
+        raise ValueError(f"模型集仅支持 {', '.join(MODEL_PREFIXES)}")
     return [Path(weights_dir) / f"{MODEL_PREFIXES[model_set]}fold{k}.v1m" for k in range(5)]
 
 
@@ -499,9 +517,83 @@ def derive_lat_weights(weights_dir=WEIGHTS_DIR, *, meta_path=META_PATH, force=Fa
     return paths
 
 
-def init_weights(weights_dir=WEIGHTS_DIR, *, model_set=DEFAULT_MODEL, offline=False, force=False):
-    """显式初始化。离线模式禁止联网，force 强制重新拟合纬度模型。"""
-    _paths(model_set, weights_dir)
+def check_gen2(model, model_set):
+    count = BLOCK_COUNTS[model_set]
+    if model.format != "H9V1MOD2" or model.flags != B13_FLAGS or len(model.b13_blocks) != count:
+        raise ValueError(f"{model_set} 需要 H9V1MOD2 flags={B13_FLAGS} 和 {count} 个 B13 块")
+
+
+def _valid_gen2(path, model_set):
+    try:
+        check_gen2(load_model(path, mapped=True), model_set)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _gen2_sources(directory, model_set):
+    sources = []
+    for k in range(5):
+        names = [f"{prefix}fold{k}.v1m" for prefix in (MODEL_PREFIXES[model_set], *SOURCE_PREFIXES[model_set])]
+        for name in names:
+            source = directory / name
+            if _valid_gen2(source, model_set):
+                sources.append(source)
+                break
+        else:
+            raise ValueError(f"{directory} 缺少有效的 {model_set} 权重 {' 或 '.join(names)}，"
+                             f"需要 flags={B13_FLAGS} 和 {BLOCK_COUNTS[model_set]} 个 B13 块")
+    return sources
+
+
+def _init_gen2(paths, model_set, from_dir, offline, force):
+    directory = paths[0].parent
+    if from_dir is None and not force and all(_valid_gen2(p, model_set) for p in paths):
+        return paths
+    if from_dir is not None:
+        sources = _gen2_sources(Path(from_dir).expanduser(), model_set)
+    else:
+        try:
+            sources = _gen2_sources(SIBLING_MODELS, model_set)
+        except ValueError:
+            sources = None
+    hint = (f"请手动将 {model_set}_fold0.v1m 至 {model_set}_fold4.v1m 放入 {directory}，"
+            f"或使用 --init-weights --from-dir PATH --model-set {model_set}")
+    if sources is None and offline:
+        raise FileNotFoundError(f"离线缺少有效的 {model_set} 五折权重。{hint}")
+    directory.mkdir(parents=True, exist_ok=True)
+    if sources is not None:
+        with tempfile.TemporaryDirectory(dir=directory, prefix=f".{model_set}-") as tmp:
+            for source, dest in zip(sources, paths):
+                staged = Path(tmp) / dest.name
+                shutil.copyfile(source, staged)
+                check_gen2(load_model(staged), model_set)
+            for dest in paths:
+                os.replace(Path(tmp) / dest.name, dest)
+    else:
+        base = os.environ.get("ZHUIFENG_WEIGHTS_BASE_URL", RELEASE_URL).rstrip("/")
+        for dest in paths:
+            if not force and _valid_gen2(dest, model_set):
+                continue
+            url = f"{base}/{dest.name}"
+            part = dest.with_suffix(".v1m.part")
+            try:
+                _download(url, part, EXPECTED_V2_SHA256[dest.name])
+                check_gen2(load_model(part), model_set)
+                os.replace(part, dest)
+            except (OSError, HTTPException, ValueError) as exc:
+                raise OSError(f"下载或校验 {url} 失败，{exc}。{hint}") from exc
+    return paths
+
+
+def init_weights(weights_dir=WEIGHTS_DIR, *, model_set=DEFAULT_MODEL, offline=False, force=False,
+                 from_dir=None):
+    """显式初始化。离线模式只允许本地来源。"""
+    paths = _paths(model_set, weights_dir)
+    if model_set in BLOCK_COUNTS:
+        return _init_gen2(paths, model_set, from_dir, offline, force)
+    if from_dir is not None:
+        raise ValueError("--from-dir 仅用于 m2 或 m3")
     if offline:
         base = select_models("v1", weights_dir)
         for path in base:

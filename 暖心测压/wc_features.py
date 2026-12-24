@@ -31,6 +31,9 @@ class Crop:
     y: float
     minutes: float
 
+    def mirrored(self):
+        return Crop(self.temperature[:, ::-1, :], self.valid[::-1], self.x, _LAST - self.y, self.minutes)
+
 
 @dataclass
 class CenterDiag:
@@ -317,8 +320,7 @@ def polar_scan(crop, x, y):
     return bt.astype(float)
 
 
-def texture(ring):
-    planes = np.concatenate((ring, np.diff(ring, axis=0), ring[3:4] - ring[:1]))
+def _ring_quantiles(planes):
     count = np.isfinite(planes).sum(axis=-1)
     planes.sort(axis=-1)
     pos = (count[..., None] - 1).clip(0) * np.array([.03, .2, .5, .8, .97])
@@ -327,6 +329,36 @@ def texture(ring):
     b = np.take_along_axis(planes, np.minimum(lo + 1, ANGLES - 1), axis=-1)
     quant = a + (b - a) * (pos - lo)
     quant[count < 63] = np.nan
+    return quant
+
+
+def polar_5band_quantiles(kelvin_5, valid_4, earth_mask, cx, cy):
+    """锚帧使用未量化的亮温与双精度插值，B13 的有效性独立于四通道。"""
+    angles = np.arange(ANGLES, dtype=float) * STEP
+    radii = np.asarray(RADII)[:, None]
+    u, v = cx + radii * np.cos(angles), cy + radii * np.sin(angles)
+    inside = (u >= 0) & (u <= _LAST) & (v >= 0) & (v <= _LAST)
+    x, y = u.clip(0, _LAST).astype(int), v.clip(0, _LAST).astype(int)
+    x1, y1 = np.minimum(x + 1, _LAST), np.minimum(y + 1, _LAST)
+    dx, dy = u - x, v - y
+    w00, w10 = (1 - dx) * (1 - dy), dx * (1 - dy)
+    w01, w11 = (1 - dx) * dy, dx * dy
+
+    def sample(a):
+        return (a[..., y, x] * w00 + a[..., y, x1] * w10
+                + a[..., y1, x] * w01 + a[..., y1, x1] * w11)
+
+    valid_13 = earth_mask.astype(bool) & np.isfinite(kelvin_5[3])
+    ok = np.broadcast_to(inside & (sample(valid_4) >= .999), (5, NR, ANGLES)).copy()
+    ok[3] = inside & (sample(valid_13) >= .999)
+    ring = sample(np.where(np.isfinite(kelvin_5), kelvin_5, 0.))
+    ring[~ok] = np.nan
+    return _ring_quantiles(ring).astype(np.float32)
+
+
+def texture(ring):
+    planes = np.concatenate((ring, np.diff(ring, axis=0), ring[3:4] - ring[:1]))
+    quant = _ring_quantiles(planes)
     base = quant[:, 9:12, 0].mean(axis=1)
     eye = quant[:, :8]
     # 沿首轴依方位累加，避免 BLAS 在恒温或对称环上改变接近零的谐波。

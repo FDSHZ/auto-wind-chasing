@@ -57,7 +57,20 @@ python zhuifeng.py --microwave --demo --comparison --no-preview
 
 云图默认使用 `--sat himawari`。在云图菜单输入 `s` 可轮换向日葵、GK-2A 和自动择优，也可输入 `s auto` 直接切换。本地文件可直接拖入。
 
-暖心测压首次使用需确认下载约 160 MB 基础权重，在本机派生默认 `lat` 有界纬度五折模型。旧版 `lat` 权重请用 `python 暖心测压/warm_core.py --init-weights --force` 重建。默认先查暖心测压缓存，再只读复用云图制图、自动德法的葵花 HSD 缓存，下载只写入暖心测压缓存。可拖入本地 HSD 离线测算，或用 `--offline` 仅读缓存。
+### 暖心测压
+
+默认 `--model-set m2`。第二代模型基于 673 条纯 C7 五波段样本，`m2` 用 53 个核引入 B13 窗区与跨波段解耦，`m3` 用 55 个核增加大倾角耦合。南半球输入整段上下硬镜像，定位后以 `499.0 - wc_y` 还原原生行号。仍可选第一代 `lat` 或 `v1`。
+
+```sh
+python zhuifeng.py --warm-core --init-weights
+python zhuifeng.py --warm-core --model-set m3 --init-weights --from-dir PATH --offline
+```
+
+每套约 205 MB，文件名为 `m2_fold{0..4}.v1m` 或 `m3_fold{0..4}.v1m`。初始化优先用本地权重，缺失时从 GitHub Release [weights-v2](https://github.com/FDSHZ/auto-wind-chasing/releases/tag/weights-v2) 下载，可用 `ZHUIFENG_WEIGHTS_BASE_URL` 指定镜像目录。离线导入时将 `PATH` 换成五折文件所在目录。
+
+菜单 `1` 的 `latest` 优先只读 `自动德法/记录` 中的实测定心，再取近 12–24 小时官方实况短路径，最后退回所选中心。外推限速 65 km/h，最长 18 小时。菜单 `3` 可手填坐标或路径。菜单 `4` 及历史路径回放仍严格限制在路径首尾各 ±60 min 内。初猜来源见终端和 JSON/CSV 的 `initial_track_source`。
+
+默认先查暖心测压缓存，再只读复用云图制图、自动德法的葵花 HSD 缓存，下载只写入暖心测压缓存。可拖入本地 HSD 离线测算，或用 `--offline` 仅读缓存。
 
 主菜单留空回车即退出。默认生成图片后自动调用系统看图软件预览，批量跑图可加 `--no-preview`。云图菜单仅在整轮成功一张且无跳过项时预览。精简系统若缺少中文字体导致图面汉字显示为方框，将环境变量 `ZHUIFENG_FONT` 指向任意支持中文的 `.ttf` 或 `.ttc` 字体文件即可。
 

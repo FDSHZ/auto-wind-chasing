@@ -40,7 +40,7 @@ def run_dvorak(options, entry):
     return subprocess.run(args).returncode
 
 
-def select_storm(command):
+def select_storm(command, *, with_meta=False):
     print("正在查询 JMA / JTWC / NHC…", flush=True)
     # Windows pipes can otherwise encode JSON using the local code page.
     result = subprocess.run([*command, "--list-storms"], check=True, stdout=subprocess.PIPE,
@@ -56,7 +56,8 @@ def select_storm(command):
     if not choice.isdecimal() or not 1 <= int(choice) <= len(rows):
         raise ValueError("序号无效。")
     row = rows[int(choice) - 1]
-    return list(map(str, row["center"])), f"{row['id']} {row['name']}"
+    selected = list(map(str, row["center"])), f"{row['id']} {row['name']}"
+    return (*selected, row) if with_meta else selected
 
 
 def storm_args(command):
@@ -581,7 +582,8 @@ def run_cloud(options):
             print(error, file=sys.stderr)
 
 
-def warm_measure(command, options, *, center=None, spec=None, track=None, name=None, utc=None, paths=()):
+def warm_measure(command, options, *, center=None, spec=None, track=None, name=None, utc=None,
+                 paths=(), active=None):
     from 暖心测压 import wc_inputs as wi
 
     args = [*command, *paths]
@@ -597,6 +599,8 @@ def warm_measure(command, options, *, center=None, spec=None, track=None, name=N
         wi.validate_latlon(*center)
         pts = None
         args.extend(["--center", *center])
+        if active is not None:
+            args.extend(["--active-storm", json.dumps(active)])
     if name:
         args.extend(["--storm-name", name])
     if utc:
@@ -682,6 +686,10 @@ def run_warm_core(options):
     if options.no_target:
         command.append("--no-target")
     init = [*command, "--init-weights", *(["--force"] if options.force else [])]
+    if options.from_dir is not None:
+        if not options.init_weights:
+            raise ValueError("--from-dir 仅用于 --init-weights")
+        init.extend(["--from-dir", options.from_dir])
     if options.init_weights:
         return subprocess.run(init).returncode
     if options.force:
@@ -692,7 +700,14 @@ def run_warm_core(options):
     except FileNotFoundError:
         if options.offline:
             raise
-        answer = input("首次使用需初始化约 160 MB 葵花暖心权重（支持 hf-mirror 自动回退），现在下载并构建？[Y/n] ")
+        if options.model_set in ("m2", "m3"):
+            prompt = (f"首次使用需初始化 {options.model_set} 五折权重（约 205 MB）。"
+                      "可用 --init-weights --from-dir PATH 本地导入。"
+                      "现在查找本地权重，缺失时从 GitHub Release weights-v2 下载？[Y/n] ")
+        else:
+            action = "并派生 lat 有界纬度模型" if options.model_set == "lat" else ""
+            prompt = f"现在下载约 160 MB 的 V1 基础权重（支持 hf-mirror 回退）{action}？[Y/n] "
+        answer = input(prompt)
         if answer.strip().lower() not in ("", "y", "yes"):
             return 0
         status = subprocess.run(init).returncode
@@ -718,8 +733,8 @@ def run_warm_core(options):
             if entry == "1":
                 if options.offline:
                     raise ValueError("离线模式不能查询活跃风暴。")
-                center, name = select_storm(command)
-                status = warm_measure(command, options, center=center, name=name, utc="latest")
+                center, name, active = select_storm(command, with_meta=True)
+                status = warm_measure(command, options, center=center, name=name, utc="latest", active=active)
             elif entry == "4":
                 status = warm_history(command, options, continuous)
                 if status == "q" or (status == "b" and not continuous):
@@ -754,11 +769,12 @@ def main(argv=None):
     cloud.add_argument("--no-coast", action="store_true", help="不叠加海岸线")
     cloud.add_argument("--no-target", action="store_true", help="只使用全圆盘扫描")
     warm = parser.add_argument_group("暖心测压")
-    warm.add_argument("--model-set", choices=("lat", "v1"), default="lat")
+    warm.add_argument("--model-set", choices=("m2", "m3", "lat", "v1"), default="m2")
+    warm.add_argument("--from-dir", help="初始化时从本地目录导入 m2 或 m3 五折权重")
     warm.add_argument("--offline", action="store_true", help="仅用本地权重和扫描")
     warm.add_argument("--poci", type=float, help="最外围闭合等压线气压 hPa")
     warm.add_argument("--init-weights", action="store_true", help="初始化五折权重后退出")
-    warm.add_argument("--force", action="store_true", help="初始化时重新派生 lat")
+    warm.add_argument("--force", action="store_true", help="初始化时重新导入 Gen-2 权重或派生 lat")
     options = parser.parse_args(argv)
     status = None
     for module, package in (("numpy", "numpy"), ("PIL.Image", "Pillow"), ("h5py", "h5py")):

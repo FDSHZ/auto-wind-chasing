@@ -1,11 +1,15 @@
-"""只取目标时刻及以前的葵花 8/9 HSD，按原生像元拼接四通道输入。"""
+"""拼接葵花 8/9 四通道历史帧，按需保留锚帧原生五通道亮温。"""
 import bz2
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
+from http.client import HTTPException
+import json
 import math
 from pathlib import Path
+import re
 import struct
 from urllib.error import HTTPError
+from xml.etree import ElementTree
 
 import numpy as np
 
@@ -18,6 +22,11 @@ ROOT = Path(__file__).resolve().parent
 CACHE = ROOT / "缓存"
 SIBLING_CACHES = (ROOT.parent / "云图制图" / "缓存", ROOT.parent / "自动德法" / "缓存")
 RECORDS = ROOT / "记录"
+DVORAK_RECORDS = ROOT.parent / "自动德法" / "记录"
+HOUR = timedelta(hours=1)
+MAX_SPEED_KMH = 65.
+FEED_ERRORS = (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError,
+               IndexError, OverflowError, EOFError, ElementTree.ParseError)
 PLOTS = ROOT / "出图"
 LAGS_MIN = (-300, -180, -60, -30, -10, 0)
 H9DP_BANDS = (8, 9, 10, 16)
@@ -69,6 +78,201 @@ def interp_track(pts, dt):
             f = (dt - t0) / (t1 - t0)
             lon = lo0 + f * ((lo1 - lo0 + 180) % 360 - 180)
             return la0 + f * (la1 - la0), (lon + 180) % 360 - 180
+
+
+def _live_track(points, target):
+    """只为实时初猜补到目标时刻，回放路径不经过这里。"""
+    fixes = {t: (lat, lon) for t, lat, lon in points if target-24*HOUR <= t <= target}
+    pts = sorted((t, *center) for t, center in fixes.items())
+    if len(pts) < 2 or target - pts[-1][0] > 18*HOUR:
+        return None
+    last, lat, lon = pts[-1]
+    if last == target:
+        return pts
+    # 尽量避开相邻高频定心的抖动。在末点切平面上反向投影前点。
+    prev, prev_lat, prev_lon = next((p for p in reversed(pts[:-1]) if last-p[0] >= 1.5*HOUR), pts[0])
+    east, north = hsd.local_xy(prev_lat, prev_lon, lat, lon)
+    distance = math.hypot(east, north)
+    if not math.isfinite(distance):
+        return None
+    scale = -1 / max((last-prev)/HOUR, distance/MAX_SPEED_KMH)
+    # 逐个投影 150 s 扫描时刻，latest 回滚到更早的锚帧也能直接取点。
+    step = timedelta(seconds=150)
+    count = math.ceil((target-last)/step)
+    times = [target-i*step for i in reversed(range(count))]
+    factors = np.array([(t-last)/HOUR for t in times]) * scale
+    lats, lons = hsd.xy_to_latlon(east*factors, north*factors, lat, lon)
+    pts.extend((t, float(a), float(b)) for t, a, b in zip(times, lats, lons))
+    return pts
+
+
+def _measured_fixes(rows):
+    # 对齐 center_fix.measured_rows，并只接受 dvorak_dt 实际写出的定心来源。
+    for row in rows:
+        if not isinstance(row, dict) or row.get("seeded") or row.get("interpolated"):
+            continue
+        inputs = row.get("inputs")
+        source = row.get("center_source") or (inputs.get("center_source") if isinstance(inputs, dict) else None)
+        if source not in ("ir_eye", "ascat_llcc", "mw_archer", "vis_cloud_motion"):
+            continue
+        if row.get("backfilled") and source != "ir_eye":
+            continue
+        center = row.get("center")
+        if not (isinstance(center, list) and len(center) == 2 and
+                all(type(v) in (float, int) and abs(v) <= limit for v, limit in zip(center, (90, 180)))):
+            continue
+        try:
+            yield parse_utc(row["utc"]), *center
+        except (KeyError, ValueError, AttributeError, OverflowError):
+            continue
+
+
+def _english_name(name):
+    return hsd.storm_name(re.sub(r"[-_\s]+", "", name or ""))
+
+
+def _active_number(source, token, observed):
+    # 共享解析器已为 12S / 12P 处理跨年季节，短前缀 SH12 同理。
+    token = str(token).upper()
+    if source == "JTWC" and re.fullmatch(r"SH\d{2}", token):
+        token = token[2:] + "S"
+    return hsd.active_number(source, token, observed)
+
+
+def _local_track(number, name, observed, target):
+    candidates = []
+    for path in DVORAK_RECORDS.glob("*.json"):
+        token, _, suffix = path.stem.replace("_", "-").partition("-")
+        # JMA 与 JTWC 的序号独立，跨机构只用同名且近期的记录。
+        agency = "JMA" if re.fullmatch(r"T?(?:\d{4}|\d{6})", token.upper()) else "JTWC"
+        code = _active_number(agency, token, observed)
+        exact = code is not None and code[:3] == number[:3]
+        if not exact:
+            if code and {code.basin, number.basin} != {"", "wp"}:
+                continue
+            if not name or name != _english_name(suffix if code else path.stem):
+                continue
+        try:
+            rows = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(rows, list):
+            fixes = [p for p in _measured_fixes(rows) if target-24*HOUR <= p[0] <= target]
+            if fixes:
+                candidates.append((exact, max(fixes)[0], fixes))
+    for _, _, fixes in sorted(candidates, reverse=True):
+        pts = _live_track(fixes, target)
+        if pts:
+            return pts
+
+
+def jma_analyses(payload):
+    """解析 bosai forecast.json 的带时标实况，排除推定和预报。"""
+    for row in payload if isinstance(payload, list) else [payload]:
+        part = row.get("part")
+        if isinstance(part, dict):
+            part = part.get("en") or part.get("jp")
+        if part is None and row.get("advancedHours") == 0:
+            part = "analysis"
+        if str(part).lower() not in ("a", "analysis", "実況") or row.get("advancedHours", 0) != 0:
+            continue
+        time = row.get("time") or row.get("validTime") or row.get("validtime")
+        if isinstance(time, dict):
+            time = time.get("UTC") or time.get("JST")
+        try:
+            yield parse_utc(time), *validate_latlon(*row["center"])
+        except (KeyError, ValueError, AttributeError, TypeError, OverflowError):
+            continue
+
+
+def active_feed(url):
+    """仅为暖心菜单适配 bosai 双语字段，沿用共享的活跃列表与盘内过滤。"""
+    body = hsd.read_feed(url)
+    if url.startswith(hsd.JMA_BASE) and url.endswith("/forecast.json"):
+        t, lat, lon = max(jma_analyses(json.loads(body)))
+        return json.dumps(dict(part="a", time=iso(t), center=[lat, lon]))
+    if url.startswith(hsd.JMA_BASE) and url.endswith("/specifications.json"):
+        specs = json.loads(body)
+        title = specs[0] if isinstance(specs, list) else specs
+        name = title.get("name")
+        if isinstance(name, dict):
+            title["name"] = name.get("en") or name.get("jp", "")
+        return json.dumps(title)
+    return body
+
+
+def _jma_xml_fix(body, code):
+    root = ElementTree.fromstring(body)
+    for info in root.findall(".//{*}MeteorologicalInfo"):
+        t = info.find("{*}DateTime[@type='実況']")
+        if t is None or info.findtext(".//{*}TyphoonNamePart/{*}Number") != code:
+            continue
+        for coord in info.findall(".//{*}Coordinate"):
+            match = re.fullmatch(r"([+-]\d{1,2}(?:\.\d+)?)([+-]\d{1,3}(?:\.\d+)?)/", coord.text or "")
+            if match:
+                return parse_utc(t.text), *validate_latlon(*match.groups())
+
+
+def _jma_track(number, target, active_fix):
+    # bosai 轨迹折线可能仅有坐标，不能假定等间隔。用 JMA VPTW 实况电文补时间轴。
+    pts = [active_fix]
+    targets = json.loads(hsd.read_feed(hsd.JMA_BASE + "targetTc.json"))
+    for item in targets:
+        if str(item.get("typhoonNumber")) != number.code:
+            continue
+        code = item.get("tcCode") or item["tropicalCyclone"]
+        if re.fullmatch(r"[\w-]+", str(code)):
+            body = hsd.read_feed(f"{hsd.JMA_BASE}{code}/forecast.json")
+            pts.extend(jma_analyses(json.loads(body)))
+            break
+    if len({t for t, *_ in pts if target-24*HOUR <= t <= target}) >= 2:
+        return pts
+    base = "https://www.data.jma.go.jp/developer/xml/"
+    feed = ElementTree.fromstring(hsd.read_feed(base + "feed/extra_l.xml"))
+    for entry in feed.findall("{*}entry"):
+        link = entry.find("{*}link")
+        filename = link.get("href", "").split("/")[-1] if link is not None else ""
+        if not re.fullmatch(r"\d+_\d+_VPTW6[0-5]_\d+\.xml", filename):
+            continue
+        if not target-24*HOUR <= parse_utc(entry.findtext("{*}updated")) <= target + HOUR:
+            continue
+        try:
+            fix = _jma_xml_fix(hsd.read_feed(base + "data/" + filename), number.code)
+        except FEED_ERRORS:
+            continue
+        if fix:
+            pts.append(fix)
+            if target-24*HOUR <= fix[0] <= target-12*HOUR and len({p[0] for p in pts}) >= 3:
+                break
+    return pts
+
+
+def resolve_active_track(active, target, *, offline=False):
+    """实时活跃气旋专用。只访问本地定心记录及官方定位，不探测卫星。"""
+    center = validate_latlon(*active["center"])
+    fallback = [(target, *center)], "manual_center"
+    source = active["source"].upper()
+    observed = parse_utc(active["utc"])
+    number = _active_number(source, active["id"], observed)
+    if (source not in ("JMA", "JTWC", "NHC") or not number
+            or number.number == "00" or number.number.startswith("9")):
+        return fallback
+    pts = _local_track(number, _english_name(active.get("name")), observed, target)
+    if pts:
+        return pts, "dvorak_local"
+    if not offline:
+        try:
+            if source == "JMA":
+                fixes = _jma_track(number, target, (observed, *center))
+            else:
+                deck = hsd.jtwc_track(*number)
+                fixes = track_points_from_replay(deck)
+            pts = _live_track(fixes, target)
+            if pts:
+                return pts, "bulletin_" + source.lower()
+        except FEED_ERRORS:
+            pass
+    return fallback
 
 
 def inspect_track(track_dict):
@@ -271,9 +475,9 @@ def is_slot_cached(utc, center, track_pts, cache_dir, *, no_target=False):
         return False
 
 
-def relocated_latlon(scene, lat, lon, wc_x, wc_y):
+def relocated_latlon(scene, lat, lon, wc_x, wc_y, *, meta=None):
     """反解 hsd.project，取扫描射线与参考椭球靠近卫星的交点。"""
-    m = ci.read_hsd_header(scene.files[8][0])
+    m = meta if meta is not None else ci.read_hsd_header(scene.files[8][0])
     x0, y0 = crop_origin(m, lat, lon)
     a = math.radians((wc_x + x0 + 1 - m["COFF"]) * 65536 / m["CFAC"])
     b = math.radians((wc_y + y0 + 1 - m["LOFF"]) * 65536 / m["LFAC"])
@@ -290,7 +494,15 @@ def relocated_latlon(scene, lat, lon, wc_x, wc_y):
     return math.degrees(math.atan2(q*z, math.hypot(x, y))), (lon+180) % 360 - 180
 
 
-def _paste(path, band, dest, ok, x0, y0):
+@dataclass
+class AnchorTile:
+    meta: dict
+    x0: int
+    y0: int
+    bt_c: np.ndarray  # 原生行序，浮点摄氏度，供球面诊断和极坐标分位数共用
+
+
+def _paste(path, band, dest, ok, x0, y0, tile=None):
     # 整盘单文件可达 60 MB，预分配后直接解压，定标只处理裁窗交集。
     m = ci.read_hsd_header(path)
     if m["band_num"] != band or max(m["lines"], m["columns"]) > 5500:
@@ -310,25 +522,34 @@ def _paste(path, band, dest, ok, x0, y0):
     right, bottom = min(x0+500, m["columns"]), min(y0+500, row+m["lines"])
     if left >= right or top >= bottom:
         return None
-    bt = calibrate_kelvin(counts[top-row:bottom-row, left:right], m)
+    pixels = counts[top-row:bottom-row, left:right]
     sl = np.s_[top-y0:bottom-y0, left-x0:right-x0]
-    good = np.isfinite(bt)
-    ok[sl] = good
-    dest[sl][good] = np.rint(bt[good].astype(np.float32)*100 - 15000).clip(-32768, 32767).astype(np.int16)
+    if tile is not None:
+        nav = ("sub_lon", "CFAC", "LFAC", "COFF", "LOFF", "rs", "req", "rpol")
+        if any(m[k] != tile.meta[k] for k in nav):
+            raise ValueError("锚帧各波段导航参数不一致")
+        tile.bt_c[DIAG_BANDS.index(band)][sl] = ci._calibrate(pixels, m)
+    if dest is not None:
+        bt = calibrate_kelvin(pixels, m)
+        good = np.isfinite(bt)
+        ok[sl] = good
+        dest[sl][good] = np.rint(bt[good].astype(np.float32)*100 - 15000).clip(-32768, 32767).astype(np.int16)
     start, end = struct.unpack_from("<2d", data, 46)
     return 0.5 * (start + end)
 
 
-def stitch_500_crop(scene, lat, lon):
-    x0, y0 = crop_origin(ci.read_hsd_header(scene.files[8][0]), lat, lon)
+def stitch_500_crop(scene, lat, lon, *, keep_b5=False):
+    meta = ci.read_hsd_header(scene.files[8][0])
+    x0, y0 = crop_origin(meta, lat, lon)
     valid = np.ones((CROP_SIZE, CROP_SIZE), bool)
     temp = np.full((4, *valid.shape), 10000, np.int16)
+    tile = AnchorTile(meta, x0, y0, np.full((5, *valid.shape), np.nan, np.float32)) if keep_b5 else None
     mid_mjds = []
     for plane, band in zip(temp, H9DP_BANDS):
         ok = np.zeros_like(valid)
         mids = []
         for path in scene.files[band]:
-            mid = _paste(path, band, plane, ok, x0, y0)
+            mid = _paste(path, band, plane, ok, x0, y0, tile)
             if mid is not None:
                 mids.append(mid)
         if not mids:
@@ -339,7 +560,13 @@ def stitch_500_crop(scene, lat, lon):
     minutes = float(np.mean(mid_mjds) * 1440)
     if not (math.isfinite(minutes) and minutes > 0):
         minutes = scene.utc.timestamp()/60 + 40587*1440
-    return Crop(temp, valid, 250.0, 250.0, minutes)
+    crop = Crop(temp, valid, 250.0, 250.0, minutes)
+    if keep_b5:
+        # B13 不参与四通道掩码与扫描中点时间。
+        for path in scene.files[13]:
+            _paste(path, 13, None, None, x0, y0, tile)
+        return crop, tile
+    return crop
 
 
 @dataclass
@@ -350,6 +577,7 @@ class ScanFrame:
     lon: float
     minutes: float
     crop: Crop
+    tile: AnchorTile | None = None
 
 
 def unique_frames(frames):
@@ -366,7 +594,7 @@ def _minute(scene):
 
 
 def prepare_frames(target_utc, track_pts, cache_dir, *, offline=False, enforce_window=True,
-                   local_scenes=None, no_target=False, crops=None, latest=False):
+                   local_scenes=None, no_target=False, crops=None, latest=False, keep_b5=False):
     margin = timedelta(minutes=60)
 
     def inside(t):
@@ -403,26 +631,50 @@ def prepare_frames(target_utc, track_pts, cache_dir, *, offline=False, enforce_w
                 break
             lat, lon = interp_track(track_pts, scene.utc)
             key = (scene.utc, scene.mode, lat, lon)
-            if crops is not None and key in crops:
-                crop = crops[key]
-            else:
-                crop = stitch_500_crop(scene, lat, lon)
+            need_tile = keep_b5 and lag == 0
+            crop, tile = crops.get(key, (None, None)) if crops is not None else (None, None)
+            if crop is None or (need_tile and tile is None):
+                if need_tile:
+                    crop, tile = stitch_500_crop(scene, lat, lon, keep_b5=True)
+                else:
+                    crop = stitch_500_crop(scene, lat, lon)
                 if crops is not None:
-                    if len(crops) >= 8:
+                    if key not in crops and len(crops) >= 8:
                         crops.pop(next(iter(crops)))
-                    crops[key] = crop
+                    crops[key] = crop, tile
             minutes = crop.minutes if math.isfinite(crop.minutes) and crop.minutes > 0 else _minute(scene)
             if not lag:
                 origin = minutes
             if not lag or minutes < origin:
-                frames.append(ScanFrame(lag, scene, lat, lon, minutes, replace(crop, minutes=minutes)))
+                frames.append(ScanFrame(lag, scene, lat, lon, minutes, replace(crop, minutes=minutes),
+                                        tile if need_tile else None))
             break
         if not frames:
             raise ci.MissingScan(f"{iso(t)} 无可用的目标扫描（不接受未来帧或路径窗外帧）")
     return unique_frames(frames)
 
 
-def sample_eye_diagnostics(scene, lat, lon):
+def _sample_native_tile(tile, mode, grid):
+    m = tile.meta
+    line, col = hsd.project(*grid, m)
+    y, x = line - 1 - tile.y0, col - 1 - tile.x0
+    valid = (y >= 0) & (y < CROP_SIZE) & (x >= 0) & (x < CROP_SIZE)
+    valid &= (col >= 1) & (col <= m["columns"])
+    if mode == "Target" or m["lines"] == 5500:
+        valid &= (line >= m["first_line"]) & (line <= m["first_line"] + m["lines"] - 1)
+    indices = np.flatnonzero(valid)
+    samples = {}
+    for band, plane in zip(DIAG_BANDS, tile.bt_c):
+        values = np.zeros(y.size, np.float32)
+        weights = np.zeros_like(values)
+        ci.accumulate_tile(plane, indices, y[valid], x[valid], values, weights)
+        values[weights == 0] = np.nan
+        np.divide(values, weights, out=values, where=weights > 0)
+        samples[band] = values.reshape(y.shape)
+    return samples
+
+
+def sample_eye_diagnostics(scene, lat, lon, *, tile=None):
     y, x = np.mgrid[-60:61:2, -60:61:2]
     grid = hsd.xy_to_latlon(x, y, lat, lon)
     radius = np.hypot(x, y)
@@ -433,7 +685,8 @@ def sample_eye_diagnostics(scene, lat, lon):
         a = a[np.isfinite(a)]
         return float(np.percentile(a, q)) if a.size else None
 
-    values = {b: ci.sample_band_bilinear(scene.files[b], *grid) for b in DIAG_BANDS}
+    values = (_sample_native_tile(tile, scene.mode, grid) if tile is not None else
+              {b: ci.sample_band_bilinear(scene.files[b], *grid) for b in DIAG_BANDS})
     p = {b: pct(a[eye], 95) for b, a in values.items()}
     ir = values[13]
     ir_eye = ir[eye]

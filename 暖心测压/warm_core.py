@@ -17,8 +17,8 @@ if not __package__:
 
 from zhuifeng_common import open_preview
 from 暖心测压 import wc_inputs as wi, wc_plot, wc_weights as weights
-from 暖心测压.wc_features import describe_with_diag
-from 暖心测压.wc_model import load_model, predict_ensemble
+from 暖心测压.wc_features import describe_with_diag, polar_5band_quantiles
+from 暖心测压.wc_model import DIAGS, FLAG_B13_EXT, FLAG_LAT_BOUNDED, load_model, predict_ensemble
 
 BATCH_HEADER = ("目标 UTC             扫描 UTC             模式   模型 重定位纬度    经度     偏移      "
                 "眼温B13 眼墙差 质量  压差 / 气压")
@@ -35,14 +35,16 @@ def parser():
     loc.add_argument("--storm", help="气旋编号或本地路径文件")
     loc.add_argument("--track-stdin", action="store_true", help="从标准输入读取 JSON 路径")
     loc.add_argument("--center", nargs=2, type=float, metavar=("LAT", "LON"))
+    p.add_argument("--active-storm", type=json.loads, help="配合 --center 和 latest 使用的活跃气旋 JSON")
     p.add_argument("--storm-name")
     p.add_argument("--utc", action="append", help="可重复。UTC、latest、起~止@步长 或 起..止@步长")
-    p.add_argument("--model-set", choices=("lat", "v1"), default=weights.DEFAULT_MODEL)
+    p.add_argument("--model-set", choices=tuple(weights.MODEL_PREFIXES), default=weights.DEFAULT_MODEL)
+    p.add_argument("--from-dir", type=Path, help="从本地目录导入 m2 或 m3 五折权重")
     p.add_argument("--center-mode", choices=("geo", "orig"), default="geo")
     p.add_argument("--poci", type=float, help="最外围闭合等压线气压 hPa")
     p.add_argument("--offline", action="store_true")
     p.add_argument("--no-target", action="store_true")
-    p.add_argument("--force", action="store_true", help="初始化时重新派生 lat")
+    p.add_argument("--force", action="store_true", help="重新导入 Gen-2 权重或重新派生 lat")
     p.add_argument("--cache", type=Path, default=wi.CACHE)
     p.add_argument("--weights-dir", type=Path, default=weights.WEIGHTS_DIR)
     p.add_argument("--out-dir", type=Path, default=wi.PLOTS)
@@ -70,21 +72,49 @@ def replay(a):
 
 
 def infer(a, t, latest, pts, scenes, models, crops, *, scene_map=None):
+    source = "manual_center" if a.center else "manual_track"
+    if a.storm or a.track_stdin:
+        source = "replay_track"
+    if latest and a.active_storm is not None:
+        pts, source = wi.resolve_active_track(a.active_storm, t, offline=a.offline)
+    flags = models[0].flags
+    use_b13 = bool(flags & FLAG_B13_EXT)
     frames = wi.prepare_frames(t, pts, a.cache, offline=a.offline, enforce_window=a.center is None,
-                               local_scenes=scenes, no_target=a.no_target, crops=crops, latest=latest)
+                               local_scenes=scenes, no_target=a.no_target, crops=crops, latest=latest,
+                               keep_b5=use_b13)
     anchor = frames[-1]
-    feat, centers = describe_with_diag([f.crop for f in frames], geo=a.center_mode == "geo")
+    mirrored = flags >= FLAG_LAT_BOUNDED and anchor.lat < 0
+    sequence = [f.crop.mirrored() if mirrored else f.crop for f in frames]
+    feat, centers = describe_with_diag(sequence, geo=a.center_mode == "geo")
     if not np.isfinite(feat.groups["eye"][len(frames)-1]).any():
         raise wi.ci.MissingScan("目标扫描眼区无有效亮温")
-    row = predict_ensemble(feat, centers[-1], anchor.lat, anchor.lon, models, a.center_mode)
-    lat, lon = wi.relocated_latlon(anchor.scene, anchor.lat, anchor.lon, row["wc_x"], row["wc_y"])
+    center = centers[-1]
+    native_y = 499.0 - center.wc_y if mirrored else center.wc_y
+    tile = anchor.tile
+    if use_b13 and tile is None:
+        raise wi.ci.MissingScan("目标扫描缺少五波段亮温")
+    lat, lon = wi.relocated_latlon(anchor.scene, anchor.lat, anchor.lon, center.wc_x, native_y,
+                                   meta=tile.meta if tile is not None else None)
+    diagnostics = wi.sample_eye_diagnostics(anchor.scene, lat, lon, tile=tile)
+    quantiles = diags = None
+    if use_b13:
+        kelvin = (tile.bt_c[:, ::-1, :] if mirrored else tile.bt_c) + 273.15
+        valid = sequence[-1].valid
+        earth = (valid > 0) | np.isfinite(kelvin[3])
+        quantiles = polar_5band_quantiles(kelvin, valid, earth, center.wc_x, center.wc_y)
+        diags = np.array([np.nan if diagnostics.get(k) is None else diagnostics[k] for k in DIAGS],
+                         dtype=np.float64)
+    row = predict_ensemble(feat, center, anchor.lat, anchor.lon, models, a.center_mode,
+                           b5_quantiles=quantiles, b13_diags=diags)
+    row["wc_y"] = float(native_y)
     span = round(float(frames[-1].minutes - frames[0].minutes), 2)
     row.update(storm=a.storm_name or "", target_utc=wi.iso(t), scan_utc=wi.iso(anchor.scene.utc),
                mode=anchor.scene.mode, satellite=anchor.scene.satellite, model_set=a.model_set,
+               initial_track_source=source,
                wc_lat=lat, wc_lon=lon, frame_count=len(frames), span_min=span,
                degraded_history=len(frames) < 4 or span < 165.0,
                frame_utc=[wi.iso(f.scene.utc) for f in frames])
-    row.update(wi.sample_eye_diagnostics(anchor.scene, lat, lon))
+    row.update(diagnostics)
     row["quality"] = wi.classify_quality(row)
     if a.poci is not None:
         row.update(poci_hpa=a.poci, mslp_est_hpa=round(a.poci - row["dp_mean"], 2))
@@ -103,7 +133,7 @@ def format_row(r, *, batch=False):
     pressure = f"dP = {r['dp_mean']:.2f} ± {r['dp_std']:.2f} hPa"
     if "poci_hpa" in r:
         pressure += f"  MSLP ≈ {r['mslp_est_hpa']:.2f} hPa（POCI {r['poci_hpa']:.1f}）"
-    note = ""
+    note = f"  初猜 {r['initial_track_source']}"
     if r["degraded_history"]:
         note += f"  历史帧 {r['frame_count']}/6, 跨度 {r['span_min']:.0f} min，Good 封顶 Fair"
     if r["sealed_anchor"]:
@@ -155,19 +185,32 @@ def emit(data):
 
 def run(a):
     a.offline = a.offline or bool(a.paths)
+    if a.active_storm is not None:
+        active = a.active_storm
+        if not a.center or a.paths or (a.utc and [u.strip().lower() for u in a.utc] != ["latest"]):
+            raise ValueError("--active-storm 仅用于 --center 和实时 latest")
+        if not (isinstance(active, dict) and isinstance(active.get("center"), list)
+                and active["center"] == a.center and isinstance(active.get("utc"), str)
+                and isinstance(active.get("source"), str) and isinstance(active.get("name"), str)
+                and isinstance(active.get("id"), (str, int))):
+            raise ValueError("活跃气旋信息不完整或与 --center 不一致")
+        wi.parse_utc(active["utc"])
+        a.storm_name = a.storm_name or f"{active['id']} {active['name']}".strip()
     if a.force and not a.init_weights:
         raise ValueError("--force 仅用于 --init-weights")
+    if a.from_dir is not None and not a.init_weights:
+        raise ValueError("--from-dir 仅用于 --init-weights")
     if a.list_storms or a.init_weights:
         if a.paths or a.center or a.track is not None or a.storm or a.track_stdin or a.utc:
             raise ValueError("查询活跃风暴或初始化权重时不能同时指定反演输入")
         if a.list_storms:
             if a.offline:
                 raise ValueError("离线模式不能查询活跃风暴")
-            emit(wi.hsd.active_storms(disk_only=True))
+            emit(wi.hsd.active_storms(read=wi.active_feed, disk_only=True))
         else:
             with redirect_stdout(sys.stderr):
                 paths = weights.init_weights(a.weights_dir, model_set=a.model_set,
-                                             offline=a.offline, force=a.force)
+                                             offline=a.offline, force=a.force, from_dir=a.from_dir)
             if a.json:
                 emit(dict(model_set=a.model_set, weights=list(map(str, paths))))
             else:
@@ -207,11 +250,14 @@ def run(a):
     jobs = [(t, raw.strip().lower() == "latest") for raw in a.utc or [default]
             for t in wi.cloud_specs.expand_times(raw, now)]
     models = [load_model(p, mapped=True) for p in weights.select_models(a.model_set, a.weights_dir)]
-    expected = "H9V1MOD2" if a.model_set == "lat" else "H9V1MOD1"
+    expected = "H9V1MOD1" if a.model_set == "v1" else "H9V1MOD2"
     if any(m.format != expected for m in models):
         raise ValueError(f"{a.model_set} 模型集需要五个 {expected} 权重文件")
     if a.model_set == "lat" and not all(weights.is_bounded_lat(m) for m in models):
         raise ValueError("lat 权重与有界纬度模型不匹配，请运行 --init-weights --force 重建有界纬度五折权重")
+    if a.model_set in weights.BLOCK_COUNTS:
+        for model in models:
+            weights.check_gen2(model, a.model_set)
     batch = len(jobs) > 1
     if batch and not a.json:
         print(BATCH_HEADER, flush=True)

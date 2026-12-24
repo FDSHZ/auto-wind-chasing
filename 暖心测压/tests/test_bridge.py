@@ -1,10 +1,12 @@
 """独立构造 HSD 头与计数、微型模型和临时缓存。"""
 import bz2
+import csv
 from contextlib import redirect_stdout, redirect_stderr
 from datetime import timedelta
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -14,7 +16,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from 暖心测压 import wc_inputs as w, wc_weights as weights, warm_core as cli
+from 暖心测压 import wc_inputs as w, wc_model as wm, wc_weights as weights, warm_core as cli
 from 暖心测压.wc_model import Summary, effective_lat, load_model
 
 T = w.parse_utc("2024-08-01T06:00Z")
@@ -70,6 +72,11 @@ def models(root, kind="lat", *, legacy=False):
         extension = struct.calcsize("<I4d3d2dd")  # flags、纬度参数、3 个支持点、LOO、下限
         if kind == "v1":
             data = b"H9V1MOD1" + data[8:-extension]
+        elif kind in ("m2", "m3"):
+            count = int(kind[1])
+            data = data[:-extension] + struct.pack("<I", 58) + data[-extension+4:] + struct.pack("<I", count)
+            for dim in (134, 180, 16)[:count]:
+                data += struct.pack("<III7d", dim, 1, 0, 0., 100., .1, 1., -1., 0., 1.)
         elif legacy and k == 4:
             data = data[:-extension] + struct.pack("<I", 11) + data[-extension+4:-8]
         (root / f"{weights.MODEL_PREFIXES[kind]}fold{k}.v1m").write_bytes(data)
@@ -95,6 +102,154 @@ class Local(unittest.TestCase):
 
     def measure(self, *args, status=0):
         return self.invoke(str(self.root), "--center", "0", "140.7", *args, status=status)
+
+
+class LiveTrack(Local):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(w, "DVORAK_RECORDS", self.root))
+        self.active = dict(source="JMA", id="2430", name="KONG-REY",
+                           utc=w.iso(T-6*w.HOUR), center=list(CENTER))
+        self.fixes = [dict(utc=w.iso(T-6*w.HOUR), center=[0, 140.1], inputs=dict(center_source="ir_eye")),
+                      dict(utc=w.iso(T-2*w.HOUR), center=[0, 140.5], center_source="mw_archer")]
+        self.feed = self.enterContext(patch.object(w.hsd, "read_feed", side_effect=AssertionError))
+        self.deck = self.enterContext(patch.object(w.hsd, "jtwc_track", side_effect=AssertionError))
+
+    def record(self, stem, rows):
+        path = self.root / (stem+".json")
+        path.write_text(json.dumps(rows), encoding="utf-8")
+        return path
+
+    def test_local_ids_and_cross_agency_name(self):
+        for source, code, stem in (
+                ("JMA", "2430", "2430"), ("JTWC", "30W", "WP302024"),
+                ("JTWC", "WP302024", "30W"), ("NHC", "10E", "202410EP"),
+                ("JTWC", "12P", "SH122025"), ("JTWC", "SH122025", "202512S"),
+                ("JTWC", "SH12", "202512P"), ("JTWC", "12S", "SH12"),
+                ("JTWC", "21W", "2430-Kong_Rey"), ("JMA", "2430", "202421W-KongRey")):
+            with self.subTest(stem=stem):
+                path = self.record(stem, self.fixes)
+                before = path.stat().st_mtime_ns
+                points, source_id = w.resolve_active_track(dict(self.active, source=source, id=code), T)
+                self.assertEqual(source_id, "dvorak_local")
+                self.assertAlmostEqual(w.interp_track(points, T-5*w.HOUR)[1], 140.2)
+                self.assertAlmostEqual(points[-1][2], 140.7)
+                self.assertEqual(path.stat().st_mtime_ns, before)
+                path.unlink()
+        self.feed.assert_not_called()
+        self.deck.assert_not_called()
+
+    def test_non_measurements_and_stale_matching_names(self):
+        bad = dict(utc=STAMP, center=[10, 130], center_source="ir_eye")
+        rows = [dict(bad, **change) for change in (
+            dict(seeded=True), dict(interpolated=True), dict(center=None), dict(center=[True, 130]),
+            dict(center=[-91, 130]), dict(utc="bad"), dict(center_source="initial_guess"),
+            dict(center_source="unknown"), dict(center_source="ascat_llcc", backfilled=True),
+            dict(center_source=None, inputs=dict(center_source="initial_guess")))]
+        self.record("2430", [*rows, self.fixes[0]])
+        self.record("202412W-Kong-Rey", [dict(r, utc=w.iso(T-48*w.HOUR)) for r in self.fixes])
+        self.record("202430W-Other", self.fixes)
+        self.record("2431-Kong-Rey", self.fixes)
+        self.record("202430SH-Kong-Rey", self.fixes)
+        (self.root/"2430-Bad.json").write_text("{", encoding="utf-8")
+        self.assertEqual(w.resolve_active_track(self.active, T, offline=True), (PTS, "manual_center"))
+        self.record("2430", [*rows, dict(self.fixes[0], backfilled=True), self.fixes[1]])
+        pts, label = w.resolve_active_track(self.active, T, offline=True)
+        self.assertEqual(label, "dvorak_local")
+        self.assertAlmostEqual(pts[-1][2], 140.7)
+
+    def test_distinct_number_systems_and_recency(self):
+        self.record("202430W-Other", self.fixes)
+        self.assertEqual(w.resolve_active_track(self.active, T, offline=True)[1], "manual_center")
+        self.record("202421W-Kong-Rey", [dict(r, utc=w.iso(w.parse_utc(r["utc"])-48*w.HOUR))
+                                           for r in self.fixes])
+        self.assertEqual(w.resolve_active_track(self.active, T, offline=True)[1], "manual_center")
+        self.record("202421W-Kong-Rey", self.fixes)
+        self.record("2430", [dict(r, center=[0, 142]) for r in self.fixes])
+        pts, label = w.resolve_active_track(self.active, T)
+        self.assertEqual(label, "dvorak_local")
+        self.assertAlmostEqual(pts[-1][2], 142.)
+
+    def test_jtwc_nhc_live_only(self):
+        for source, code, basin in (("JTWC", "30W", "wp"), ("NHC", "30E", "ep")):
+            active = dict(self.active, source=source, id=code)
+            for hours in (6, 9, 18):
+                deck = dict(points=[dict(utc=w.iso(T-(hours+i)*w.HOUR), lat=0, lon=140-i/6)
+                                    for i in (6, 0)])
+                self.deck.side_effect = None
+                self.deck.return_value = deck
+                pts, label = w.resolve_active_track(active, T)
+                self.assertEqual(label, "bulletin_"+source.lower())
+                self.assertEqual(self.deck.call_args.args[:3], ("2024", "30", basin))
+                self.assertAlmostEqual(pts[-1][2], 140+hours/6)
+                with self.assertRaisesRegex(ValueError, "60 min"):
+                    w.prepare_frames(T, w.track_points_from_replay(deck), self.root)
+            self.assertEqual(w.resolve_active_track(active, T+MIN)[1], "manual_center")
+
+    def test_jma_bosai_and_xml(self):
+        targets = [dict(tropicalCyclone="TC2435", typhoonNumber="2430")]
+        obs = dict(part={"en": "Analysis"}, advancedHours=0, validtime={"JST": "2024-08-01T09:00+09:00"},
+                   center=[0, 140.7])
+        rows = [dict(part="title"), obs, dict(obs, advancedHours=1, center=[40, 135]),
+                dict(part="f", time=STAMP, center=[50, 130])]
+        self.feed.side_effect = [json.dumps(rows), json.dumps([dict(name={"en": "KONG-REY"})])]
+        base = w.hsd.JMA_BASE+"TC2435/"
+        fix = w.hsd.jma_fix(targets[0], json.loads(w.active_feed(base+"forecast.json")),
+                            json.loads(w.active_feed(base+"specifications.json")))
+        self.assertEqual(fix, ("2430", "KONG-REY", T-6*w.HOUR, list(CENTER)))
+        prev = dict(part="a", time=w.iso(T-12*w.HOUR), center=[0, 140.1])
+        self.feed.side_effect = [json.dumps(targets), json.dumps([*rows, prev])]
+        pts, label = w.resolve_active_track(self.active, T)
+        self.assertEqual(label, "bulletin_jma")
+        self.assertAlmostEqual(pts[-1][2], 141.3)
+        feed = f"""<feed xmlns="urn:atom"><entry><updated>{w.iso(T-12*w.HOUR)}</updated>
+            <link href="https://www.data.jma.go.jp/developer/xml/data/20240731180000_0_VPTW60_010000.xml"/>
+            </entry></feed>"""
+        report = f"""<Report xmlns="urn:jma"><MeteorologicalInfo>
+            <DateTime type="実況">{prev['time']}</DateTime>
+            <TyphoonNamePart><Number>2430</Number></TyphoonNamePart>
+            <Coordinate>+00.0+140.1/</Coordinate></MeteorologicalInfo></Report>"""
+        self.assertIsNone(w._jma_xml_fix(report, "2431"))
+        self.assertIsNone(w._jma_xml_fix(report.replace("実況", "予報"), "2430"))
+        self.feed.side_effect = [json.dumps(targets), json.dumps(rows), feed, report]
+        self.assertEqual(w.resolve_active_track(self.active, T), (pts, label))
+
+    def test_no_network_and_failed_bulletin(self):
+        for source, code in (("JMA", "TD"), ("JTWC", "91W")):
+            active = dict(self.active, source=source, id=code)
+            self.assertEqual(w.resolve_active_track(active, T), (PTS, "manual_center"))
+        self.feed.side_effect = OSError("unavailable")
+        self.assertEqual(w.resolve_active_track(self.active, T), (PTS, "manual_center"))
+        self.deck.side_effect = ValueError("no fixes")
+        active = dict(self.active, source="JTWC", id="01W")
+        self.assertEqual(w.resolve_active_track(active, T), (PTS, "manual_center"))
+        self.assertEqual(w.resolve_active_track(active, T, offline=True), (PTS, "manual_center"))
+        self.deck.assert_called_once()
+
+    def test_active_inference_provenance_and_replay_isolation(self):
+        models(self.root, "m2")
+        for lag in w.LAGS_MIN:
+            hsd_files(self.root, T+lag*MIN)
+        self.record("2430", self.fixes)
+        filename = self.root/"live.csv"
+        args = ["--center", "0", "140.7", "--offline", "--active-storm", json.dumps(self.active)]
+        with patch.object(cli, "datetime") as clock, patch.object(w, "stitch_500_crop", wraps=w.stitch_500_crop) as read:
+            clock.now.return_value = T
+            out, _ = self.invoke(*args, "--utc", "latest", "--csv", str(filename), "--json")
+            row = json.loads(out)
+            self.assertEqual(row["initial_track_source"], "dvorak_local")
+            self.assertEqual(read.call_count, 6)
+            self.assertAlmostEqual(read.call_args_list[-1].args[2], 140.2)
+            self.assertIn("初猜 dvorak_local", cli.format_row(row))
+            self.assertIn("初猜 dvorak_local", cli.format_row(row, batch=True))
+        with filename.open(encoding="utf-8-sig") as f:
+            self.assertEqual(next(csv.DictReader(f))["initial_track_source"], "dvorak_local")
+        self.invoke(*args, "--utc", STAMP, status=1)
+        with patch.object(w.hsd, "replay_track", return_value=dict(points=[
+                dict(utc=STAMP, lat=0, lon=140.7)])):
+            for dt in (-61, 61):
+                out, _ = self.invoke("--storm", "2430", "--utc", w.iso(T+dt*MIN), "--json", status=1)
+                self.assertIn("±60 min", json.loads(out)["error"])
 
 
 class Bridge(Local):
@@ -135,6 +290,10 @@ class Bridge(Local):
         lat, lon = w.relocated_latlon(scene, *CENTER, 260, 251)
         np.testing.assert_allclose(w._project_finite(lat, lon, m), [252, 261], atol=1e-7)
         obs = w.sample_eye_diagnostics(fldk, lat, lon)
+        crop, tile = w.stitch_500_crop(fldk, *CENTER, keep_b5=True)
+        np.testing.assert_array_equal(crop.temperature, b.temperature)
+        self.assertEqual(tile.bt_c.dtype, np.float32)
+        self.assertEqual(w.sample_eye_diagnostics(fldk, lat, lon, tile=tile), obs)
         self.assertGreater(obs["b13_eye_minus_cdo_k"], 60)
         self.assertGreater(obs["eye_pixels_gt_0c"], 16)
         self.assertEqual(obs["b09_minus_b08_k"], 0.)
@@ -380,6 +539,123 @@ class SharedCache(Local):
 
 
 class Command(Local):
+    def test_sh_native_relocation_and_missing_target_pixels(self):
+        for lag in w.LAGS_MIN:
+            hsd_files(self.root, T + lag*MIN)
+        for kind in ("m2", "m3", "lat", "v1"):
+            models(self.root, kind)
+            use_b13 = kind in ("m2", "m3")
+            frames = w.prepare_frames(T, [(T, -.12, 140.7)], self.root, enforce_window=False,
+                                      offline=True, keep_b5=use_b13)
+            self.assertEqual(len(frames), 6)
+            self.assertTrue(all(frame.tile is None for frame in frames[:-1]))
+            anchor = frames[-1]
+            if use_b13:
+                anchor.tile.bt_c[3].fill(np.nan)
+            with (self.subTest(kind=kind), patch.object(w, "prepare_frames", return_value=frames),
+                  patch.object(cli, "describe_with_diag", wraps=cli.describe_with_diag) as describe,
+                  patch.object(cli, "polar_5band_quantiles", wraps=cli.polar_5band_quantiles) as polar,
+                  patch.object(w, "relocated_latlon", wraps=w.relocated_latlon) as relocate,
+                  patch.object(cli, "predict_ensemble", wraps=cli.predict_ensemble) as predict):
+                out, _ = self.invoke("--center", "-0.12", "140.7", "--utc", STAMP, "--json",
+                                     "--offline", "--model-set", kind)
+                row = json.loads(out)
+                for frame, crop in zip(frames, describe.call_args.args[0], strict=True):
+                    step = 1 if kind == "v1" else -1
+                    self.assertEqual(crop.y, 250. if kind == "v1" else 249.)
+                    np.testing.assert_array_equal(crop.valid, frame.crop.valid[::step])
+                    np.testing.assert_array_equal(crop.temperature, frame.crop.temperature[:, ::step])
+                center = predict.call_args.args[1]
+                native_y = center.wc_y if kind == "v1" else 499. - center.wc_y
+                self.assertEqual(relocate.call_args.args[-1], native_y)
+                self.assertEqual(row["wc_y"], native_y)
+                self.assertAlmostEqual(row["wc_lat"], 0., places=6)
+                if use_b13:
+                    kelvin, valid, earth, x, y = polar.call_args.args
+                    self.assertEqual((x, y), (center.wc_x, center.wc_y))
+                    np.testing.assert_array_equal(kelvin, anchor.tile.bt_c[:, ::-1] + 273.15)
+                    np.testing.assert_array_equal(valid, anchor.crop.valid[::-1])
+                    np.testing.assert_array_equal(earth, valid)
+                    d = predict.call_args.kwargs["b13_diags"]
+                    self.assertEqual(d.dtype, np.float64)
+                    self.assertTrue(np.isnan(d[5]))
+                    self.assertIsNone(row["b13_max_c"])
+                    self.assertTrue(np.isfinite(row["dp_mean"]))
+                else:
+                    polar.assert_not_called()
+
+    def test_import_gen2_names_and_reject_bad_fold(self):
+        source = self.root / "source"
+        source.mkdir()
+        for kind, prefix in (("m2", "m2_"), ("m2", "gen2_s4b_orig_lat_"),
+                             ("m2", "gen2_s4b_m2_lat_"), ("m3", "gen2_s4b_m3_lat_")):
+            src = source / prefix
+            src.mkdir()
+            models(src, kind)
+            for k, p in enumerate(weights.select_models(kind, src)):
+                p.rename(src / f"{prefix}fold{k}.v1m")
+            args = ["--init-weights", "--offline", "--from-dir", str(src), "--model-set", kind, "--json"]
+            out, _ = self.invoke(*args)
+            for k, name in enumerate(json.loads(out)["weights"]):
+                self.assertEqual(Path(name).name, f"{kind}_fold{k}.v1m")
+                self.assertEqual(Path(name).read_bytes(), (src / f"{prefix}fold{k}.v1m").read_bytes())
+            last = src / f"{prefix}fold4.v1m"
+            data = last.read_bytes()
+            last.write_bytes(data[:-8] + struct.pack("<d", np.nan))
+            self.assertIn("fold4", self.invoke(*args, status=1)[1])
+            self.assertEqual((self.root / f"{kind}_fold4.v1m").read_bytes(), data)
+        with patch.object(weights, "SIBLING_MODELS", source):
+            models(source, "m3")
+            self.invoke("--init-weights", "--offline", "--force", "--model-set", "m3")
+            self.assertEqual((source / "m3_fold4.v1m").read_bytes(), (self.root / "m3_fold4.v1m").read_bytes())
+
+    def test_wrong_gen2_block_count(self):
+        src = self.root / "source"
+        src.mkdir()
+        models(src, "m3")
+        for k, p in enumerate(weights.select_models("m3", src)):
+            p.rename(src / f"m2_fold{k}.v1m")
+        with self.assertRaisesRegex(ValueError, "2 个 B13 块"):
+            weights.init_weights(self.root, from_dir=src)
+        self.assertFalse(list(self.root.glob("*.v1m")))
+        _, err = self.invoke("--weights-dir", str(src), "--center", "0", "140.7", "--offline", status=1)
+        self.assertIn("2 个 B13 块", err)
+
+    def test_release_override_resume_and_failure(self):
+        src = self.root / "source"
+        src.mkdir()
+        models(src, "m2")
+        base = "https://example.invalid/test"
+        self.enterContext(patch.dict(os.environ, ZHUIFENG_WEIGHTS_BASE_URL=base + "/"))
+        self.enterContext(patch.object(weights, "SIBLING_MODELS", self.root / "absent"))
+        self.assertIn("--from-dir PATH", self.invoke("--init-weights", "--offline", status=1)[1])
+        with patch("urllib.request.urlopen", side_effect=w.HTTPError(base, 404, "missing", {}, None)):
+            err = self.invoke("--init-weights", status=1)[1]
+            self.assertIn(base + "/m2_fold0.v1m", err)
+            self.assertIn("--init-weights --from-dir PATH", err)
+        payloads = {p.name: p.read_bytes() for p in src.glob("*.v1m")}
+        hashes = {k: (len(v), hashlib.sha256(v).hexdigest()) for k, v in payloads.items()}
+        (self.root / "m2_fold0.v1m.part").write_bytes(payloads["m2_fold0.v1m"][:10])
+
+        def download(request, timeout):
+            name = request.full_url.rsplit("/", 1)[1]
+            self.assertEqual(request.full_url, f"{base}/{name}")
+            start = 10 if name == "m2_fold0.v1m" else 0
+            if start:
+                self.assertEqual(request.get_header("Range"), "bytes=10-")
+            size = len(payloads[name])
+            response = io.BytesIO(payloads[name][start:])
+            response.status = 206 if start else 200
+            response.headers = {"Content-Range": f"bytes {start}-{size-1}/{size}"}
+            return response
+
+        with (patch.object(weights, "EXPECTED_V2_SHA256", hashes),
+              patch("urllib.request.urlopen", side_effect=download) as fetch):
+            self.invoke("--init-weights")
+            self.assertEqual(fetch.call_count, 5)
+            for p in weights.select_models("m2", self.root):
+                self.assertEqual(p.read_bytes(), payloads[p.name])
+
     def test_bounded_latitude_response(self):
         models(self.root)
         model = load_model(weights.select_models("lat", self.root)[0])
@@ -416,35 +692,44 @@ class Command(Local):
         old = weights.select_models("lat", self.root)[-1]
         self.assertEqual(load_model(old).flags, 11)
         self.assertFalse(weights._valid_lat(old))
-        _, error = self.invoke("--center", "0", "140.7", "--utc", STAMP, "--offline", status=1)
+        _, error = self.invoke("--model-set", "lat", "--center", "0", "140.7", "--utc", STAMP,
+                               "--offline", status=1)
         self.assertIn("--init-weights --force", error)
 
     def test_six_frames_cache_and_replay(self):
-        models(self.root)
+        models(self.root, "m2")
         for lag in w.LAGS_MIN:
             hsd_files(self.root, T+lag*MIN)
         flags = ["--offline", "--json", "--utc", STAMP]
         with (patch.object(cli, "load_model", wraps=load_model) as load,
+              patch.object(w, "_paste", wraps=w._paste) as paste,
+              patch.object(w.ci, "sample_band_bilinear", side_effect=AssertionError("不重复读取锚帧")),
               patch.object(w, "stitch_500_crop", wraps=w.stitch_500_crop) as stitch):
             rows = json.loads(self.invoke(*flags, "--center", "0", "140.7", "--utc", STAMP)[0])
             self.assertEqual(load.call_count, 5)
             self.assertEqual(stitch.call_count, 6)
+            self.assertEqual([call.args[1] for call in paste.call_args_list],
+                             [*w.H9DP_BANDS, 13, *(w.H9DP_BANDS * 5)])
+        self.assertEqual(rows[0]["model_set"], "m2")
         self.assertEqual(rows[0], rows[1])
         self.assertEqual(rows[0]["span_min"], 300.)
         self.assertFalse(rows[0]["degraded_history"])
         self.assertEqual(rows[0]["frame_count"], 6)
         spec = f"{w.iso(T-300*MIN)},0,140.7;{STAMP},0,140.7"
-        self.assertEqual(json.loads(self.invoke(*flags, "--track", spec)[0]), rows[0])
+        self.assertEqual(rows[0]["initial_track_source"], "manual_center")
+        manual = dict(rows[0], initial_track_source="manual_track")
+        self.assertEqual(json.loads(self.invoke(*flags, "--track", spec)[0]), manual)
         track = dict(points=[dict(utc=w.iso(t), lat=lat, lon=lon)
                              for t, lat, lon in w.parse_track_arg(spec)])
         with patch.object(sys, "stdin", io.StringIO(json.dumps(track))):
-            self.assertEqual(json.loads(self.invoke(*flags, "--track-stdin")[0]), rows[0])
+            self.assertEqual(json.loads(self.invoke(*flags, "--track-stdin")[0]),
+                             dict(rows[0], initial_track_source="replay_track"))
         late = w.iso(T+61*MIN)
         out, _ = self.invoke(*flags, "--track", spec, "--utc", late)
         self.assertIn("60", json.loads(out)[1]["error"])
 
     def test_default_utc_in_mixed_directory_uses_track_window(self):
-        models(self.root)
+        models(self.root, "m2")
         hsd_files(self.root, T-timedelta(days=10), area="FLDK", parts=2)
         hsd_files(self.root, T-10*MIN, area="R301")
         hsd_files(self.root, T, area="R301")
@@ -462,12 +747,12 @@ class Command(Local):
         for path in self.root.glob("fold*.v1m"):
             path.rename(path.with_name("phase1a_lat_" + path.name))
         hsd_files(self.root)
-        self.assertIn("H9V1MOD2", self.measure("--offline", status=1)[1])
+        self.assertIn("H9V1MOD2", self.measure("--offline", "--model-set", "lat", status=1)[1])
         with self.assertRaises(w.ci.MissingScan):
             w.fetch_ahi_scene(T-MIN, PTS, w.DIAG_BANDS, self.root, offline=True)
 
     def test_batch_independence_and_formats(self):
-        models(self.root)
+        models(self.root, "m2")
         times = [T-20*MIN, T-10*MIN, T]
         for t in times:
             hsd_files(self.root, t, sealed=t == times[1])
@@ -492,7 +777,7 @@ class Command(Local):
         self.assertIn("error", batch([T-30*MIN, T])[0])
         self.measure("--utc", w.iso(T-30*MIN), status=1)
         out, _ = self.measure("--utc", w.iso(times[1]), "--poci", "1008")
-        for word in ("目标 UTC", "扫描 UTC", "Target", "lat", "重定位", "偏移", "Poor", "dP =",
+        for word in ("目标 UTC", "扫描 UTC", "Target", "m2", "重定位", "偏移", "Poor", "dP =",
                      "MSLP ≈", "POCI 1008.0", "历史帧", "云盖封眼，退守路径点"):
             self.assertIn(word, out)
         out, _ = self.measure("--utc", "2024-08-01T05:30Z..06:00Z@10m")
@@ -510,8 +795,9 @@ class Command(Local):
         with patch.object(w, "RECORDS", self.root):
             self.measure(*flags, "--storm-name", "风暴", "--csv")
         self.assertTrue((self.root / "风暴_20240801_0600Z.csv").is_file())
-        self.assertIn("phase1a_lat_fold0", self.measure("--offline", status=1)[1])
-        self.assertIn("缺少", self.invoke("--offline", "--init-weights", "--weights-dir",
+        self.assertIn("m2_fold0", self.measure("--offline", status=1)[1])
+        self.assertIn("phase1a_lat_fold0", self.measure("--model-set", "lat", "--offline", status=1)[1])
+        self.assertIn("缺少", self.invoke("--offline", "--init-weights", "--model-set", "lat", "--weights-dir",
                                          str(self.root / "empty"), status=1)[1])
 
     def test_inspect_and_storms(self):
@@ -525,7 +811,7 @@ class Command(Local):
         with patch.object(w.hsd, "active_storms", return_value={"storms": []}) as active:
             self.assertEqual(json.loads(self.invoke("--list-storms")[0]), {"storms": []})
             self.invoke("--offline", "--list-storms", status=1)
-            active.assert_called_once_with(disk_only=True)
+            active.assert_called_once_with(read=w.active_feed, disk_only=True)
         self.invoke("--offline", "--inspect-track", "--storm", "202401", status=1)
 
     def test_offline_derive(self):
@@ -539,7 +825,7 @@ class Command(Local):
         with (patch.object(weights, "EXPECTED_V1_SHA256", hashes),
               patch.object(weights, "_metadata", return_value=(a*8., lat, a%3, a)),
               patch.object(weights, "_recover_base", return_value=raw)):
-            out, _ = self.invoke("--init-weights", "--offline", "--force", "--json")
+            out, _ = self.invoke("--init-weights", "--model-set", "lat", "--offline", "--force", "--json")
             for k, path in enumerate(json.loads(out)["weights"]):
                 model = load_model(path)
                 self.assertEqual((model.flags, model.lat_weight, model.lat_floor), (26, 0., 10.))
@@ -555,13 +841,12 @@ class Command(Local):
                 r = np.sqrt(3 * (z[:, None] - z)**2 + 1e-12)
                 np.testing.assert_array_equal(blocks[-1], (1+r)*np.exp(-r))
             models(self.root, legacy=True)
-            self.invoke("--init-weights", "--offline")
+            self.invoke("--init-weights", "--model-set", "lat", "--offline")
             self.assertTrue(all(weights._valid_lat(p) for p in weights.select_models("lat", self.root)))
             (self.root / "fold0.v1m").write_bytes(b"bad")
-            self.assertIn("SHA-256", self.invoke("--offline", "--init-weights", status=1)[1])
+            self.assertIn("SHA-256", self.invoke("--offline", "--init-weights", "--model-set", "lat", status=1)[1])
 
     def test_mirror_resume_and_hash(self):
-        import os
         payload = b"abcdef"
         digest = (6, hashlib.sha256(payload).hexdigest())
         part = self.root / "fold0.v1m.part"
@@ -589,7 +874,7 @@ class Command(Local):
 
     def test_plots_single_card_and_timeline(self):
         from PIL import Image
-        models(self.root)
+        models(self.root, "m2")
         times = [T-20*MIN, T-10*MIN, T, T+240*MIN]
         for t in times:
             hsd_files(self.root, t, sealed=t == times[1])
@@ -603,15 +888,22 @@ class Command(Local):
         self.assertNotIn("已保存图像", err)
         self.assertFalse(plots.exists())
 
-        # 2) 单帧默认生成 1380x770 业务风左廓线右切图面板，--preview 调用 open_preview
+        # 2) 单帧默认生成 1380x770 业务风左廓线右切图面板，落盘 <storm>/单帧图/，--preview 调用 open_preview
         with patch.object(cli, "open_preview") as preview:
             _, err = self.measure("--utc", STAMP, "--storm-name", "2631 In-fa", "--poci", "1006", "--preview")
             preview.assert_called_once()
             single_png = Path(preview.call_args.args[0])
         self.assertIn("已保存图像", err)
         self.assertTrue(single_png.is_file())
+        self.assertEqual(single_png.parent, plots / "2631 In-fa" / "单帧图")
+        self.assertEqual(single_png.name, "2631 In-fa_20240801_0600Z_H9dP.png")
         with Image.open(single_png) as im:
             self.assertEqual(im.size, (1380, 770))
+            rgb = np.asarray(im.convert("RGB"))
+            white_frac = float(np.all(rgb >= 245, axis=-1).mean())
+            self.assertGreater(white_frac, 0.60)
+            sat = rgb.max(axis=-1).astype(int) - rgb.min(axis=-1).astype(int)
+            self.assertGreater(int(np.count_nonzero(sat >= 40)), 200)
 
         # 3) 批处理仅 1 帧成功时自动回退单帧面板
         fallback_png = self.root / "fallback.png"
@@ -630,3 +922,78 @@ class Command(Local):
         self.measure(*flags, "--poci", "1008", "--json", "--plot", str(dual_panel))
         with Image.open(dual_panel) as im:
             self.assertEqual(im.size, (1520, 870))
+
+        # 5) 默认多帧折线图落盘 <storm>/折线图/ 及无 storm 回退路径、跨高频空档断线规则
+        from 暖心测压 import wc_plot
+        with patch.object(cli, "open_preview") as preview:
+            self.measure(*flags, "--storm-name", "2631 In-fa", "--preview")
+            preview.assert_called_once()
+            tl_png = Path(preview.call_args.args[0])
+        self.assertEqual(tl_png.parent, plots / "2631 In-fa" / "折线图")
+        self.assertEqual(tl_png.name, "2631 In-fa_20240801_0540Z-20240801_1000Z_H9dP.png")
+        self.assertTrue(tl_png.is_file())
+        sample_rows = [dict(scan_utc=w.iso(times[0])), dict(scan_utc=w.iso(times[-1]))]
+        self.assertEqual(
+            wc_plot.default_plot_path(plots, "", sample_rows, timeline=False),
+            plots / "单帧图" / "warm_core_20240801_1000Z_H9dP.png",
+        )
+        self.assertEqual(
+            wc_plot.default_plot_path(plots, "", sample_rows, timeline=True),
+            plots / "折线图" / "warm_core_20240801_0540Z-20240801_1000Z_H9dP.png",
+        )
+        # 两段高频 10 min 窗口隔 17.5 h -> 断开；稀疏极轨隔 18 h -> 连线，隔 31 h -> 断开
+        hf_gap = [T, T + 10*MIN, T + 20*MIN, T + 1070*MIN, T + 1080*MIN, T + 1090*MIN]
+        self.assertEqual(wc_plot._split_contiguous(hf_gap), [[0, 1, 2], [3, 4, 5]])
+        sparse_conn = [T, T + 300*MIN, T + 1380*MIN, T + 1800*MIN]
+        self.assertEqual(wc_plot._split_contiguous(sparse_conn), [[0, 1, 2, 3]])
+        sparse_brk = [T, T + 300*MIN, T + 2160*MIN, T + 2400*MIN]
+        self.assertEqual(wc_plot._split_contiguous(sparse_brk), [[0, 1], [2, 3]])
+
+    def test_comparison_timeline_with_motis(self):
+        from PIL import Image
+        from 暖心测压 import wc_plot
+
+        def row(dt_min, dp, std=2.5, *, sealed=False, poci=None, model="m2"):
+            r = dict(
+                target_utc=w.iso(T + dt_min * MIN),
+                scan_utc=w.iso(T + dt_min * MIN),
+                satellite="H09",
+                model_set=model,
+                dp_mean=dp,
+                dp_std=std,
+                sealed_anchor=sealed,
+                degraded_history=False,
+            )
+            if poci is not None:
+                r.update(poci_hpa=poci, mslp_est_hpa=poci - dp)
+            return r
+
+        motis = [
+            dict(utc=w.iso(T - 10 * MIN), dp_hpa=64.0, quality="Good", satellite="AQUA"),
+            dict(utc=w.iso(T + 30 * MIN), dp_hpa=70.5, quality="Fair", satellite="TERRA"),
+            dict(utc=w.iso(T + 70 * MIN), dp_hpa=55.0, quality="Poor", satellite="AQUA"),
+        ]
+        # 单联（无 POCI）
+        rows_s = [row(0, 62.0), row(20, 68.0), row(40, 66.0, sealed=True), row(60, 63.0)]
+        ref_s = [row(0, 52.0, model="v1"), row(20, 58.0, model="v1"),
+                 row(40, 54.0, model="v1"), row(60, 51.0, model="v1")]
+        p_single = self.root / "cmp_single.png"
+        wc_plot.render_comparison_timeline(p_single, "2025 Errol", rows_s, ref_s, motis_points=motis)
+        with Image.open(p_single) as im:
+            self.assertEqual(im.size, (1520, 495))
+            rgb = np.asarray(im.convert("RGB"))
+            self.assertGreater(float(np.all(rgb >= 245, axis=-1).mean()), 0.70)
+            sat = rgb.max(axis=-1).astype(int) - rgb.min(axis=-1).astype(int)
+            self.assertGreater(int(np.count_nonzero(sat >= 40)), 500)
+
+        # 双联（含 POCI）
+        rows_d = [row(0, 62.0, poci=1008.0), row(20, 68.0, poci=1008.0),
+                  row(40, 66.0, sealed=True, poci=1008.0), row(60, 63.0, poci=1008.0)]
+        p_dual = self.root / "cmp_dual.png"
+        wc_plot.render_comparison_timeline(p_dual, "2631 In-fa", rows_d, ref_s, motis_points=motis)
+        with Image.open(p_dual) as im:
+            self.assertEqual(im.size, (1520, 870))
+            rgb = np.asarray(im.convert("RGB"))
+            # 确认下联存在海蓝像素 (#095fac -> B > R + 40)
+            blue_mask = (rgb[..., 2].astype(int) - rgb[..., 0].astype(int)) > 40
+            self.assertGreater(int(np.count_nonzero(blue_mask)), 200)
