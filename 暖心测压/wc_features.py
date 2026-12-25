@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from functools import lru_cache
 import math
+import platform
 
 import numpy as np
 
@@ -19,6 +20,7 @@ GROUP_DIMS = (320, 400, 320, 288, 60, 672)
 _HALF = 64
 _SIDE = 2 * _HALF + 1
 _LAST = CROP_SIZE - 1
+_FUSED = platform.system() == "Darwin" and platform.machine() == "arm64"
 
 
 @dataclass
@@ -33,6 +35,21 @@ class Crop:
 
     def mirrored(self):
         return Crop(self.temperature[:, ::-1, :], self.valid[::-1], self.x, _LAST - self.y, self.minutes)
+
+
+@dataclass
+class AnchorB13:
+    """仅锚帧使用，方向与四通道裁片一致，有效掩码独立。"""
+
+    temperature: np.ndarray
+    valid: np.ndarray
+
+    @classmethod
+    def from_kelvin(cls, kelvin):
+        valid = np.isfinite(kelvin)
+        t = np.full((CROP_SIZE, CROP_SIZE), 10000, dtype=np.int16)
+        t[valid] = np.rint(kelvin[valid] * 100. - 15000.).clip(-32768, 32767).astype(np.int16)
+        return cls(t, valid.astype(np.uint8))
 
 
 @dataclass
@@ -121,7 +138,8 @@ def _patch(crop, x, y, half, dual):
     if x2 <= x0 or y2 <= y0:
         return result
     sl = np.s_[y0:y2, x0:x2]
-    t = crop.temperature[3][sl].astype(float)
+    band = crop.temperature if crop.temperature.ndim == 2 else crop.temperature[3]
+    t = band[sl].astype(float)
     if dual:
         t += crop.temperature[2][sl]
         t *= 0.005
@@ -187,54 +205,115 @@ def warm_core_orig(crop):
     return _contrast_peak(crop, x, y, i[inside], j[inside], 0.009 * r2[inside])
 
 
-def capture_eye(crop):
-    # 以局部展平索引采样。28 像素搜索半径加最大 44 像素眼墙。
+def _fields(crop, anchor_b13, x, y, half):
+    t16 = _patch(crop, x, y, half, False) + 150.
+    dual = _patch(crop, x, y, half, True) + 150.
+    ir = _patch(anchor_b13, x, y, half, False) + 150. if anchor_b13 is not None else None
+    return t16, dual, ir
+
+
+def _ring(image, x, y, radius):
+    dx, dy = wall_offsets(radius)
+    return image[y + dy, x + dx]
+
+
+def _p25(ring):
+    n = np.isfinite(ring).sum(axis=-1, keepdims=True)
+    q = np.take_along_axis(np.sort(ring, axis=-1), n // 4, axis=-1)[..., 0]
+    return np.where(n[..., 0] >= 63, q, np.nan)
+
+
+def _closed_wall(ring, limit, depth):
+    sectors = (ring <= limit).reshape(*ring.shape[:-1], 8, 12).sum(axis=-1)
+    cold = sectors.sum(axis=-1)
+    hit = (sectors.min(axis=-1) >= 8) & (cold >= 77) & ((ring <= depth).sum(axis=-1) >= 48)
+    return np.where(hit, cold, 0)
+
+
+def capture_eye(crop, anchor_b13=None):
+    """按行优先搜索，每个候选只取最小闭合半径，等分时保留首个。"""
     cx, cy = lround_int(crop.x), lround_int(crop.y)
-    half = 72
-    image = _patch(crop, cx, cy, half, False) + 150.
-    if not np.any(image <= 210.):
+    half = 28 + 44
+    t16, dual, ir = _fields(crop, anchor_b13, cx, cy, half)
+    if not np.any(t16 <= 210.) and (ir is None or not np.any(ir <= 213.15)):
         return None
-    y, x = np.nonzero(image[44:-44, 44:-44] >= 243.15)
-    x, y = x - 28, y - 28
-    inside = np.hypot(cx + x - crop.x, cy + y - crop.y) <= 28.
+
+    y, x = np.mgrid[max(0, math.ceil(crop.y - 28)):min(CROP_SIZE, math.floor(crop.y + 28) + 1),
+                    max(0, math.ceil(crop.x - 28)):min(CROP_SIZE, math.floor(crop.x + 28) + 1)]
+    distance = np.hypot(x - crop.x, y - crop.y)
+    inside = distance <= 28.
     x, y = x[inside], y[inside]
-    stride = image.shape[1]
-    pos = (y + half) * stride + x + half
-    image = image.ravel()
-    peak = image[pos]
-    merit = np.full(len(pos), -np.inf)
-    active = np.arange(len(pos))
-    for r, (dx, dy) in _WALL.items():
-        if not active.size:
-            break
-        limit = np.minimum(228., peak[active] - 25.) if r <= 24 else 213.15
-        offsets = dy * stride + dx
-        # 先筛掉第一个扇区不闭合者，这些候选仍会进入下个半径。
-        first = image[pos[active, None] + offsets[:12]]
-        idx = active[np.count_nonzero(first.T <= limit, axis=0) >= 8]
+    u, v = x - cx + half, y - cy + half
+    peak = t16[v, u]
+    window = ir[v, u] if ir is not None else np.full_like(peak, np.nan)
+    classic = peak >= 243.15
+    b10 = crop.temperature[2, y, x] * .01 + 150.
+    relative = (distance[inside] <= 16.) & (peak >= 218.15) & (b10 >= 221.5)
+    if ir is not None:
+        relative &= window >= 223.15
+
+    scores = np.full(peak.shape, -np.inf)
+    for r in range(6, 45, 2):
+        idx = np.flatnonzero((classic | (relative & (r <= 18))) & ~np.isfinite(scores))
         if not idx.size:
-            continue
-        t = image[pos[idx, None] + offsets]
-        limit = np.minimum(228., peak[idx, None] - 25.) if r <= 24 else 213.15
-        counts = np.count_nonzero((t <= limit).reshape(-1, 8, 12), axis=2)
-        cold = counts.sum(axis=1)
-        hit = (counts.min(axis=1) >= 8) & (cold >= 77) & (np.count_nonzero(t <= 210., axis=1) >= 48)
+            break
+        i, j = u[idx, None], v[idx, None]
+        p, w = peak[idx, None], window[idx, None]
+        ring = _ring(t16, i, j, r)
+        limit = np.minimum(228., p - 25.) if r <= 24 else 213.15
+        cold = np.where(classic[idx], _closed_wall(ring, limit, 210.), 0)
         if r > 24:
-            ix, iy = wall_offsets(2 * ((r + 2) // 4))
-            inner = image[pos[idx, None] + (iy * stride + ix)]
-            hit &= np.count_nonzero(inner >= 0.5 * (210. + peak[idx, None]), axis=1) >= 77
-        winners = idx[hit]
-        merit[winners] = np.minimum(peak[winners], 265.) - r - 0.25 * (96 - cold[hit])
-        active = active[~np.isfinite(merit[active])]
-    if not np.isfinite(merit).any():
+            inner = 2 * ((r + 2) // 4)
+            broad = (_ring(t16, i, j, inner) >= .5 * (210. + p)).sum(axis=1) >= 77
+            if ir is not None:
+                b = _ring(ir, i, j, r)
+                ok = (w[:, 0] >= 248.15) & (w[:, 0] - _p25(b) >= 30.)
+                cold = np.maximum(cold, np.where(ok, _closed_wall(b, 218., 213.15), 0))
+                broad |= (_ring(ir, i, j, inner) >= .5 * (210. + w)).sum(axis=1) >= 77
+            cold[~broad] = 0
+        elif r <= 18 and relative[idx].any():
+            if ir is not None:
+                b = _ring(ir, i, j, r)
+                count = _closed_wall(b, np.clip(w - 22., 210., 222.), 208.)
+                ok = (w[:, 0] - _p25(b) >= 24.) & (p[:, 0] - _p25(ring) >= 12.)
+                count[~ok] = 0
+            else:
+                count = _closed_wall(ring, np.clip(p - 18., 210., 220.), 208.)
+            net = dual[v[idx], u[idx]] - _p25(_ring(dual, i, j, r))
+            ok = relative[idx] & (net >= (14. if ir is not None else 16.))
+            cold = np.maximum(cold, np.where(ok, count, 0))
+        hit = idx[cold > 0]
+        effective = np.fmax(peak[hit], window[hit] - 10.)
+        scores[hit] = np.minimum(effective, 265.) - r - .25 * (96 - cold[cold > 0])
+    if not np.isfinite(scores).any():
         return None
-    best = merit.argmax()
-    return cx + int(x[best]), cy + int(y[best])
+    best = scores.argmax()
+    return int(x[best]), int(y[best])
 
 
-def warm_core_geo(crop):
+def _contrast(crop, x, y, radius):
+    # 按核顺序计算候选及其四邻域，避免矩阵乘法重排改变并列峰。
+    points = np.mgrid[-radius:radius+1, -radius:radius+1].reshape(2, -1) + _HALF
+    return warm_contrast(crop, x, y, _points=points).reshape(2 * radius + 1, -1)
+
+
+def _delta(left, center, right):
+    curvature = left + right - 2 * center
+    if not math.isfinite(curvature) or curvature >= -1e-6:
+        return 0.
+    delta = .5 * (left - right) / curvature
+    return 0. if abs(delta) < 1e-12 else min(.5, max(-.5, delta))
+
+
+def _fit(patch, dx, dy):
+    h = len(patch) // 2
+    i, j = h + dy, h + dx
+    return _delta(*patch[i, j-1:j+2]), _delta(*patch[i-1:i+2, j])
+
+
+def warm_core_geo(crop, anchor_b13=None):
     cx, cy = crop.x, crop.y
-    seed = capture_eye(crop)
+    seed = capture_eye(crop, anchor_b13)
     x1, y1 = seed if seed is not None else (lround_int(cx), lround_int(cy))
     dual = _patch(crop, x1, y1, 32, True) + 150.
     rings = dual[32 + _FENCE_Y, 32 + _FENCE_X]
@@ -275,30 +354,104 @@ def warm_core_geo(crop):
         x += sx / total
         y += sy / total
     elif disc:
-        dx, dy = np.array(disc).T
-        x, y = _contrast_peak(crop, x1, y1, dy, dx)
+        h = max(max(abs(dx), abs(dy)) for dx, dy in disc) + 1
+        patch = _contrast(crop, x1, y1, h)
+        best = -math.inf
+        for dx, dy in disc:
+            score = patch[h + dy, h + dx]
+            if score > best:
+                best, px, py = score, dx, dy
+        if math.isfinite(best):
+            ax, ay = _fit(patch, px, py)
+            x, y = x1 + px + ax, y1 + py + ay
     return CenterDiag(cx, cy, x, y, 2 * math.hypot(x - cx, y - cy), float(fence), False)
 
 
-def refine_history(crop, center, donor):
-    x = min(_LAST, max(0., crop.x + (donor.wc_x - donor.init_x)))
-    y = min(_LAST, max(0., crop.y + (donor.wc_y - donor.init_y)))
-    center.wc_x, center.wc_y, center.sealed_anchor = x, y, False
-    u, v = lround_int(x), lround_int(y)
-    # 局部极大值需要和四邻域严格比较，直接对含边界的 11×11 区域有序求和。
-    points = np.mgrid[-5:6, -5:6].reshape(2, -1) + _HALF
-    patch = warm_contrast(crop, u, v, _points=points).reshape(11, 11)
-    best = 3.
-    for dy in range(-4, 5):
-        for dx in range(-4, 5):
-            if math.hypot(u + dx - x, v + dy - y) > 4:
+def _offset(center):
+    return center.wc_x - center.init_x, center.wc_y - center.init_y
+
+
+def _graze_supported(crop, anchor_b13, u, v, patch, inside):
+    """检查继承位置的局部暖峰与外围闭合性，保留 B13 峰供回退。"""
+    t16, dual, ir = _fields(crop, anchor_b13, u, v, 32)
+    h = len(patch) // 2
+    max_wc = local_dual = local_b13 = local_b16 = -math.inf
+    ir_peak = None
+    for dx, dy in inside:
+        i, j = 32 + dy, 32 + dx
+        max_wc = max(max_wc, patch[h + dy, h + dx])
+        local_b16 = max(local_b16, t16[i, j])
+        local_dual = max(local_dual, dual[i, j])
+        if ir is not None and ir[i, j] > local_b13:
+            local_b13 = ir[i, j]
+            ir_peak = dx, dy
+    if local_b16 < 217.5 or (local_b13 < 221.15 if ir is not None else max_wc < 4.):
+        return False, None
+
+    for r in range(6, 33, 2):
+        ring = _ring(dual, 32, 32, r)
+        q = _p25(ring)
+        if ir is not None:
+            wall = _ring(ir, 32, 32, r)
+            delta = local_b13 - _p25(wall)
+            if delta >= 18. and local_dual - q >= 12. and _closed_wall(wall, 222., 208.):
+                break
+            if not (max_wc >= 4. and delta >= 16.):
                 continue
-            i, j = 5 + dy, 5 + dx
-            score = patch[i, j]
-            if (score > best and score > patch[i, j-1] and score > patch[i, j+1]
-                    and score > patch[i-1, j] and score > patch[i+1, j]):
-                best, center.wc_x, center.wc_y = score, u + dx, v + dy
-    center.offset_km = 2 * math.hypot(center.wc_x - crop.x, center.wc_y - crop.y)
+        elif not local_dual - q >= 12.:
+            continue
+        if (q < 224. and ((ring <= 226.).reshape(8, 12).sum(axis=1) >= 7).all()
+                or _closed_wall(_ring(t16, 32, 32, r), 224., 210.)
+                or ir is not None and _closed_wall(wall, 224., 213.15)):
+            break
+    else:
+        return False, None
+    if ir_peak is None:
+        return True, None
+    dx, dy = ir_peak
+    ax, ay = _fit(ir, dx, dy)
+    return True, (u + dx + ax, v + dy + ay)
+
+
+def refine_history(crop, center, donor, *, reopen=False, anchor_b13=None):
+    dx, dy = _offset(donor)
+    x, y = crop.x + dx, crop.y + dy
+    if reopen and not (0 <= x <= _LAST and 0 <= y <= _LAST):
+        return
+    x, y = min(_LAST, max(0., x)), min(_LAST, max(0., y))
+    u, v = lround_int(x), lround_int(y)
+    radius = 3 if reopen else 4
+    h = radius + 1
+    patch = _contrast(crop, u, v, h)
+    inside = [(i, j) for j in range(-radius, radius + 1) for i in range(-radius, radius + 1)
+              if math.hypot(u + i - x, v + j - y) <= radius]
+    if reopen:
+        supported, fallback = _graze_supported(crop, anchor_b13, u, v, patch, inside)
+        if not supported:
+            return
+        if fallback is not None:
+            x, y = fallback
+
+    best = 3.
+    for dx, dy in inside:
+        i, j = h + dy, h + dx
+        score = patch[i, j]
+        if (score > best and score > patch[i, j-1] and score > patch[i, j+1]
+                and score > patch[i-1, j] and score > patch[i+1, j]):
+            best = score
+            ax, ay = _fit(patch, dx, dy)
+            x, y = u + dx + ax, v + dy + ay
+    center.wc_x, center.wc_y, center.sealed_anchor = x, y, False
+    center.offset_km = 2 * math.hypot(x - crop.x, y - crop.y)
+
+
+def _reopen_anchor(crops, diagnostics, donors, anchor_b13):
+    last = donors[-1]
+    if crops[-1].minutes - crops[last].minutes > 35.:
+        return
+    donor = diagnostics[last]
+    if any(math.dist(_offset(donor), _offset(diagnostics[i])) <= 6. for i in donors[:-1]):
+        refine_history(crops[-1], diagnostics[-1], donor, reopen=True, anchor_b13=anchor_b13)
 
 
 def polar_scan(crop, x, y):
@@ -315,7 +468,11 @@ def polar_scan(crop, x, y):
                 + a[..., l1, c] * w2 + a[..., l1, c1] * w3).astype(np.float32)
 
     ok = inside & (sample(crop.valid) >= np.float32(0.999))
-    bt = sample(crop.temperature) * np.float32(0.01) + np.float32(150.)
+    # Apple clang 在 ARM64 上将最后的乘加融合，只舍入一次。
+    if _FUSED:
+        bt = (sample(crop.temperature).astype(float) * float(np.float32(0.01)) + 150.).astype(np.float32)
+    else:
+        bt = sample(crop.temperature) * np.float32(0.01) + np.float32(150.)
     bt[:, ~ok] = np.nan
     return bt.astype(float)
 
@@ -402,11 +559,14 @@ def motion_features(a, b, dt):
     return out
 
 
-def describe_with_diag(crops, geo=True):
+def describe_with_diag(crops, geo=True, anchor_b13=None):
     """按时间升序返回 (Features, 对应实有帧的 CenterDiag 列表)。"""
     crops = sorted(crops, key=lambda c: c.minutes)
     if not 1 <= len(crops) <= FRAMES:
         raise ValueError("需要 1 至 6 帧葵花数据")
+    if anchor_b13 is not None and (anchor_b13.temperature.shape != (CROP_SIZE, CROP_SIZE)
+                                   or anchor_b13.valid.shape != (CROP_SIZE, CROP_SIZE)):
+        raise ValueError("需要 500×500 的 B13 温度和有效掩码")
     minutes = np.full(FRAMES, np.nan)
     groups = {name: np.full((FRAMES, dim), np.nan, np.float32)
               for name, dim in zip(GROUP_NAMES, GROUP_DIMS)}
@@ -420,17 +580,21 @@ def describe_with_diag(crops, geo=True):
             raise ValueError("需要 4×500×500 温度和 500×500 有效掩码")
         minutes[i] = crop.minutes
         if geo:
-            diag = warm_core_geo(crop)
+            diag = warm_core_geo(crop, anchor_b13 if i == len(crops) - 1 else None)
         else:
             x, y = warm_core_orig(crop)
             diag = CenterDiag(crop.x, crop.y, x, y, 2 * math.hypot(x-crop.x, y-crop.y), 0., False)
         diagnostics.append(diag)
-    if geo and not diagnostics[-1].sealed_anchor:
+    if geo:
+        # 只允许独立定心的帧提供位移，重开的锚帧和继承帧不再传递位移。
         donors = [j for j, d in enumerate(diagnostics) if not d.sealed_anchor]
-        for i, d in enumerate(diagnostics[:-1]):
-            if d.sealed_anchor:
-                nearest = min(donors, key=lambda j: (abs(minutes[j] - minutes[i]), -j))
-                refine_history(crops[i], d, diagnostics[nearest])
+        if diagnostics[-1].sealed_anchor and len(donors) >= 2:
+            _reopen_anchor(crops, diagnostics, donors, anchor_b13)
+        if not diagnostics[-1].sealed_anchor:
+            for i, d in enumerate(diagnostics[:-1]):
+                if d.sealed_anchor:
+                    nearest = min(donors, key=lambda j: (abs(minutes[j] - minutes[i]), -j))
+                    refine_history(crops[i], d, diagnostics[nearest])
 
     previous = None
     last_time = 0.

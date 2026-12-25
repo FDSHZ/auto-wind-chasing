@@ -11,6 +11,7 @@ from pathlib import Path
 import struct
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -539,6 +540,53 @@ class SharedCache(Local):
 
 
 class Command(Local):
+    def test_geo_anchor_b13_for_all_models_and_orig_isolation(self):
+        hsd_files(self.root)
+        pts = [(T, -.12, 140.7)]
+        cache = {}
+        frames = w.prepare_frames(T, pts, self.root, offline=True, crops=cache, keep_b5=True)
+        native = frames[-1].tile.bt_c[3]
+        native[32, 41:43] = [-18.234, np.nan]  # 区分 B13 与其余四通道及行序
+        for kind, flags in (("v1", 0), ("lat", 26), ("m2", 58), ("m3", 58)):
+            for mode in ("geo", "orig"):
+                args = cli.parser().parse_args(["--offline", "--cache", str(self.root),
+                                                "--center", "-0.12", "140.7",
+                                                "--model-set", kind, "--center-mode", mode])
+                with (self.subTest(kind=kind, mode=mode),
+                      patch.object(w, "prepare_frames", wraps=w.prepare_frames) as prepare,
+                      patch.object(cli, "describe_with_diag", wraps=cli.describe_with_diag) as describe,
+                      patch.object(cli, "polar_5band_quantiles", wraps=cli.polar_5band_quantiles) as polar,
+                      patch.object(cli, "predict_ensemble", return_value={})):
+                    cli.infer(args, T, False, pts, None, [SimpleNamespace(flags=flags)], cache)
+                    extended = kind in ("m2", "m3")
+                    self.assertEqual(prepare.call_args.kwargs["keep_b5"], extended or mode == "geo")
+                    self.assertEqual(describe.call_args.kwargs["geo"], mode == "geo")
+                    anchor = describe.call_args.kwargs["anchor_b13"]
+                    if mode == "geo":
+                        step = 1 if kind == "v1" else -1
+                        k = native[::step] + 273.15
+                        valid = np.isfinite(k)
+                        self.assertIsInstance(anchor, cli.AnchorB13)
+                        np.testing.assert_array_equal(anchor.valid, valid)
+                        np.testing.assert_array_equal(anchor.temperature[valid], np.rint(k[valid]*100 - 15000))
+                        np.testing.assert_array_equal(anchor.temperature[~valid], 10000)
+                    else:
+                        self.assertIsNone(anchor)
+                    if extended:
+                        np.testing.assert_array_equal(polar.call_args.args[0][3], native[::-1] + 273.15)
+                    else:
+                        polar.assert_not_called()
+
+    def test_missing_pixels_before_missing_anchor_tile(self):
+        hsd_files(self.root)
+        frames = w.prepare_frames(T, PTS, self.root, offline=True)
+        args = cli.parser().parse_args(["--offline", "--center", "0", "140.7"])
+        with patch.object(w, "prepare_frames", return_value=frames):
+            for error in ("缺少五波段亮温", "眼区无有效亮温"):
+                with self.assertRaisesRegex(w.ci.MissingScan, error):
+                    cli.infer(args, T, False, PTS, None, [SimpleNamespace(flags=58)], {})
+                frames[-1].crop.valid.fill(False)
+
     def test_sh_native_relocation_and_missing_target_pixels(self):
         for lag in w.LAGS_MIN:
             hsd_files(self.root, T + lag*MIN)

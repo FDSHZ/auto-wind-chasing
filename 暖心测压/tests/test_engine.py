@@ -21,9 +21,18 @@ def eye(x=260, radius=4, wall=205, minute=0):
                   250., 250., minute)
 
 
+def gray_eye(peak=225., wall=211., y=250., minute=0):
+    v, u = np.ogrid[:500, :500]
+    inside = np.hypot(u - 260, v - y) <= 4
+    crop = eye(minute=minute)
+    crop.temperature[:] = np.rint(np.where(inside, peak, wall) * 100 - 15000)
+    crop.temperature[2, inside] = 7700  # B10 227 K
+    return crop, f.AnchorB13.from_kelvin(np.where(inside, 230., 205.))
+
+
 class Center(unittest.TestCase):
     def test_large_centroid_and_dog(self):
-        with patch.object(f, "_contrast_peak", wraps=f._contrast_peak) as dog:
+        with patch.object(f, "warm_contrast", wraps=f.warm_contrast) as dog:
             giant = eye(radius=16)
             giant.temperature[2:, 250, 266] = 9500  # 245 K，仅有部分质心权重
             d = f.warm_core_geo(giant)
@@ -31,9 +40,13 @@ class Center(unittest.TestCase):
             self.assertLess(d.wc_x, 260)
             self.assertGreater(d.wc_x, 259.98)
             dog.assert_not_called()
-            self.assertEqual(f.warm_core_geo(eye()).wc_x, 260)
-            self.assertEqual(len(dog.call_args.args), 5)
-            self.assertFalse(dog.call_args.kwargs)
+            small = eye()
+            self.assertEqual(f.warm_core_geo(small).wc_x, 260)
+            dog.assert_called_once()
+            self.assertIs(dog.call_args.args[0], small)
+            self.assertEqual(dog.call_args.args[1:], (259, 249))
+            points = np.mgrid[-6:7, -6:7].reshape(2, -1) + 64
+            np.testing.assert_array_equal(dog.call_args.kwargs["_points"], points)
 
     def test_closure_and_sealed(self):
         self.assertFalse(f.warm_core_geo(eye(wall=210)).sealed_anchor)
@@ -62,6 +75,183 @@ class Center(unittest.TestCase):
             _, ds = f.describe_with_diag([eye(minute=-300), *crops[1:], eye(wall=220)])
             refine.assert_not_called()
             self.assertTrue(all(d.sealed_anchor and d.wc_x == 250 for d in ds[1:]))
+
+
+class GeoG2(unittest.TestCase):
+    def test_polar_scale_rounding_and_motion_window(self):
+        crop = eye()
+        crop.temperature.fill(5007)
+        for fused, expected in ((True, 200.0699920654297), (False, 200.07000732421875)):
+            with patch.object(f, "_FUSED", fused):
+                np.testing.assert_array_equal(f.polar_scan(crop, 250., 250.), expected)
+        with patch.object(f, "motion_features", wraps=f.motion_features) as motion:
+            features, _ = f.describe_with_diag([eye(minute=-261), eye(minute=-130), crop])
+            motion.assert_called_once()
+            self.assertEqual(motion.call_args.args[2], 130.)
+            self.assertTrue(np.isnan(features.groups["motion"][1]).all())
+
+    def test_anchor_quantization_and_shape(self):
+        kelvin = np.full((500, 500), np.nan)
+        kelvin[0, :6] = [np.inf, -np.inf, 225.125, 225.375, -200., 500.]
+        anchor = f.AnchorB13.from_kelvin(kelvin)
+        self.assertEqual(anchor.temperature.dtype, np.int16)
+        self.assertEqual(anchor.valid.dtype, np.uint8)
+        np.testing.assert_array_equal(anchor.valid, np.isfinite(kelvin))
+        np.testing.assert_array_equal(anchor.temperature[0, :7],
+                                      [10000, 10000, 7512, 7538, -32768, 32767, 10000])
+        for bad in (f.AnchorB13(anchor.temperature[:-1], anchor.valid),
+                    f.AnchorB13(anchor.temperature, anchor.valid[:, :-1])):
+            with self.assertRaisesRegex(ValueError, "B13"):
+                f.describe_with_diag([eye()], anchor_b13=bad)
+
+    def test_high_vza_gray_eye_and_only_latest_uses_b13(self):
+        # B16 眼墙 211 K，双通道温差 15 K，只有 B13 能补足闭合证据。
+        crop, anchor = gray_eye()
+        self.assertTrue(f.warm_core_geo(crop).sealed_anchor)
+        d = f.warm_core_geo(crop, anchor)
+        self.assertFalse(d.sealed_anchor)
+        self.assertEqual((d.wc_x, d.wc_y), (260., 250.))
+        history, _ = gray_eye(minute=-10)
+        with patch.object(f, "warm_core_geo", wraps=f.warm_core_geo) as center:
+            f.describe_with_diag([crop, history], anchor_b13=anchor)
+            self.assertEqual(center.call_count, 2)
+            self.assertIs(center.call_args_list[0].args[0], history)
+            self.assertIsNone(center.call_args_list[0].args[1])
+            self.assertIs(center.call_args_list[1].args[1], anchor)
+        anchor.valid.fill(0)
+        self.assertTrue(f.warm_core_geo(crop, anchor).sealed_anchor)
+
+    def test_four_band_relative_fallback(self):
+        crop, anchor = gray_eye(wall=205.)
+        anchor.valid.fill(0)
+        self.assertTrue(f.warm_core_geo(crop, anchor).sealed_anchor)
+        d = f.warm_core_geo(crop)
+        self.assertFalse(d.sealed_anchor)
+        self.assertEqual((d.wc_x, d.wc_y), (260., 250.))
+        crop.temperature[2].fill(7149)
+        self.assertIsNone(f.capture_eye(crop))
+
+    def test_row_major_fractional_search_and_b13_merit(self):
+        crop = eye(radius=0)
+        crop.x, crop.y = 250.25, 250.75
+        crop.temperature.fill(5500)
+        for x, y in ((251, 223), (240, 250), (250, 222), (278, 251)):
+            crop.temperature[:, y, x] = 10000
+        self.assertEqual(f.capture_eye(crop), (251, 223))
+        ir = np.full((500, 500), 205.)
+        ir[251, 278] = 280.
+        self.assertEqual(f.capture_eye(crop, f.AnchorB13.from_kelvin(ir)), (278, 251))
+
+    def test_annular_b13_wall_requires_warm_inner_ring(self):
+        crop = eye(radius=0, wall=215)
+        crop.temperature[:, 250, 260] = 10000
+        y, x = np.ogrid[:500, :500]
+        r = np.hypot(x - 260, y - 250)
+        ir = np.where(r <= 25, 255., 213.)
+        self.assertIsNone(f.capture_eye(crop))
+        self.assertEqual(f.capture_eye(crop, f.AnchorB13.from_kelvin(ir)), (260, 250))
+        ir[(r >= 13) & (r <= 23)] = 225.
+        self.assertIsNone(f.capture_eye(crop, f.AnchorB13.from_kelvin(ir)))
+
+    def test_giant_area_threshold_and_truncated_weights(self):
+        crop = eye(250, radius=0)
+        crop.temperature[:, 240:261, 240:261] = 10500
+        crop.temperature[:, 250, 250] = 13000
+        crop.temperature[:, 245:256, 261] = 10500
+        with patch.object(f, "warm_contrast", wraps=f.warm_contrast) as contrast:
+            f.warm_core_geo(crop)  # 21×21 + 11 = 452
+            contrast.assert_called_once()
+            contrast.reset_mock()
+            crop.temperature[:, 256, 261] = 9500  # 第 453 点仅高出阈值 2.5 K
+            d = f.warm_core_geo(crop)
+            contrast.assert_not_called()
+        total = 452 * 6 + 2.5
+        self.assertFalse(d.sealed_anchor)
+        self.assertEqual(d.wc_x, 250 + 11 * (11 * 6 + 2.5) / total)
+        self.assertEqual(d.wc_y, 250 + 6 * 2.5 / total)
+
+    def test_pinhole_subpixel_continuity(self):
+        y, x = np.ogrid[:500, :500]
+        crop = eye()
+        estimates = []
+        for shift in (.2, .4, .49, .5, .51, .6, .8):
+            r2 = (x - 260 - shift)**2 + (y - 250)**2
+            crop.temperature[:] = np.rint(5500 + 7300 * np.exp(-r2 / 4.5))
+            d = f.warm_core_geo(crop)
+            self.assertAlmostEqual(d.wc_x, 260 + shift, delta=.01)
+            self.assertEqual(d.wc_y, 250.)
+            estimates.append(d.wc_x)
+        self.assertTrue(np.all(np.diff(estimates) > 0))
+        self.assertEqual(f._delta(0., 1e-7, 1e-7), 0.)
+        self.assertEqual(f._delta(0., 1., 1e-13), 0.)
+        self.assertEqual(f._delta(0., 2., 3.), .5)
+        self.assertEqual(f._delta(3., 2., 0.), -.5)
+
+    def test_gray_eye_mirror(self):
+        crop, anchor = gray_eye(y=247.5)
+        flipped = f.AnchorB13(anchor.temperature[::-1], anchor.valid[::-1])
+        north = f.warm_core_geo(crop, anchor)
+        south = f.warm_core_geo(crop.mirrored(), flipped)
+        self.assertFalse(north.sealed_anchor or south.sealed_anchor)
+        self.assertEqual(north.wc_y, 247.5)
+        self.assertEqual((south.wc_x, south.wc_y), (north.wc_x, 499. - north.wc_y))
+
+    def test_six_frame_reopen_and_independent_donors(self):
+        for first, age, peak, supported in ((254, 35, 217.5, True), (None, 35, 217.5, False),
+                                            (253, 35, 217.5, False), (254, 36, 217.5, False),
+                                            (254, 35, 217.49, False)):
+            crop, anchor = gray_eye(peak, wall=205.)
+            frames = [eye(radius=-1, minute=t) for t in (-120, -90, -60, -age, -10)]
+            if first is not None:
+                frames[1] = eye(first, minute=-90)
+            frames[3] = eye(minute=-age)
+            for ir in (anchor, None):
+                with self.subTest(first=first, age=age, peak=peak, b13=ir is not None):
+                    _, ds = f.describe_with_diag([crop, *frames], anchor_b13=ir)
+                    self.assertEqual(ds[-1].sealed_anchor, not supported)
+                    self.assertEqual(ds[-1].wc_x, 260. if supported else 250.)
+                    self.assertEqual(ds[-2].sealed_anchor, not supported)
+
+    def test_b13_peak_fallback_and_no_reopened_donor(self):
+        # 单像素双通道峰不足 3 K，使用 B13 的抛物线顶点。
+        crop = eye(radius=0)
+        crop.temperature[:, 250, 260] = 6800
+        ir = np.full((500, 500), 205.)
+        ir[250, 260:263] = [224., 228., 227.]
+        frames = [eye(254, minute=-60), eye(radius=-1, minute=-45), eye(minute=-30),
+                  eye(radius=-1, minute=-5), crop]
+        _, ds = f.describe_with_diag(frames, anchor_b13=f.AnchorB13.from_kelvin(ir))
+        self.assertFalse(ds[-1].sealed_anchor)
+        self.assertEqual((ds[-1].wc_x, ds[-1].wc_y), (261.3, 250.))
+        self.assertEqual(ds[1].wc_x, 260.)  # 等时差取较晚帧
+        self.assertEqual(ds[-2].wc_x, 260.)  # 重开的末帧不能提供位移
+
+    def test_subpixel_reopen_and_history_search_radii(self):
+        y, x = np.ogrid[:500, :500]
+        anchor = f.AnchorB13.from_kelvin(np.where((x - 260)**2 + (y - 250)**2 <= 9, 230., 205.))
+        for shift in (3.2, 4.2):
+            crop = eye()
+            bump = np.exp(-((x - 260 - shift)**2 + (y - 250)**2) / 12.5)
+            crop.temperature[3] = np.rint(5500 + 1300 * bump)
+            crop.temperature[2] = np.rint(5500 + 2150 * bump)
+            self.assertTrue(f.warm_core_geo(crop, anchor).sealed_anchor)
+            _, history = f.describe_with_diag([crop, eye(minute=10)])
+            self.assertAlmostEqual(history[0].wc_x, 260 + shift, delta=.01)
+            _, ds = f.describe_with_diag([eye(minute=-30), eye(minute=-10), crop], anchor_b13=anchor)
+            self.assertEqual(ds[-1].sealed_anchor, shift == 4.2)
+            if shift == 3.2:
+                self.assertEqual(ds[-1].wc_x, history[0].wc_x)
+
+    def test_shear_gap_and_cdo_stay_sealed_even_with_donors(self):
+        gap = eye()
+        gap.temperature[:, :, 261:] = 13000
+        for crop in (gap, eye(radius=-1)):
+            ir = f.AnchorB13.from_kelvin(crop.temperature[3] * .01 + 150.)
+            for anchor in (ir, None):
+                _, ds = f.describe_with_diag([eye(minute=-30), eye(minute=-10), crop],
+                                             anchor_b13=anchor)
+                self.assertTrue(ds[-1].sealed_anchor)
+                self.assertEqual((ds[-1].wc_x, ds[-1].wc_y, ds[-1].offset_km), (250., 250., 0.))
 
 
 class Gen2(unittest.TestCase):

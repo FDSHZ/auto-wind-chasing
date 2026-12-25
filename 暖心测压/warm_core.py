@@ -17,7 +17,7 @@ if not __package__:
 
 from zhuifeng_common import open_preview
 from 暖心测压 import wc_inputs as wi, wc_plot, wc_weights as weights
-from 暖心测压.wc_features import describe_with_diag, polar_5band_quantiles
+from 暖心测压.wc_features import AnchorB13, describe_with_diag, polar_5band_quantiles
 from 暖心测压.wc_model import DIAGS, FLAG_B13_EXT, FLAG_LAT_BOUNDED, load_model, predict_ensemble
 
 BATCH_HEADER = ("目标 UTC             扫描 UTC             模式   模型 重定位纬度    经度     偏移      "
@@ -81,11 +81,15 @@ def infer(a, t, latest, pts, scenes, models, crops, *, scene_map=None):
     use_b13 = bool(flags & FLAG_B13_EXT)
     frames = wi.prepare_frames(t, pts, a.cache, offline=a.offline, enforce_window=a.center is None,
                                local_scenes=scenes, no_target=a.no_target, crops=crops, latest=latest,
-                               keep_b5=use_b13)
+                               keep_b5=use_b13 or a.center_mode == "geo")
     anchor = frames[-1]
     mirrored = flags >= FLAG_LAT_BOUNDED and anchor.lat < 0
     sequence = [f.crop.mirrored() if mirrored else f.crop for f in frames]
-    feat, centers = describe_with_diag(sequence, geo=a.center_mode == "geo")
+    anchor_b13 = None
+    if a.center_mode == "geo" and anchor.tile is not None:
+        b13 = anchor.tile.bt_c[3, ::-1, :] if mirrored else anchor.tile.bt_c[3]
+        anchor_b13 = AnchorB13.from_kelvin(b13 + 273.15)
+    feat, centers = describe_with_diag(sequence, geo=a.center_mode == "geo", anchor_b13=anchor_b13)
     if not np.isfinite(feat.groups["eye"][len(frames)-1]).any():
         raise wi.ci.MissingScan("目标扫描眼区无有效亮温")
     center = centers[-1]
